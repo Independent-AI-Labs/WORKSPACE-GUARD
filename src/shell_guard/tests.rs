@@ -446,3 +446,41 @@ fn option_argument_is_not_taken_as_the_script() {
         _ => panic!("expected the script after -o errexit"),
     }
 }
+
+/// Ansible's local-connection temp-dir bootstrap runs through the system
+/// shell. With dash guarded, this exact text must pass (deploy-ci regression).
+const ANSIBLE_TMP_BOOTSTRAP: &str = "( umask 77 && mkdir -p \"` echo ~/.ansible/tmp `\"&& mkdir \"` echo ~/.ansible/tmp/ansible-tmp-1795806176.2671945-1819052-1 `\" && echo ansible-tmp-1795806176.2671945-1819052-1=\"` echo ~/.ansible/tmp/ansible-tmp-1795806176.2671945-1819052-1 `\" ) && sleep 0";
+
+#[test]
+fn ansible_tmp_bootstrap_is_not_blocked() {
+    let rules = rules();
+    if let Some(hit) = report::find_hit(ANSIBLE_TMP_BOOTSTRAP.as_bytes(), &rules, "command") {
+        assert_ne!(hit.rule.mode, "block", "blocked by rule {}", hit.rule.id);
+    }
+}
+
+fn blocking_rule(text: &str) -> Option<&'static str> {
+    let rules = rules();
+    report::find_hit(text.as_bytes(), &rules, "command")
+        .filter(|hit| hit.rule.mode == "block")
+        .map(|hit| hit.rule.id)
+}
+
+/// Ansible's default local execution wraps the bootstrap in a second
+/// `/bin/sh` invocation. The guard must keep blocking that nested shape;
+/// WORKSPACE-CI plays drop the wrap (`ansible_shell_executable: ''`).
+#[test]
+fn ansible_nested_sh_wrap_is_blocked() {
+    let outer = format!("/bin/sh -c '{}'", ANSIBLE_TMP_BOOTSTRAP);
+    assert_eq!(blocking_rule(&outer), Some("inline-shell"));
+}
+
+/// Builtin `sh` temp cleanup discards its output and stays blocked; the
+/// WORKSPACE-CI `guarded_sh` plugin's cleanup keeps output and passes.
+#[test]
+fn ansible_tmp_cleanup_needs_kept_output() {
+    let path = "/home/agent/.ansible/tmp/ansible-tmp-1795806176.2671945-1819052-1/";
+    let discarded = format!("rm -f -r {path} > /dev/null 2>&1");
+    assert_eq!(blocking_rule(&discarded), Some("suppress-null"));
+    assert_eq!(blocking_rule(&format!("rm -f -r {path} ")), None);
+}
