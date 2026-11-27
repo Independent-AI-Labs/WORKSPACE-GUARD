@@ -28,6 +28,49 @@ blocked. Every allowed root `sudo_gated` operation, including this wipe, is
 recorded to the audit sink as an `event=allow` record before real Git runs
 (REQ-GGUARD-021a).
 
+## Deploying the guard stack (`make deploy-guard`)
+
+`sudo make deploy-guard` is the only install path (REQ-SHG-610). It installs
+the shell guard, git guard and exempt registry, `workspace-yaml-edit`, and the
+binary lock (only if already installed; `INSTALL_LOCK=true` adds it) from one
+reviewed revision. It never installs from the working tree.
+
+```bash
+git pull --ff-only                       # checkout on main, HEAD == origin/main
+sudo make deploy-guard                   # release = origin/main
+sudo make deploy-guard REV=<commit>      # rollback: committed ancestor of origin/main
+sudo make deploy-guard INSTALL_LOCK=true # also contain the SUID surface
+make shell-guard-check                   # compares against the deployed release
+cat /usr/lib/workspace-guard/deployed-release
+```
+
+Pipeline:
+
+1. The checkout must be on `main`, at `origin/main`, with no tracked changes.
+2. Root clones REV into `/var/lib/workspace-guard-candidate/WORKSPACE-GUARD`
+   (root-owned sources). The checkout owner runs `make test`, `make test-shell`
+   and the release builds there, with the deployed CI at `/opt/workspace-ci`.
+3. Root copies in the gitignored host-local config (`agent-git-identity`,
+   `host-provision.yaml`, `home-lock-users.yaml`), verifies ownership and
+   modes, and seals the tree (`chattr +i`).
+4. `scripts/guard-preflight` refuses a release that drops a
+   `/usr/lib/workspace-guard/` path the deployed CI still uses
+   (`res/provided-host-paths.txt`). Deploy the consumer first
+   (`sudo make deploy-ci`). To install anyway:
+   `sudo make deploy-guard GUARD_PREFLIGHT_OVERRIDE="<reason, 20+ chars>"`;
+   the override is written to `/var/log/workspace-guard/current` first.
+5. The tree is published to `/var/lib/workspace-guard/deploy/current`; the
+   installers run from there. The run writes `deployed-release` and an audit
+   line, then runs `shell-guard-check` and `check-guard-host-exec-readonly`.
+
+On failure, the previous published tree is restored. Podman/QEMU e2e suites
+stay separate gates. A fresh host needs `sudo make deploy-ci` first (the
+build uses the sealed CI toolchain).
+
+Removed targets hard-fail and name `deploy-guard`: `install-shell-guard`,
+`install-guard-host-exec`, `install-guard-stack`, `reconcile-guard-host-exec`,
+`install-lock`, `install-yaml-edit`.
+
 ## Shell guard (`/bin/bash` replacement)
 
 The shell guard installs `workspace-shell-guard` at the resolved bash
@@ -37,7 +80,7 @@ sealed root 0700), and drops an
 apt `Post-Invoke` warn hook (`/etc/apt/apt.conf.d/99workspace-guard-shell`).
 
 ```bash
-sudo bash scripts/install-shell-guard    # install / reconcile (idempotent)
+sudo make deploy-guard                   # install / reconcile (idempotent, sealed release)
 bash scripts/shell-guard-check           # read-only health: OK / DRIFTED / NOT INSTALLED
 sudo bash scripts/uninstall-shell-guard  # restore stock bash byte-identical
 ```
@@ -74,10 +117,11 @@ deployment trust anchors.
 
 Drift repair: `shell-guard-check` exits 1 on drift (missing hook,
 stale binary hash, relaxed `.real` mode, missing caps). Re-run
-`install-shell-guard`; it reconciles all of it.
+`sudo make deploy-guard`; it reconciles all of it.
 
 Fail-closed recovery (guard binary lost its caps; every new shell
-exits 3):
+exits 3). This is the only working-tree install, for break-glass use. Follow
+it with `sudo make deploy-guard`:
 
 ```bash
 sudo install -d -m 0700 /var/lib/workspace-guard
@@ -140,7 +184,7 @@ that path (REQ-GGUARD-180); destructive-command, config-key, environment,
 exemption is audited as `event=exempt` (REQ-GGUARD-181).
 
 ```bash
-# one-time host provisioning (also done by make install-guard-host-exec)
+# one-time host provisioning (also done by make deploy-guard)
 sudo make install-exempt-registry
 
 # enrol a project (canonical absolute path)

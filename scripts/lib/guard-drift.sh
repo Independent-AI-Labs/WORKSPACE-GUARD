@@ -421,7 +421,7 @@ guard_install_drift_reasons() {
 
         if [[ -f /etc/security/capability.conf ]] \
             && grep -q 'workspace-guard ambient caps' /etc/security/capability.conf; then
-            reasons+=("pam_cap artifact still present in /etc/security/capability.conf (run install-guard-host-exec to scrub)")
+            reasons+=("pam_cap artifact still present in /etc/security/capability.conf (run sudo make deploy-guard to scrub)")
         fi
 
         if [[ ! -f /etc/apt/apt.conf.d/99workspace-guard ]]; then

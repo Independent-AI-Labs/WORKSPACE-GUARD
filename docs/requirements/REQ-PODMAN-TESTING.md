@@ -128,10 +128,10 @@ model exercised in Tier 2.
   `config/system-deps.yaml` and resolved via `/opt/workspace-ci/scripts/install-system-deps`
   (no inline `brew install` / `apt-get` in the Makefile).
 - **REQ-POD-071**: The Makefile shall expose guard install targets
-  (`build-guard`, `install-guard-host-exec`, `uninstall-guard`,
-  `reconcile-guard-host-exec`, `check-guard-host-exec`) that invoke the in-repo
-  installer `scripts/install-git-guard`, with the build routed through
-  `scripts/guard-root-exec`.
+  (`build-guard`, `deploy-guard`, `uninstall-guard`, `check-guard-host-exec`)
+  that invoke the in-repo installer `scripts/install-git-guard`, with the
+  build routed through `scripts/guard-root-exec` and the install run from the
+  sealed release tree by `deploy-guard` (REQ-SHG-610).
 - **REQ-POD-072**: `moon.yml` task `build-guard` shall resolve via
   `make build-guard` without error.
 

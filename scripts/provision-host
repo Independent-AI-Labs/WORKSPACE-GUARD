@@ -254,7 +254,7 @@ fi
 if hp_should_run_phase 5 && [[ "$SKIP_PHASE5" -eq 0 ]]; then
     echo "==> Phase 5: guard stack"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "  DRY-RUN: would build/install guard stack"
+        echo "  DRY-RUN: would deploy guard stack (make deploy-guard)"
     else
         if [[ ! -f "$REPO_ROOT/config/agent-git-identity" ]] \
             && [[ -f "$REPO_ROOT/config/agent-git-identity.example" ]]; then
@@ -264,7 +264,7 @@ if hp_should_run_phase 5 && [[ "$SKIP_PHASE5" -eq 0 ]]; then
         install_auditd="$(hp_parse_field guard_stack.install_auditd)"
         GUARD_PROVISION_CONTEXT=1 \
             INSTALL_LOCK="${install_lock:-false}" INSTALL_AUDITD="${install_auditd:-false}" \
-            make -C "$REPO_ROOT" install-guard-stack
+            make -C "$REPO_ROOT" deploy-guard
         if [[ "$USER_MGMT" -eq 1 ]]; then
             hp_install_system_config "$HP_CONFIG"
             hp_write_marker "$ADMIN_NAME" "$FLEET_SHA" "true"

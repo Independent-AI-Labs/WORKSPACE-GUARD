@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# deploy-guard: build, test, seal, and install the WORKSPACE-GUARD stack
+# (shell guard, git guard + exempt registry, yaml-edit, and the binary
+# lock when already installed) from a reviewed revision.
+#
+# Mirrors WORKSPACE-CI deploy-ci: the checkout must sit on main with HEAD
+# equal to origin/main and no tracked changes; the release is origin/main,
+# or with --rev a committed ancestor of it (rollback). Root clones the
+# revision into a root-owned candidate; the checkout owner runs the
+# candidate's gates and release builds with the sealed CI toolchain;
+# root then seals the tree, runs the preflight, publishes it to
+# /var/lib/workspace-guard/deploy/current and installs from there.
+#
+# Usage (ROOT, via scripts/guard-root-exec):
+#   sudo make deploy-guard [REV=<commit>] [INSTALL_LOCK=true]
+# Environment: GUARD_PREFLIGHT_OVERRIDE (see scripts/guard-preflight).
+set -euo pipefail
+
+die() { printf 'deploy-guard: %s\n' "$*" >&2; exit 1; }
+
+rev_arg=""
+install_lock=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rev) [[ -n "${2:-}" ]] || die "--rev requires a commit argument"; rev_arg=$2; shift 2 ;;
+        --rev=*) rev_arg=${1#--rev=}; [[ -n $rev_arg ]] || die "--rev requires a commit argument"; shift ;;
+        --install-lock) install_lock=1; shift ;;
+        *) die "unknown argument: $1 (invoke through: sudo make deploy-guard [REV=<commit>] [INSTALL_LOCK=true])" ;;
+    esac
+done
+[[ $(uname -s) == Linux ]] || die "guard deployment is Linux-only"
+[[ $EUID -eq 0 ]] || die "run as root: sudo make deploy-guard"
+
+readonly SOURCE_ROOT=${WORKSPACE_GUARD_ROOT:-}
+[[ -n $SOURCE_ROOT && -d $SOURCE_ROOT/.git ]] || die "invoke through: sudo make deploy-guard"
+readonly SELF=${SHG_SCRIPT_PATH:-${BASH_SOURCE[0]}}
+readonly CI_ROOT=${CI_DIR:-/opt/workspace-ci}
+readonly BRANCH=main
+readonly DEPLOY_DIR=/var/lib/workspace-guard/deploy
+readonly CURRENT=$DEPLOY_DIR/current
+readonly OLD=$DEPLOY_DIR/old
+readonly CAND_PARENT=/var/lib/workspace-guard-candidate
+readonly CANDIDATE=$CAND_PARENT/WORKSPACE-GUARD
+readonly CAND_CI=$CAND_PARENT/WORKSPACE-CI
+readonly TOOLS=$CAND_PARENT/tools
+readonly RECORD=/usr/lib/workspace-guard/deployed-release
+readonly AUDIT_LOG=/var/log/workspace-guard/current
+readonly LOCK=/run/lock/workspace-guard-deploy.lock
+readonly LOCK_STATE=${WORKSPACE_BINARY_GUARD_STATE_DIR:-/usr/lib/workspace-binary-guard}/lock-state.yaml
+
+git_root() { env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' git "$@"; }
+immutable() { /usr/bin/lsattr -d -- "$1" | awk '{print $1}' | grep -q i; }
+seal_tree() { find "$1" -xdev ! -type l -exec /usr/bin/chattr "${2:-+i}" -- {} +; }
+remove_tree() {
+    [[ -e $1 ]] || return 0
+    [[ ! -L $1 && -d $1 ]] || die "unsafe object: $1"
+    seal_tree "$1" -i
+    find "$1" -xdev -depth -delete
+}
+
+# Every recovery step runs even when an earlier one fails (each in a subshell,
+# so remove_tree's die cannot skip the rest). Any failed step is reported and
+# forces a non-zero exit, so a clean run never hides a broken recovery.
+cleanup_failed=0
+cleanup_step() {
+    local what=$1
+    shift
+    if ! ( "$@" ); then
+        printf 'deploy-guard: cleanup failed: %s\n' "$what" >&2
+        cleanup_failed=1
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [[ -d $OLD && ! -e $CURRENT ]]; then
+        cleanup_step "restore $CURRENT" mv -T -- "$OLD" "$CURRENT"
+    fi
+    if [[ -d $CURRENT && ! -L $CURRENT ]] && ! immutable "$CURRENT"; then
+        cleanup_step "reseal $CURRENT" /usr/bin/chattr +i -- "$CURRENT"
+    fi
+    if [[ -d $OLD && -d $CURRENT ]]; then
+        cleanup_step "remove $OLD" remove_tree "$OLD"
+    fi
+    cleanup_step "remove $CAND_PARENT" remove_tree "$CAND_PARENT"
+    if [[ $cleanup_failed -ne 0 && $status -eq 0 ]]; then
+        status=1
+    fi
+    exit "$status"
+}
+
+owner=$(stat -c %U "$SOURCE_ROOT")
+[[ $owner != root ]] || die "source checkout must have a non-root owner"
+owner_group=$(id -gn "$owner")
+home=$(getent passwd "$owner" | cut -d: -f6)
+[[ -n $home ]] || die "cannot resolve the home of $owner"
+owner_git=(/usr/sbin/runuser -u "$owner" -- env HOME="$home"
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' git -C "$SOURCE_ROOT")
+
+install -d -o root -g root -m 0755 /run/lock
+exec 9>"$LOCK"
+flock -w 120 9 || die "timed out acquiring $LOCK"
+chmod 0600 "$LOCK"
+
+# The orchestrator and its helpers run from the checkout: pin them to the
+# reviewed upstream tip before anything is built.
+[[ $("${owner_git[@]}" rev-parse --abbrev-ref HEAD) == "$BRANCH" ]] || die "checkout must be on $BRANCH"
+"${owner_git[@]}" fetch origin "$BRANCH"
+head=$("${owner_git[@]}" rev-parse HEAD)
+[[ $head == "$("${owner_git[@]}" rev-parse "origin/$BRANCH")" ]] || die "checkout HEAD must equal origin/$BRANCH"
+[[ -z $("${owner_git[@]}" status --porcelain --untracked-files=no) ]] || die "checkout has tracked changes"
+reviewed_sha=$(git_root -C "$SOURCE_ROOT" show "$head:scripts/deploy-guard" | sha256sum | awk '{print $1}')
+[[ $reviewed_sha == "$(sha256sum "$SELF" | awk '{print $1}')" ]] \
+    || die "staged orchestrator differs from $head:scripts/deploy-guard"
+if [[ -n $rev_arg ]]; then
+    rev=$("${owner_git[@]}" rev-parse --verify "${rev_arg}^{commit}") \
+        || die "REV does not resolve to a commit: $rev_arg"
+    "${owner_git[@]}" merge-base --is-ancestor "$rev" "origin/$BRANCH" \
+        || die "REV is not a committed ancestor of origin/$BRANCH: $rev_arg"
+else
+    rev=$head
+fi
+tree=$("${owner_git[@]}" rev-parse "${rev}^{tree}")
+remote=$("${owner_git[@]}" remote get-url origin)
+[[ -d $CI_ROOT/.git ]] || die "deployed WORKSPACE-CI required at $CI_ROOT (toolchain and test layout)"
+
+trap cleanup EXIT INT TERM
+remove_tree "$CAND_PARENT"
+install -d -o root -g root -m 0755 "$CAND_PARENT" "$TOOLS" "$CAND_CI"
+for tool in deploy-guard-candidate.sh guard-preflight; do
+    git_root -C "$SOURCE_ROOT" show "$head:scripts/$tool" > "$TOOLS/$tool"
+    chmod 0644 "$TOOLS/$tool"
+done
+
+git_root clone --no-hardlinks --no-checkout "$SOURCE_ROOT" "$CANDIDATE"
+git_root -C "$CANDIDATE" remote set-url origin "$remote"
+git_root -C "$CANDIDATE" checkout -q --detach "$rev"
+[[ $(git_root -C "$CANDIDATE" rev-parse 'HEAD^{tree}') == "$tree" ]] || die "candidate tree mismatch"
+[[ -z $(git_root -C "$CANDIDATE" ls-files -s | awk '$1 == "120000"') ]] || die "tracked symlinks are forbidden"
+chown -R root:root "$CANDIDATE"
+chmod -R go-w "$CANDIDATE"
+git_root -C "$CI_ROOT" archive HEAD | tar -x -C "$CAND_CI"
+install -d -o "$owner" -g "$owner_group" -m 0755 "$CANDIDATE/target" "$CANDIDATE/git-guard/target"
+
+/usr/sbin/runuser -u "$owner" -- env HOME="$home" CI_DIR="$CI_ROOT" \
+    PATH=/usr/local/bin:/usr/bin:/bin DEPLOY_GUARD_WORK="$CANDIDATE" \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$CANDIDATE" \
+    /bin/bash "$TOOLS/deploy-guard-candidate.sh" build
+
+chown -R root:root "$CANDIDATE"
+for t in "$CANDIDATE/target" "$CANDIDATE/git-guard/target"; do
+    find "$t" -mindepth 1 -maxdepth 1 \( -name agent -o -name debug -o -name cargo-home \) -exec rm -rf -- {} +
+    find "$t" -mindepth 2 -type d -path '*/release/*' -prune -exec rm -rf -- {} +
+done
+for bin in workspace-shell-guard workspace-yaml-edit workspace-binary-guard; do
+    [[ -x $CANDIDATE/target/release/$bin ]] || die "release artifact missing: target/release/$bin"
+done
+found=0
+for gg in "$CANDIDATE"/git-guard/target/release/workspace-guard \
+          "$CANDIDATE"/git-guard/target/x86_64-unknown-linux-musl/release/workspace-guard; do
+    [[ -x $gg && -s $gg.mode ]] && found=1
+done
+[[ $found -eq 1 ]] || die "git guard release artifact or its .mode marker is missing"
+[[ $(git_root -C "$CANDIDATE" rev-parse HEAD) == "$rev" ]] || die "candidate HEAD moved during build"
+[[ -z $(git_root -C "$CANDIDATE" status --porcelain --untracked-files=all) ]] \
+    || die "candidate sources changed during build"
+# Host-local, gitignored inputs (identity, provision config, fleet users) are
+# not in the release; carry the operator's copies in before sealing.
+for local_cfg in agent-git-identity host-provision.yaml home-lock-users.yaml; do
+    src_cfg="$SOURCE_ROOT/config/$local_cfg"
+    [[ -e $src_cfg || -L $src_cfg ]] || continue
+    [[ -f $src_cfg && ! -L $src_cfg ]] || die "host-local config is not a regular file: $src_cfg"
+    install -o root -g root -m 0644 -- "$src_cfg" "$CANDIDATE/config/$local_cfg"
+done
+chmod -R go-w "$CANDIDATE"
+[[ -z $(find "$CANDIDATE" -xdev \( ! -user root -o \( ! -type l -a -perm /022 \) \) -print -quit) ]] \
+    || die "candidate ownership or mode verification failed"
+seal_tree "$CANDIDATE"
+
+GUARD_PREFLIGHT_REV=$rev CI_DIR=$CI_ROOT /bin/bash "$TOOLS/guard-preflight" "$CANDIDATE"
+
+install -d -o root -g root -m 0700 "$DEPLOY_DIR"
+remove_tree "$OLD"
+/usr/bin/chattr -i -- "$CANDIDATE"
+if [[ -e $CURRENT ]]; then
+    [[ ! -L $CURRENT && -d $CURRENT ]] || die "published path is not a real directory: $CURRENT"
+    /usr/bin/chattr -i -- "$CURRENT"
+    mv -T -- "$CURRENT" "$OLD"
+fi
+mv -T -- "$CANDIDATE" "$CURRENT"
+/usr/bin/chattr +i -- "$CURRENT"
+remove_tree "$OLD"
+
+ws_root=$(cd "$SOURCE_ROOT/../.." && pwd)
+inst=(env CI_DIR="$CI_ROOT" WORKSPACE_GUARD_ROOT="$CURRENT" WORKSPACE_ROOT="$ws_root")
+"${inst[@]}" /bin/bash "$CURRENT/scripts/install-shell-guard"
+"${inst[@]}" GUARD_FORCE_RECONCILE=1 /bin/bash "$CURRENT/scripts/install-git-guard" install-host-exec
+"${inst[@]}" /bin/bash "$CURRENT/scripts/install-exempt-registry"
+install -o root -g root -m 0755 "$CURRENT/target/release/workspace-yaml-edit" /usr/bin/workspace-yaml-edit
+lock_present=0
+if [[ -f $LOCK_STATE ]]; then
+    lock_rc=0
+    grep -q 'path:' "$LOCK_STATE" || lock_rc=$?
+    case $lock_rc in
+        0) lock_present=1 ;;
+        1) ;;
+        *) die "cannot read binary lock state: $LOCK_STATE" ;;
+    esac
+fi
+if [[ $install_lock -eq 1 || $lock_present -eq 1 ]]; then
+    "${inst[@]}" /bin/bash "$CURRENT/scripts/install-lock-runtime"
+else
+    printf 'deploy-guard: binary lock not installed on this host (INSTALL_LOCK=true adds it)\n'
+fi
+
+shell_sha=$(sha256sum "$CURRENT/target/release/workspace-shell-guard" | awk '{print $1}')
+record_tmp=$(mktemp /usr/lib/workspace-guard/.deployed-release.XXXXXX)
+printf 'rev=%s\ntree=%s\nshell_guard_sha256=%s\ndeployed_at=%s\n' \
+    "$rev" "$tree" "$shell_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$record_tmp"
+chown root:root "$record_tmp"
+chmod 0644 "$record_tmp"
+mv -f -- "$record_tmp" "$RECORD"
+printf '%s deploy-guard deploy user=%s rev=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "${SUDO_USER:-root}" "$rev" >> "$AUDIT_LOG" || die "audit sink append failed: $AUDIT_LOG"
+
+/bin/bash "$CURRENT/scripts/shell-guard-check" "$CURRENT"
+/bin/bash "$CURRENT/scripts/check-guard-host-exec-readonly"
+trap - EXIT INT TERM
+remove_tree "$CAND_PARENT"
+printf 'deployed %s at %s\n' "$rev" "$CURRENT"

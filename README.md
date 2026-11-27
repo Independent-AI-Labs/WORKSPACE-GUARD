@@ -63,15 +63,17 @@ detail is in `docs/specifications/`; operator workflow in
 
 | Surface                           | Program                | Status                                             | Install                                     |
 | --------------------------------- | ---------------------- | -------------------------------------------------- | ------------------------------------------- |
-| Git wrapper                       | **I - Git Guard**      | Deployed                                           | `sudo make reconcile-guard-host-exec`       |
-| SUID and file-cap binaries        | **II-A - Binary lock** | Deployed                                           | `make install-lock`                         |
+| Git wrapper                       | **I - Git Guard**      | Deployed                                           | `sudo make deploy-guard`                    |
+| SUID and file-cap binaries        | **II-A - Binary lock** | Deployed                                           | `sudo make deploy-guard INSTALL_LOCK=true`  |
 | Long-running agents under systemd | **II-B - Sandbox**     | Roadmap: unit template shipped, launcher not built | `make install-sandbox` (unit only)          |
 | Audit and inventory               | **II-C + II-D**        | Deployed                                           | `make install-auditd`, `make sync-gtfobins` |
 | Home-directory identity files     | **III - Home lock**    | Deployed                                           | `make install-home-lock`                    |
-| `/bin/bash` command scanning      | **Shell guard**        | Deployed                                           | `sudo make install-shell-guard`             |
+| `/bin/bash` command scanning      | **Shell guard**        | Deployed                                           | `sudo make deploy-guard`                    |
 
-Programs compose on one host. Each has its own install target, spec, and
-operational lifecycle.
+Programs compose on one host. Each has its own spec and operational
+lifecycle. Programs I, II-A and the shell guard share one release install:
+`sudo make deploy-guard` (sealed, tested release of origin/main;
+[docs/OPERATOR.md](docs/OPERATOR.md)).
 
 ---
 
@@ -310,11 +312,12 @@ make guard-check
 sudo make install-hooks        # root: .git/hooks is root-owned in host-exec
 ```
 
-For a guard code change, force a rebuild and reinstall; the plain install is
-drift-aware and may skip a stale binary:
+For a guard code change, push it to origin/main, fast-forward the checkout,
+then deploy the release (build, tests, seal, install, always reconciles):
 
 ```bash
-sudo make reconcile-guard-host-exec
+git pull --ff-only
+sudo make deploy-guard            # or REV=<ancestor commit> to roll back
 ```
 
 If `make build-guard` was run as root, `target/` is left root-owned and later
@@ -336,10 +339,10 @@ Run from the workspace root; full detail in
 | Command                                                 | Purpose                                                                   |
 | ------------------------------------------------------- | ------------------------------------------------------------------------- |
 | `sudo make guard-up`                                    | Idempotent bring-up (provision plus git guard plus shell guard as needed) |
-| `sudo make guard-refresh`                               | Reinstall after pulling guard code (alias `refresh-guard`)                |
+| `sudo make guard-refresh`                               | Redeploy via `deploy-guard` after pulling (alias `refresh-guard`)         |
 | `make guard-check`                                      | Read-only health check (git guard plus shell guard)                       |
 | `sudo make guard-down`                                  | Remove shell guard and git guard (provision state preserved)              |
-| `sudo make install-shell-guard`                         | Install the bash/sh shell guard (also part of guard-up; SPEC-SHELL-GUARD) |
+| `sudo make deploy-guard [REV=..] [INSTALL_LOCK=true]`   | Build, test, seal + install the whole guard stack (REQ-SHG-610)           |
 | `sudo make install-exempt-registry`                     | Provision/re-verify the root-owned CI-contract exemption registry (SPEC-GIT-GUARD §6.5) |
 | `sudo make yaml-add FILE=.. KEY=.. FIELDS=".."`         | Append a YAML policy entry                                                |
 | `sudo make yaml-add-block FILE=.. KEY=.. BLOCK=..`       | Append a list item from raw YAML (nested collections)                     |

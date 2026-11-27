@@ -1316,7 +1316,7 @@ flag), keep `+i` on `.git/hooks/*` + registries. Delivered as a
 `/tmp` operator script; never a committed target (AGENTS.md).
 
 The exempt-project registry is provisioned once per host, not per repo:
-`make install-guard-host-exec` creates `/etc/workspace-guard/` and the empty
+`make deploy-guard` creates `/etc/workspace-guard/` and the empty
 immutable `/etc/workspace-guard/exempt-projects.yaml` under REQ-GGUARD-182 and
 preserves an existing registry byte-for-byte.
 

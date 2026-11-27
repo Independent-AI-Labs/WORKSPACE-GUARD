@@ -341,39 +341,39 @@ build-guard: ## Build git-guard binary (ROOT)
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(REPO_ROOT)/target/agent"
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(_GG_DIR)/target/agent"
 
-build-host-stack: build-guard build-binary-guard ## Build git-guard + binary-guard once (provision phase 5)
 
-.PHONY: install-guard-stack _install-guard-stack-build
+# -----------------------------------------------------------------------------
+# Release deployment (the only install path)
+# -----------------------------------------------------------------------------
+# deploy-guard builds, tests, seals and installs the whole guard stack from a
+# reviewed revision: origin/main, or REV=<ancestor of origin/main> to roll
+# back. The binary lock is redeployed when already installed; INSTALL_LOCK=true
+# adds it. GUARD_PREFLIGHT_OVERRIDE="<reason>" installs past a preflight
+# refusal (audited). See docs/OPERATOR.md.
+.PHONY: deploy-guard install-guard-stack
 INSTALL_LOCK ?= false
 INSTALL_AUDITD ?= false
 
-_GUARD_RELEASE_BIN := $(_GG_DIR)/target/release/workspace-guard
-_GUARD_RELEASE_SSH := $(REPO_ROOT)/target/release/workspace-git-ssh
-_GUARD_RELEASE_MODE := $(_GG_DIR)/target/release/workspace-guard.mode
-
-_install-guard-stack-build:
-	if [ "$(GUARD_SKIP_BUILD)" = "1" ]; then \
-		:; \
-	elif [ "$(INSTALL_LOCK)" = "true" ]; then \
-		$(MAKE) build-host-stack; \
-	else \
-		$(MAKE) build-guard; \
+deploy-guard: ## Build, test, seal + install the guard stack from origin/main or REV= (ROOT)
+	if [ "$$(id -u)" != "0" ]; then \
+		echo "ERROR: deploy-guard needs root: sudo make deploy-guard [REV=<commit>]" >&2; exit 1; \
 	fi
-
-install-guard-stack: _install-guard-stack-build ## Build + install guard + optional lock/auditd
-	GUARD_FORCE_RECONCILE=1 GUARD_SKIP_BUILD=1 $(MAKE) install-guard-host-exec
-	if [ "$(INSTALL_LOCK)" = "true" ]; then GUARD_SKIP_BUILD=1 $(MAKE) install-lock; fi
+	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" \
+		$(SCRIPT_BASH) scripts/guard-root-exec scripts/deploy-guard \
+		$(if $(REV),--rev "$(REV)") $(if $(filter true,$(INSTALL_LOCK)),--install-lock)
 	if [ "$(INSTALL_AUDITD)" = "true" ]; then $(MAKE) install-auditd; fi
 
-install-guard: ## REMOVED - use install-guard-host-exec
-	echo "ERROR: make install-guard is removed. Use: make install-guard-host-exec" >&2
+install-guard-stack: ## REMOVED - use deploy-guard
+	echo "ERROR: make install-guard-stack is removed. Use: sudo make deploy-guard [INSTALL_LOCK=true]" >&2
 	exit 1
 
-_INSTALL_GUARD_DEPS := $(if $(filter 1,$(GUARD_SKIP_BUILD)),,build-guard)
-install-guard-host-exec: $(_INSTALL_GUARD_DEPS) ## Install git-guard (host-exec class; requires root)
-	$(SUDO) CI_DIR="$(CI_DIR)" $(SCRIPT_BASH) scripts/guard-root-exec scripts/install-git-guard install-host-exec
-	$(SUDO) $(SCRIPT_BASH) scripts/install-exempt-registry
-	$(SCRIPT_BASH) scripts/check-guard-host-exec-readonly
+install-guard: ## REMOVED - use deploy-guard
+	echo "ERROR: make install-guard is removed. Use: sudo make deploy-guard" >&2
+	exit 1
+
+install-guard-host-exec: ## REMOVED - use deploy-guard
+	echo "ERROR: make install-guard-host-exec is removed. Use: sudo make deploy-guard" >&2
+	exit 1
 
 .PHONY: install-exempt-registry
 install-exempt-registry: ## Provision/re-verify the host CI-contract exemption registry (ROOT)
@@ -386,8 +386,9 @@ install-exempt-registry: ## Provision/re-verify the host CI-contract exemption r
 uninstall-guard: ## Uninstall git-guard, restore stock git; preserve provision state (requires root)
 	$(SUDO) CI_DIR="$(CI_DIR)" $(SCRIPT_BASH) scripts/guard-root-exec scripts/install-git-guard uninstall
 
-reconcile-guard-host-exec: build-guard ## Force rebuild + reinstall git guard and aux artifacts (requires root)
-	GUARD_FORCE_RECONCILE=1 GUARD_SKIP_BUILD=1 $(MAKE) install-guard-host-exec
+reconcile-guard-host-exec: ## REMOVED - use deploy-guard
+	echo "ERROR: make reconcile-guard-host-exec is removed. Use: sudo make deploy-guard" >&2
+	exit 1
 
 check-guard: ## REMOVED - use check-guard-host-exec
 	echo "ERROR: make check-guard is removed. Use: make check-guard-host-exec" >&2
@@ -397,11 +398,9 @@ check-guard-host-exec: ## Check host-exec git-guard installation status
 	$(SCRIPT_BASH) scripts/check-guard-host-exec-readonly
 
 .PHONY: install-shell-guard uninstall-shell-guard shell-guard-check
-install-shell-guard: build-shell-guard ## Install shell guard at /bin/bash + /bin/sh (ROOT)
-	if [ "$$(id -u)" != "0" ]; then \
-		echo "ERROR: install-shell-guard needs root: sudo make install-shell-guard" >&2; exit 1; \
-	fi
-	$(SCRIPT_BASH) scripts/guard-root-exec scripts/install-shell-guard
+install-shell-guard: ## REMOVED - use deploy-guard
+	echo "ERROR: make install-shell-guard is removed. Use: sudo make deploy-guard" >&2
+	exit 1
 
 uninstall-shell-guard: ## Uninstall shell guard, restore stock bash/sh (ROOT)
 	if [ "$$(id -u)" != "0" ]; then \
@@ -478,7 +477,7 @@ compliance: ## Run the WORKSPACE-CI compliance audit on this repo
 #
 # Flow (end to end):
 #   make sync-gtfobins   -> res/*.yaml baselines (no root needed)
-#   make install-lock    -> contain-via-guard the SUID set (ROOT)
+#   make deploy-guard INSTALL_LOCK=true -> contain-via-guard the SUID set (ROOT)
 #   make install-auditd  -> install auditd rules + per-binary execve watches (ROOT)
 #   make install-sandbox -> install sandbox profile + systemd unit (ROOT)
 #   make drift-check     -> compare live surface to baseline (no root)
@@ -513,19 +512,11 @@ drift-check: ## Compare live SUID/CAP surface against res/ baselines; detail dum
 	$(SCRIPT_BASH) scripts/suid-drift-check
 
 .PHONY: install-lock
-_INSTALL_LOCK_DEPS := $(if $(filter 1,$(GUARD_SKIP_BUILD)),,build-binary-guard)
-install-lock: $(_INSTALL_LOCK_DEPS) ## Contain-via-guard every SUID binary per res/binary-lock.yaml (ROOT)
-	if [ "$$(id -u)" != "0" ]; then \
-		echo "ERROR: install-lock needs root: sudo make install-lock" >&2; exit 1; \
-	fi
-	echo "==> Installing binary lock per res/binary-lock.yaml..."
-	# The generic guard binary is built once (build-binary-guard dep above);
-	# install-lock-runtime copies that single binary to every contained path.
-	# Mirrors docs/specifications/SPEC-BINARY-LOCK.md section 4.2
-	# (copy -> chown root:root -> chmod 0700 .real ->
-	# chattr +i -> stage guard -> dpkg-divert --rename -> mv guard -> <path>).
-	test -x scripts/install-lock-runtime && $(SCRIPT_BASH) scripts/guard-root-exec scripts/install-lock-runtime \
-		|| { echo "NOTICE: scripts/install-lock-runtime not yet implemented; SPEC-BINARY-LOCK.md section 4.2 documents the procedure." >&2; exit 1; }
+# The binary lock is deployed by deploy-guard from the sealed release tree
+# (scripts/install-lock-runtime, SPEC-BINARY-LOCK.md section 4.2).
+install-lock: ## REMOVED - use deploy-guard INSTALL_LOCK=true
+	echo "ERROR: make install-lock is removed. Use: sudo make deploy-guard INSTALL_LOCK=true" >&2
+	exit 1
 
 .PHONY: uninstall-lock
 uninstall-lock: ## Rollback contain-via-guard: restore .real -> original SUID path (ROOT)
@@ -564,11 +555,9 @@ build-yaml-edit: ## Build workspace-yaml-edit release binary (ROOT)
 	chown root:root "$(REPO_ROOT)/target"
 	find "$(REPO_ROOT)/target" -mindepth 1 -maxdepth 1 ! -name agent -exec chown -R root:root {} +
 
-install-yaml-edit: build-yaml-edit ## Install workspace-yaml-edit to /usr/bin (ROOT)
-	if [ "$$(id -u)" != "0" ]; then \
-		echo "ERROR: install-yaml-edit needs root: sudo make install-yaml-edit" >&2; exit 1; \
-	fi
-	install -o root -g root -m 0755 "$(REPO_ROOT)/target/release/workspace-yaml-edit" "$(YAML_EDIT)"
+install-yaml-edit: ## REMOVED - use deploy-guard
+	echo "ERROR: make install-yaml-edit is removed. Use: sudo make deploy-guard" >&2
+	exit 1
 
 # YAML recipes use the same guarded interpreter as all other automation.
 YAML_SH := $(SCRIPT_BASH)

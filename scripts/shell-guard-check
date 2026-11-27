@@ -4,8 +4,9 @@
 # Implements docs/specifications/SPEC-SHELL-GUARD.md section 12.3.
 # Verifies, without changing anything:
 #   - guard binary present at the resolved bash path, ELF, root:root
-#     0755, cap_dac_override=ep, hash-match against the repo build
-#     when available
+#     0755, cap_dac_override=ep, hash-match against the deployed
+#     release record (/usr/lib/workspace-guard/deployed-release, written
+#     by make deploy-guard) or, without one, the repo build
 #   - /usr/lib/workspace-guard/sealed/bash sealed: root:root 0700, chattr
 #     +i, hash equal to the diverted original
 #   - dpkg-divert present for the resolved bash path (targeting the sealed
@@ -112,6 +113,7 @@ SEALED_PKG_DIR="$SHG_ROOT/usr/lib/workspace-guard/sealed/pkg"
 DISTRIB_PATH="$SEALED_PKG_DIR/bash"
 APT_HOOK="$SHG_ROOT/etc/apt/apt.conf.d/99workspace-guard-shell"
 APT_CHECK="$SHG_ROOT/usr/lib/workspace-guard/apt-shell-check"
+DEPLOYED_RECORD="$SHG_ROOT/usr/lib/workspace-guard/deployed-release"
 CONFIG_DIR="$REPO_ROOT/config"
 
 PROBLEMS=0
@@ -160,7 +162,19 @@ else
     else
         bad "$BASH_PATH missing cap_dac_override=ep"
     fi
-    if [ -x "$GUARD_BIN" ]; then
+    if [ -f "$DEPLOYED_RECORD" ]; then
+        # make deploy-guard records the release it installed; that is the
+        # reference, not whatever the checkout last built.
+        rec_rev="$(sed -n 's/^rev=//p' "$DEPLOYED_RECORD")"
+        rec_sha="$(sed -n 's/^shell_guard_sha256=//p' "$DEPLOYED_RECORD")"
+        if [ -z "$rec_sha" ]; then
+            bad "$DEPLOYED_RECORD has no shell_guard_sha256"
+        elif [ "$(hash_of "$BASH_PATH")" = "$rec_sha" ]; then
+            ok "$BASH_PATH matches deployed release ${rec_rev:-unknown}"
+        else
+            bad "$BASH_PATH hash differs from deployed release ${rec_rev:-unknown} (sudo make deploy-guard)"
+        fi
+    elif [ -x "$GUARD_BIN" ]; then
         if [ "$(hash_of "$BASH_PATH")" = "$(hash_of "$GUARD_BIN")" ]; then
             ok "$BASH_PATH matches repo build"
         else

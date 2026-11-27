@@ -107,7 +107,7 @@ weaken, the posture of REQ-EXEC-120-124.
 - **REQ-LCK-031**: An apt post-invoke hook at
   `/etc/apt/apt.conf.d/99workspace-guard-binary-lock` shall detect when a
   package containing a contained binary is installed, upgraded, or removed,
-  and emit a warning directing the user to re-run `make install-lock`. The
+  and emit a warning directing the user to re-run `make deploy-guard INSTALL_LOCK=true`. The
   hook shall NOT reinstall guards on its own; it only warns.
 
 ### 1.5 Per-Binary Policy
@@ -188,7 +188,7 @@ weaken, the posture of REQ-EXEC-120-124.
     (identity switching, already SUID).
   - `cap_setpcap` for `/usr/bin/sudo` (transitive cap passing).
 - **REQ-CAP-062**: Any capability found on a binary that is not in the
-  allowlist shall be stripped via `setcap` during `make install-lock`. The
+  allowlist shall be stripped via `setcap` during `make deploy-guard INSTALL_LOCK=true`. The
   pre-strip state is recorded in `res/fcap-baseline.yaml` for audit.
 - **REQ-CAP-063**: The drift checker shall detect new file capabilities
   added after baseline and emit a WARNING. New caps on agent-accessible paths
@@ -336,7 +336,7 @@ weaken, the posture of REQ-EXEC-120-124.
   FIM if AIDE is not installed) to track: every `*.real` file, every guard
   binary, `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/sudoers`, and
   `/etc/sudoers.d/*`.
-- **REQ-AUD-161**: AIDE database init shall run after `make install-lock`
+- **REQ-AUD-161**: AIDE database init shall run after `make deploy-guard INSTALL_LOCK=true`
   and the database shall be stored at `/var/lib/aide/aide.db` (or
   `res/fim-baseline.sha256` if AIDE is absent).
 - **REQ-AUD-162**: `make drift-check` shall run AIDE `--check` (or
@@ -441,10 +441,12 @@ weaken, the posture of REQ-EXEC-120-124.
   runs `scripts/sync-gtfobins` and emits the YAML baselines to `res/`.
 - **REQ-MAKE-251**: The Makefile shall provide a `drift-check` target that
   runs `scripts/suid-drift-check` and exits non-zero on CRITICAL drift.
-- **REQ-MAKE-252**: The Makefile shall provide an `install-lock` target that
-  runs `scripts/sync-gtfobins` (to generate baselines) and then applies the
-  contain-via-guard procedure to every lock-surface binary. This target
-  requires root and shall print a warning before making changes.
+- **REQ-MAKE-252**: `make deploy-guard INSTALL_LOCK=true` shall apply the
+  contain-via-guard procedure (`scripts/install-lock-runtime`, run from the
+  sealed release tree) to every lock-surface binary. Later `deploy-guard`
+  runs shall redeploy the lock when it is already installed. This requires
+  root and shall print a warning before making changes. `make install-lock`
+  shall hard-fail and name `deploy-guard INSTALL_LOCK=true`.
 - **REQ-MAKE-253**: The Makefile shall provide an `install-sandbox` target
   that deploys the sandbox profiles to `config/sandbox/` and installs the
   launcher at `/usr/local/bin/workspace-sandbox-launcher`.
@@ -476,7 +478,7 @@ weaken, the posture of REQ-EXEC-120-124.
 
 ## Constraints
 
-- **Root required**: `make install-lock`, `make install-auditd`, and
+- **Root required**: `make deploy-guard INSTALL_LOCK=true`, `make install-auditd`, and
   `make uninstall-lock` require root. The sync script and drift checker do
   not require root (they read-only scan).
 - **No purge**: No binary is ever removed. The disposition is always

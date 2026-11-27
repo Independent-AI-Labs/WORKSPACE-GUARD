@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# 29-deploy-guard.bats: fixture tests for the release deploy pipeline.
+# guard-preflight runs against fake CI/host/release trees; deploy-guard is
+# exercised only up to argument and privilege validation (the real run needs
+# root, the sealed CI toolchain and a clean main checkout).
+
+load lib/harness
+
+PREFLIGHT="$GUARD_ROOT/scripts/guard-preflight"
+DEPLOY="$GUARD_ROOT/scripts/deploy-guard"
+P=/usr/lib/workspace-guard/inline-scan
+
+setup() {
+    guard_setup
+    CI="$TEST_TMPDIR/ci"
+    HOST="$TEST_TMPDIR/host"
+    REL="$TEST_TMPDIR/release"
+    AUDIT="$TEST_TMPDIR/audit.log"
+    mkdir -p "$CI/scripts" "$HOST/usr/lib/workspace-guard" "$REL/res"
+    printf 'exec %s "$@"\n' "$P" > "$CI/scripts/consumer"
+    : > "$HOST$P"
+    : > "$AUDIT"
+    ci_index
+    export CI_DIR="$CI" GUARD_PREFLIGHT_HOST_ROOT="$HOST" GUARD_AUDIT_LOG="$AUDIT"
+    unset GUARD_PREFLIGHT_OVERRIDE
+}
+
+teardown() { guard_teardown; }
+
+# The deployed CI is a git checkout; the preflight lists its tracked files.
+ci_index() {
+    git -C "$CI" init -q
+    git -C "$CI" add -A
+}
+
+@test "preflight: passes with a notice when no CI is deployed" {
+    run env CI_DIR="$TEST_TMPDIR/absent" bash "$PREFLIGHT" "$REL"
+    assert_success
+    assert_output --partial "no deployed CI"
+}
+
+@test "preflight: passes when the release provides every referenced path" {
+    printf '%s\n' "$P" > "$REL/res/provided-host-paths.txt"
+    run bash "$PREFLIGHT" "$REL"
+    assert_success
+    assert_output --partial "OK: release keeps every host path"
+}
+
+@test "preflight: refuses a release that drops a used host path" {
+    printf '# empty\n' > "$REL/res/provided-host-paths.txt"
+    run bash "$PREFLIGHT" "$REL"
+    [ "$status" -eq 1 ]
+    assert_output --partial "drops host paths"
+    assert_output --partial "$P"
+    [ ! -s "$AUDIT" ]
+}
+
+@test "preflight: a path absent on the host is not dropped" {
+    rm -f "$HOST$P"
+    run bash "$PREFLIGHT" "$REL"
+    assert_success
+    assert_output --partial "absent on host"
+}
+
+@test "preflight: markdown references are ignored" {
+    rm -f "$CI/scripts/consumer"
+    printf 'see %s\n' "$P" > "$CI/README.md"
+    git -C "$CI" rm -q --cached scripts/consumer
+    ci_index
+    run bash "$PREFLIGHT" "$REL"
+    assert_success
+    assert_output --partial "(0 checked)"
+}
+
+@test "preflight: manifest entries outside the prefix are a usage error" {
+    printf '/etc/passwd\n' > "$REL/res/provided-host-paths.txt"
+    run bash "$PREFLIGHT" "$REL"
+    [ "$status" -eq 2 ]
+}
+
+@test "preflight: override needs a 20+ char reason" {
+    run env GUARD_PREFLIGHT_OVERRIDE=short bash "$PREFLIGHT" "$REL"
+    [ "$status" -eq 1 ]
+    assert_output --partial "at least 20 characters"
+    [ ! -s "$AUDIT" ]
+}
+
+@test "preflight: override is audited before the release proceeds" {
+    run env GUARD_PREFLIGHT_OVERRIDE="consumer redeploy follows in five minutes" \
+        GUARD_PREFLIGHT_REV=abc123 bash "$PREFLIGHT" "$REL"
+    assert_success
+    run cat "$AUDIT"
+    assert_output --partial "preflight-override"
+    assert_output --partial "rev=abc123"
+    assert_output --partial "dropped=$P"
+    assert_output --partial "reason=consumer redeploy follows in five minutes"
+}
+
+@test "preflight: override aborts when the audit sink is missing" {
+    rm -f "$AUDIT"
+    run env GUARD_PREFLIGHT_OVERRIDE="consumer redeploy follows in five minutes" \
+        bash "$PREFLIGHT" "$REL"
+    [ "$status" -eq 3 ]
+}
+
+@test "preflight: the shipped manifest covers what the live guard installs" {
+    local m="$GUARD_ROOT/res/provided-host-paths.txt"
+    grep -qx '/usr/lib/workspace-guard/inline-scan' "$m"
+    grep -qx '/usr/lib/workspace-guard/sealed/bash' "$m"
+}
+
+@test "deploy-guard: rejects unknown arguments" {
+    run bash "$DEPLOY" --bogus
+    assert_failure
+    assert_output --partial "unknown argument: --bogus"
+}
+
+@test "deploy-guard: --rev needs a value" {
+    run bash "$DEPLOY" --rev
+    assert_failure
+    assert_output --partial "--rev requires a commit argument"
+    run bash "$DEPLOY" --rev=
+    assert_failure
+    assert_output --partial "--rev requires a commit argument"
+}
+
+@test "deploy-guard: refuses non-root before touching the host" {
+    [ "$(id -u)" != 0 ] || skip "needs a non-root user"
+    run bash "$DEPLOY" --rev HEAD --install-lock
+    assert_failure
+    assert_output --partial "run as root"
+}
+
+@test "deploy-guard: pins the orchestrator to the reviewed HEAD blob" {
+    grep -q 'show "\$head:scripts/deploy-guard"' "$DEPLOY"
+    grep -q 'merge-base --is-ancestor' "$DEPLOY"
+    grep -q 'GUARD_PREFLIGHT_REV=\$rev' "$DEPLOY"
+}
+
+@test "deploy-guard: carries host-local config in as regular files only" {
+    grep -q 'for local_cfg in agent-git-identity host-provision.yaml home-lock-users.yaml' "$DEPLOY"
+    grep -q 'host-local config is not a regular file' "$DEPLOY"
+}

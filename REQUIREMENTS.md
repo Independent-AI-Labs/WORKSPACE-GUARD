@@ -159,7 +159,7 @@ The core insight: if the _real_ binary is mode 0700 root:root and the _guard_ bi
 ### 8. Deployment And Installation
 
 - **REQ-GGUARD-140**: Git guard deployment shall use only `make build-guard` and
-  `make install-guard-host-exec`; generic `make install` shall not modify Git.
+  `make deploy-guard`; generic `make install` shall not modify Git.
 - **REQ-GGUARD-141**: Installation shall notify the operator before relocating
   system Git or installing a capability-enabled replacement.
 - **REQ-GGUARD-142**: The isolated package shall be built unprivileged under the

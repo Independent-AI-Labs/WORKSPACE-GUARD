@@ -39,7 +39,7 @@ compiled binary, not a script.
 
 The installation/deployment procedure is specified in
 [SPEC-SHELL-GUARD](../specifications/SPEC-SHELL-GUARD.md) §12 and is
-handled by `make install-shell-guard`.
+handled by `make deploy-guard`.
 
 ---
 
@@ -553,16 +553,45 @@ handled by `make install-shell-guard`.
 
 ## 7. Deployment and Installation (REQ-SHG-600 series)
 
-- **REQ-SHG-600**: Installation shall be via `make install-shell-guard`
-  (script `scripts/install-shell-guard`), root-only, and shall be wired
+- **REQ-SHG-600**: Installation shall be via `sudo make deploy-guard`
+  only, root-only. It runs `scripts/install-shell-guard` from the sealed
+  release tree (REQ-SHG-610), never from the working tree. It shall be wired
   into the canonical operator flow (`scripts/guard-operator.sh`):
-  `make guard-up` shall install the shell guard alongside the git
-  guard (both guards in one bring-up), `make guard-down` shall remove
-  it (before the git guard), `make guard-refresh` shall reconcile it,
-  and `make guard-check` shall include its health. Until the shell
-  guard scripts exist, the operator flow shall skip it with a NOTICE
-  rather than failing. `make uninstall-shell-guard` shall fully
-  reverse the install.
+  `make guard-up` shall deploy when the git or shell guard needs install
+  (both guards in one bring-up), `make guard-down` shall remove the shell
+  guard (before the git guard), `make guard-refresh` shall redeploy,
+  and `make guard-check` shall include its health. `make uninstall-shell-guard`
+  shall fully reverse the install. `make install-shell-guard` shall hard-fail
+  and name `deploy-guard`.
+
+- **REQ-SHG-610**: `make deploy-guard [REV=<commit>] [INSTALL_LOCK=true]`
+  (`scripts/deploy-guard`) shall deploy every guard component (shell guard,
+  git guard and exempt registry, `workspace-yaml-edit`, and the binary lock
+  when it is already installed or `INSTALL_LOCK=true`) from one reviewed
+  revision:
+  - the checkout shall be on `main`, with HEAD equal to `origin/main` and no
+    tracked changes; the staged orchestrator shall match the HEAD blob;
+  - REV is `origin/main` unless REV= names a committed ancestor of it
+    (rollback);
+  - root clones REV into a root-owned candidate; the checkout owner runs
+    `make test`, `make test-shell` and the release builds with the sealed CI
+    toolchain; root then verifies ownership and modes, and seals the tree;
+  - gitignored host-local config (`agent-git-identity`, `host-provision.yaml`,
+    `home-lock-users.yaml`) is copied in as regular files only;
+  - `scripts/guard-preflight` shall refuse a release whose
+    `res/provided-host-paths.txt` drops a `/usr/lib/workspace-guard/` path
+    that the deployed WORKSPACE-CI references and that exists on the host.
+    `GUARD_PREFLIGHT_OVERRIDE="<reason, 20+ chars>"` installs anyway, only
+    after the override is appended to the audit sink. A host with no
+    deployed CI passes with a notice;
+  - the tree is published to `/var/lib/workspace-guard/deploy/current`, the
+    installers run from there, `/usr/lib/workspace-guard/deployed-release`
+    records `rev`, `tree` and `shell_guard_sha256`, and a deploy line is
+    appended to `/var/log/workspace-guard/current`;
+  - on failure the previous published tree is restored and the candidate
+    removed.
+  `shell-guard-check` shall compare `/usr/bin/bash` against
+  `shell_guard_sha256` when the record exists.
 
 - **REQ-SHG-601**: Install shall relocate the real shell: copy the
   resolved bash path to `/usr/lib/workspace-guard/sealed/bash`, create the

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# guard-preflight: refuse a guard release that drops a host path the
+# deployed WORKSPACE-CI still uses (consumer first, then provider).
+#
+# A path counts as dropped when the deployed CI references it, it exists
+# on the host now, and the release manifest (res/provided-host-paths.txt
+# in the release tree) does not list it. Paths are matched exactly; a
+# directory entry ("/x/") does not cover files below it.
+#
+# Usage: guard-preflight RELEASE_ROOT
+#
+# Environment:
+#   GUARD_PREFLIGHT_OVERRIDE  reason (20+ chars) to install anyway; the
+#                             override is appended to the audit sink first
+#                             and the run aborts if that append fails
+#   GUARD_PREFLIGHT_REV       release revision recorded in the audit line
+#   CI_DIR                    deployed CI root (default /opt/workspace-ci)
+# Test hooks:
+#   GUARD_PREFLIGHT_HOST_ROOT prefix for host existence checks
+#   GUARD_AUDIT_LOG           audit sink (default /var/log/workspace-guard/current)
+#
+# Exit: 0 pass (or audited override), 1 refused, 2 usage, 3 audit failure.
+set -euo pipefail
+
+readonly PREFIX=/usr/lib/workspace-guard/
+readonly PATH_RE='/usr/lib/workspace-guard/[A-Za-z0-9._/-]*'
+
+die() { printf 'guard-preflight: ERROR: %s\n' "$*" >&2; exit "${2:-1}"; }
+note() { printf 'guard-preflight: %s\n' "$*"; }
+
+[[ $# -eq 1 ]] || die "usage: guard-preflight RELEASE_ROOT" 2
+release_root=$1
+[[ -d $release_root ]] || die "release root is not a directory: $release_root" 2
+ci_root=${CI_DIR:-/opt/workspace-ci}
+host_root=${GUARD_PREFLIGHT_HOST_ROOT:-}
+audit_log=${GUARD_AUDIT_LOG:-/var/log/workspace-guard/current}
+manifest="$release_root/res/provided-host-paths.txt"
+
+if [[ ! -d $ci_root ]]; then
+    note "no deployed CI at $ci_root; nothing to check"
+    exit 0
+fi
+
+declare -A provided=()
+if [[ -f $manifest ]]; then
+    while IFS= read -r line; do
+        [[ -z $line || $line == \#* ]] && continue
+        [[ $line == "$PREFIX"* ]] || die "manifest entry outside $PREFIX: $line" 2
+        provided[$line]=1
+    done < "$manifest"
+else
+    note "release has no manifest ($manifest); it provides no listed paths"
+fi
+
+# Deployed CI files that can carry a runtime reference. Markdown is
+# documentation (history, audits) and never resolves a host path.
+files=()
+if [[ -e $ci_root/.git ]]; then
+    list=$(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
+        git -C "$ci_root" ls-files) || die "cannot list tracked files in $ci_root"
+    while IFS= read -r rel; do
+        [[ -n $rel && $rel != *.md && -f $ci_root/$rel ]] && files+=("$ci_root/$rel")
+    done <<< "$list"
+else
+    while IFS= read -r -d '' f; do
+        [[ $f != *.md ]] && files+=("$f")
+    done < <(find "$ci_root" -xdev -type f -print0)
+fi
+
+declare -A referenced=()
+if [[ ${#files[@]} -gt 0 ]]; then
+    # grep: 0 match, 1 no match, 2 error. -I skips binary files.
+    rc=0
+    matches=$(grep -ohIE -- "$PATH_RE" "${files[@]}") || rc=$?
+    [[ $rc -le 1 ]] || die "scanning $ci_root failed (grep status $rc)"
+    while IFS= read -r p; do
+        [[ -z $p ]] && continue
+        while [[ $p == *. ]]; do p=${p%.}; done
+        [[ $p == "$PREFIX"* && $p != "$PREFIX" ]] || continue
+        referenced[$p]=1
+    done <<< "$matches"
+fi
+
+dropped=()
+for p in "${!referenced[@]}"; do
+    [[ -n ${provided[$p]:-} ]] && continue
+    if [[ -e $host_root$p ]]; then
+        dropped+=("$p")
+    else
+        note "referenced but absent on host (not dropped): $p"
+    fi
+done
+
+if [[ ${#dropped[@]} -eq 0 ]]; then
+    note "OK: release keeps every host path the deployed CI references (${#referenced[@]} checked)"
+    exit 0
+fi
+
+mapfile -t dropped < <(printf '%s\n' "${dropped[@]}" | sort)
+printf 'guard-preflight: release drops host paths the deployed CI still uses:\n' >&2
+printf '  %s\n' "${dropped[@]}" >&2
+
+reason=${GUARD_PREFLIGHT_OVERRIDE:-}
+if [[ -z $reason ]]; then
+    printf 'guard-preflight: deploy the CI consumer first (sudo make deploy-ci), or set\n' >&2
+    printf '  GUARD_PREFLIGHT_OVERRIDE="<reason, 20+ chars>" to install anyway (audited)\n' >&2
+    exit 1
+fi
+[[ ${#reason} -ge 20 ]] || die "GUARD_PREFLIGHT_OVERRIDE reason must be at least 20 characters"
+[[ $reason != *$'\n'* ]] || die "GUARD_PREFLIGHT_OVERRIDE reason must be one line"
+[[ -f $audit_log && ! -L $audit_log ]] || die "audit sink missing; override not recorded: $audit_log" 3
+ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+joined=$(IFS=,; printf '%s' "${dropped[*]}")
+line="$ts deploy-guard preflight-override user=${SUDO_USER:-root} rev=${GUARD_PREFLIGHT_REV:-unknown} dropped=$joined reason=$reason"
+printf '%s\n' "$line" >> "$audit_log" || die "audit sink append failed; override not recorded: $audit_log" 3
+printf 'guard-preflight: WARNING: override recorded to %s; continuing\n' "$audit_log" >&2
+exit 0

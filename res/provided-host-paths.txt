@@ -1,0 +1,30 @@
+# Host paths a WORKSPACE-GUARD release provides (or keeps) under
+# /usr/lib/workspace-guard. scripts/guard-preflight compares this list
+# with the paths the deployed WORKSPACE-CI references: a referenced path
+# that exists on the host but is not listed here would be dropped by the
+# release, so deploy-guard refuses it (consumer first, then provider).
+#
+# One absolute path per line, exact match. A trailing "/" names a
+# directory; it does not cover the files below it. Update this list in
+# the same commit that adds, moves, or removes a host path.
+/usr/lib/workspace-guard/
+/usr/lib/workspace-guard/agent-git-identity
+/usr/lib/workspace-guard/apt-check.sh
+/usr/lib/workspace-guard/apt-shell-check
+/usr/lib/workspace-guard/deployed-release
+/usr/lib/workspace-guard/deployment-class
+/usr/lib/workspace-guard/git-ssh-wrapper
+/usr/lib/workspace-guard/home-lock-state.yaml
+/usr/lib/workspace-guard/host-provision.ok
+/usr/lib/workspace-guard/inline-scan
+/usr/lib/workspace-guard/sealed/
+/usr/lib/workspace-guard/sealed/bash
+/usr/lib/workspace-guard/sealed/dash
+/usr/lib/workspace-guard/sealed/git
+/usr/lib/workspace-guard/sealed/pkg/
+/usr/lib/workspace-guard/sealed/pkg/bash
+/usr/lib/workspace-guard/sealed/pkg/dash
+/usr/lib/workspace-guard/sealed/pkg/git
+/usr/lib/workspace-guard/sealed/pkg/git-core/git
+/usr/lib/workspace-guard/ssh-keys/
+/usr/lib/workspace-guard/workspace-root

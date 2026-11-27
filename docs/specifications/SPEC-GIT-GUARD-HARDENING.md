@@ -307,7 +307,7 @@ bounded line scan and grants nothing from drifted state: absent, untrusted, or
 malformed registry state falls back to the normal contract path and any drift is
 a REQ-GGUARD-112 runtime warning, never swallowed.
 
-The registry is provisioned by `make install-guard-host-exec` (REQ-GGUARD-182),
+The registry is provisioned by `make deploy-guard` (REQ-GGUARD-182),
 mutated only through the sudo-gated `workspace-yaml-edit` editor (REQ-YE-301
 schema, REQ-YE-800 immutable-flag preservation, REQ-YE-600 mutation audit), and
 reconciled with `.git/hooks/*` and the tier registries under REQ-GGUARD-178. An

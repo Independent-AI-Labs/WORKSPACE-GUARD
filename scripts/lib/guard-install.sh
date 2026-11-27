@@ -13,12 +13,12 @@ install_guard_binary() {
     local guard_bin="${1:-$GUARD_BIN}"
     if grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status; then
         log_error "Installer shell has NoNewPrivs=1; sudo cannot gain privileges here."
-        log_error "Run from SSH/TTY root session: sudo make install-guard-host-exec"
+        log_error "Run from SSH/TTY root session: sudo make deploy-guard"
         return 1
     fi
     if [[ ! -f "$guard_bin" ]]; then
         log_error "Guard binary not found at $guard_bin"
-        log_error "Run 'make build-guard' first to build the binary, then: make install-guard-host-exec"
+        log_error "Install via: sudo make deploy-guard"
         return 1
     fi
     if ! file "$guard_bin" | grep -q ELF; then
@@ -36,7 +36,7 @@ install_guard_binary() {
     if [[ -z "$install_mode" ]]; then
         log_error "No build-mode marker at ${guard_bin}.mode and no in-process build mode."
         log_error "Binary build mode (capability vs root-only) unknown; refusing to guess."
-        log_error "Build via 'make build-guard' (records mode), then 'make install-guard-host-exec'."
+        log_error "Install via: sudo make deploy-guard (records mode)."
         return 1
     fi
     if [[ "$install_mode" != "capability" && "$install_mode" != "root-only" ]]; then
@@ -73,7 +73,7 @@ install_guard_binary() {
             echo ""
             echo -e "${RED}${BOLD}  !! $nr_count non-root login user(s) detected.${NC}"
             echo -e "${RED}${BOLD}     Their git will be BROKEN by root-only mode.${NC}"
-            echo -e "${RED}${BOLD}     For non-root users, use: make build-guard && make install-guard-host-exec${NC}"
+            echo -e "${RED}${BOLD}     For non-root users, use: sudo make deploy-guard${NC}"
         fi
         echo ""
         echo "Root-only is intended ONLY for root/PRoot/container environments."
@@ -114,8 +114,8 @@ install_guard_binary() {
     if [[ "$install_mode" == "root-only" && "${nr_count:-0}" -gt 0 ]]; then
         if [[ "${FORCE_ROOT_ONLY:-0}" != "1" ]]; then
             log_error "Refusing root-only install: ${nr_count} non-root login user(s) would lose git access."
-            log_error "Multi-user host: use capability mode -> make build-guard && make install-guard-host-exec"
-            log_error "To override (non-root git WILL break): FORCE_ROOT_ONLY=1 make install-guard-host-exec"
+            log_error "Multi-user host: use capability mode -> sudo make deploy-guard"
+            log_error "To override (non-root git WILL break): FORCE_ROOT_ONLY=1 sudo make deploy-guard"
             return 1
         fi
         log_warn "FORCE_ROOT_ONLY=1: proceeding despite ${nr_count} non-root users (their git will break)."
@@ -289,7 +289,7 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 if dpkg -l git | grep -q '^ii' && [[ ! -f /usr/lib/workspace-guard/sealed/git ]]; then
-    echo '[WARN] Git package changed but workspace guard not detected. Re-run: make install-guard-host-exec' >&2
+    echo '[WARN] Git package changed but workspace guard not detected. Re-run: sudo make deploy-guard' >&2
 fi
 if [[ -f /usr/lib/workspace-guard/sealed/pkg/git ]]; then
     chmod 0700 /usr/lib/workspace-guard/sealed/pkg/git
@@ -300,7 +300,7 @@ if [[ -f /usr/lib/workspace-guard/sealed/pkg/git-core/git ]]; then
     chown root:root /usr/lib/workspace-guard/sealed/pkg/git-core/git
 fi
 if [[ -e /usr/lib/git-core/git && ! -L /usr/lib/git-core/git ]]; then
-    echo '[WARN] Git exec path /usr/lib/git-core/git is unguarded. Re-run: make install-guard-host-exec' >&2
+    echo '[WARN] Git exec path /usr/lib/git-core/git is unguarded. Re-run: sudo make deploy-guard' >&2
 fi
 EOF
         chmod 755 /usr/lib/workspace-guard/apt-check.sh
@@ -483,7 +483,7 @@ EOF
 
     if [[ $functional_errors -ne 0 ]]; then
         log_error "Guard installed but agent cannot run git"
-        log_error "Fix host-exec delivery, then: sudo make install-guard-host-exec"
+        log_error "Fix host-exec delivery, then: sudo make deploy-guard"
         return 1
     fi
 

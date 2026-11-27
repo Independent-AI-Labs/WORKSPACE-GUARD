@@ -121,6 +121,14 @@ an agent-owned or forged copy grants nothing. Repositories outside the recorded
 workspace root are already outside CI-contract scope, but the H4 rule still
 blocks an out-of-tree clone whose remote points at a provisioned host.
 
+## Guard installs are release deploys
+
+The only install path is the operator's `sudo make deploy-guard` (build,
+tests, seal, preflight, install from origin/main; REQ-SHG-610). Agents push
+the change, then hand the command to the operator. The old working-tree
+targets (`install-shell-guard`, `install-guard-host-exec`, `install-lock`, ...)
+hard-fail. Never install from the checkout by another route.
+
 ## Verify before declaring done
 
 - `make test-shell` - bats suite (gated in `check-push`; must be green)

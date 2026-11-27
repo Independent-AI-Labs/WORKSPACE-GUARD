@@ -356,7 +356,7 @@ Not for nested virt / macOS hosts.
 
 Per [PLAN-GUARD-DEPLOYMENT-RECONCILIATION](../PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md):
 
-- Run `make install-guard-host-exec` (Program I).
+- Run `make deploy-guard` (Program I).
 - **Do not** rely on `workspace-agent@` for IDE terminals.
 - **Do** wrap agent commands: IDE / MCP / Grok exec hook calls
   `workspace-sandbox-launcher --profile auto --` before `make`, `cargo`,
@@ -381,10 +381,10 @@ For workloads under `workspace-agent@.service`:
 ```bash
 make build-guard
 make build-sandbox-launcher
-sudo make install-guard-host-exec      # Program I ,  mandatory on vm-ws
+sudo make deploy-guard      # Program I ,  mandatory on vm-ws
 sudo make install-sandbox              # launcher + unit + policy render ,  IDE hook separate
 # Optional, same host:
-sudo make install-lock                 # Program II-A
+sudo make deploy-guard INSTALL_LOCK=true                 # Program II-A
 sudo make install-home-lock            # Program III
 sudo make install-auditd               # Program II-C
 ```

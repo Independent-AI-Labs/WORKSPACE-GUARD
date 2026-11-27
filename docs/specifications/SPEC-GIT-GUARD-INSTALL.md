@@ -353,8 +353,8 @@ sudo make install-host-stack
 ```
 
 `install-host-stack` runs `provision-host` (admin account, password gate,
-fleet sudo strip, per-user git/SSH, home-lock) then `install-guard-host-exec`.
-When `user_management.enabled: true`, `install-guard-host-exec` alone is
+fleet sudo strip, per-user git/SSH, home-lock) then `deploy-guard`.
+When `user_management.enabled: true`, `deploy-guard` alone is
 **refused** until provision completes.
 
 Legacy per-step bootstrap (still valid when user management is disabled):
@@ -363,7 +363,7 @@ Legacy per-step bootstrap (still valid when user management is disabled):
 cp config/home-lock-users.yaml.example config/home-lock-users.yaml
 sudo make provision-git-identities
 sudo make install-home-lock
-sudo make install-guard-host-exec
+sudo make deploy-guard
 ```
 
 After bootstrap, agent commits use the provisioned identity with no
@@ -371,7 +371,7 @@ writable git config path.
 
 ### 5.9 Exempt-Project Registry Provisioning
 
-`install-guard-host-exec` idempotently provisions the host exempt-project
+`deploy-guard` (via `scripts/install-exempt-registry`) idempotently provisions the host exempt-project
 registry (REQ-GGUARD-182, SPEC-GIT-GUARD §6.5). It creates
 `/etc/workspace-guard/` as `root:root` exact mode `0755` if absent, and creates
 `/etc/workspace-guard/exempt-projects.yaml` as `root:root` exact mode `0644`,

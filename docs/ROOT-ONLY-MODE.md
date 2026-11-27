@@ -95,10 +95,10 @@ Or via the Makefile:
 ```bash
 make build-guard          # records build mode in .mode marker
 BUILD_MODE=root-only make build-guard   # explicit root-only build
-make install-guard-host-exec   # capability build only; root-only uses separate CI paths
+make deploy-guard   # capability build only; root-only uses separate CI paths
 ```
 
-Root-only installation does not use `install-guard-host-exec`. Build with
+Root-only installation does not use `deploy-guard`. Build with
 `BUILD_MODE=root-only` and install via documented Podman Tier 2 / PRoot paths only.
 
 ## Runtime Behavior

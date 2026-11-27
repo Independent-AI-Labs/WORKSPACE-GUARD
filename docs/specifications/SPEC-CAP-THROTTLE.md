@@ -79,7 +79,7 @@ capability and records the pre-strip state in the baseline for audit.
 ```yaml
 # config/cap-allowlist.yaml
 # Per-path capability allowlist. Any capability NOT listed here for a
-# given path is stripped during `make install-lock`.
+# given path is stripped during `make deploy-guard INSTALL_LOCK=true`.
 #
 # Format:
 #   path:

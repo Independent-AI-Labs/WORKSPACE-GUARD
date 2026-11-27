@@ -18,7 +18,7 @@ operator path exists. On `vm-ws` specifically:
 - `su root` fails (no usable root password in interactive sessions)
 - Removing `agent` from `sudo` without a tested admin account bricks maintenance
 
-Install today (`make install-guard-host-exec`) does not manage users, sudoers,
+Install today (`make deploy-guard`) does not manage users, sudoers,
 or the full guard stack. Operators run ad-hoc steps and risk locking themselves
 out.
 
@@ -65,7 +65,7 @@ guard_stack:
 ```
 
 When `user_management.enabled: false`, `provision-host` runs phases 4-5 only
-(identity + guard stack) and `install-guard-host-exec` does not require the
+(identity + guard stack) and `deploy-guard` does not require the
 completion marker.
 
 ---
@@ -176,10 +176,14 @@ Keys live under `/usr/lib/workspace-guard/ssh-keys/<user>/id_ed25519` (root
 
 From repo root, as root:
 
-1. `make install-guard-stack` (always runs `build-guard` or `build-host-stack`)
+1. `make deploy-guard` (REQ-SHG-610: builds, tests and seals the reviewed
+   release, then installs from it; `guard_stack.install_lock` maps to
+   `INSTALL_LOCK`). It needs the deployed WORKSPACE-CI toolchain at
+   `/opt/workspace-ci`; on a host without it, phase 5 fails and names the
+   missing CI deploy.
 2. Fleet sudo state unchanged by provision (audit only)
 
-Phase 5 runs with `GUARD_PROVISION_CONTEXT=1` so `install-guard-host-exec` does
+Phase 5 runs with `GUARD_PROVISION_CONTEXT=1` so the git-guard install does
 not re-enter the provision gate mid-orchestration. Write completion marker
 `/usr/lib/workspace-guard/host-provision.ok` and install effective config to
 `/etc/workspace-guard/host-provision.yaml` **only after all requested phase-5
@@ -200,7 +204,7 @@ When **all** of the following hold:
 
 - `config/host-provision.yaml` exists
 - `user_management.enabled: true` in that file
-- Target is `install-guard-host-exec` / `install_guard_host_exec()`
+- Target is `deploy-guard` (git-guard step `install_guard_host_exec()`)
 
 `CI/lib/guard-host-exec.sh` shall **refuse** install unless:
 

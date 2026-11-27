@@ -32,7 +32,7 @@ MODE="${1:-install-host-exec}"  # install-host-exec | check-host-exec | uninstal
 
 _guard_removed_target_error() {
     local removed_target="$1" replacement="$2"
-    log_error "make $removed_target is removed. Use: make $replacement"
+    log_error "make $removed_target is removed. Use: sudo make $replacement"
     exit 1
 }
 
@@ -305,7 +305,7 @@ case "$MODE" in
         _run_guard_install_with_drift_check "$GUARD_BIN"
         ;;
     install-only|install|reinstall)
-        _guard_removed_target_error install-guard install-guard-host-exec
+        _guard_removed_target_error install-guard deploy-guard
         ;;
     *) log_error "Unknown mode: $MODE"; exit 1 ;;
 esac

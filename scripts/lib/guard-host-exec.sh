@@ -76,13 +76,13 @@ guard_assert_host_profile_host_exec() {
     fi
     if [[ "$expected" != "$GUARD_HOST_EXEC_CLASS" ]]; then
         log_error "Host '$host' is bound to class '$expected', not host-exec"
-        log_error "Refusing install-guard-host-exec on wrong deployment class."
+        log_error "Refusing host-exec install on wrong deployment class."
         return 1
     fi
     actual="$(_guard_capture_line guard_read_deployment_class)"
     if [[ -n "$actual" && "$actual" != "$GUARD_HOST_EXEC_CLASS" ]]; then
         log_error "Installed deployment class is '$actual' (expected host-exec)"
-        log_error "Run: sudo make uninstall-guard, then sudo make install-guard-host-exec"
+        log_error "Run: sudo make uninstall-guard, then sudo make deploy-guard"
         return 1
     fi
     return 0

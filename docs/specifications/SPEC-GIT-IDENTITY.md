@@ -99,7 +99,7 @@ Manual per-user provision:
 ```bash
 sudo make provision-git-identities --admin-from config/host-provision.yaml
 sudo make install-home-lock
-sudo make install-guard-host-exec
+sudo make deploy-guard
 ```
 
 The `--admin-from` flag provisions the break-glass admin account from

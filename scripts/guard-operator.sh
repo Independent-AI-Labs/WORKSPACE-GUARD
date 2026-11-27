@@ -15,7 +15,7 @@ REPO_CFG="$REPO_ROOT/config/host-provision.yaml"
 usage() {
     printf 'Usage: %s <up|refresh|check|down>\n' "$0"
     printf '  up      Idempotent bring-up (provision + git/shell guards + stage exec policy)\n'
-    printf '  refresh Rebuild and force reinstall git/shell guards + stage exec policy\n'
+    printf '  refresh Redeploy the guard stack (make deploy-guard) + stage exec policy\n'
     printf '  check   Read-only health check (git/shell guards + exec policy)\n'
     printf '  down    Unstage exec policy, then remove shell + git guards; keep provision state\n'
 }
@@ -90,17 +90,13 @@ _shell_guard_needs_install() {
     return 1
 }
 
-_shell_guard_up() {
-    if ! _shell_guard_available; then
-        echo "==> guard-up: shell guard not yet implemented (skip; SPEC-SHELL-GUARD)"
-        return 0
-    fi
-    if _shell_guard_needs_install; then
-        echo "==> guard-up: installing shell guard"
-        make -C "$REPO_ROOT" install-shell-guard
-        return 0
-    fi
-    echo "==> guard-up: shell guard already healthy"
+_shell_guard_up_needed() {
+    _shell_guard_available && _shell_guard_needs_install
+}
+
+# Every install goes through the reviewed release path (deploy-guard).
+_deploy_guard() {
+    make -C "$REPO_ROOT" deploy-guard
 }
 
 _exec_policy_available() {
@@ -128,29 +124,19 @@ guard_up() {
         echo "==> guard-up: running full host provision"
         make -C "$REPO_ROOT" provision-host
     fi
-    if _guard_needs_install; then
-        if _user_mgmt_enabled && [[ -f "$MARKER" ]]; then
-            echo "==> guard-up: installing guard stack (provision marker present)"
-            GUARD_PROVISION_CONTEXT=1 make -C "$REPO_ROOT" install-guard-stack
-        else
-            echo "==> guard-up: installing git guard"
-            make -C "$REPO_ROOT" install-guard-host-exec
-        fi
+    if _guard_needs_install || _shell_guard_up_needed; then
+        echo "==> guard-up: deploying the guard stack from the reviewed release"
+        _deploy_guard
     else
-        echo "==> guard-up: git guard already healthy"
+        echo "==> guard-up: git and shell guards already healthy"
     fi
-    _shell_guard_up
     _exec_policy_stage
 }
 
 guard_refresh() {
     require_root
-    echo "==> guard-refresh: rebuild + force reinstall"
-    make -C "$REPO_ROOT" reconcile-guard-host-exec
-    if _shell_guard_available; then
-        echo "==> guard-refresh: reconcile shell guard"
-        make -C "$REPO_ROOT" install-shell-guard
-    fi
+    echo "==> guard-refresh: redeploy the guard stack from the reviewed release"
+    _deploy_guard
     _exec_policy_stage
 }
 

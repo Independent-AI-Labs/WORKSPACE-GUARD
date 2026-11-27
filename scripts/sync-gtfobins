@@ -15,7 +15,7 @@
 #   res/canonical-sources.sha256  (--verify only)
 #
 # This script does NOT require root. It does read-only discovery of the
-# live SUID/CAP surface. Installing guards (make install-lock) requires root
+# live SUID/CAP surface. Installing guards (sudo make deploy-guard INSTALL_LOCK=true) requires root
 # and is a separate step.
 #
 # Requirements: bash, curl, find, getcap, sha256sum, stat, awk, grep, sed.

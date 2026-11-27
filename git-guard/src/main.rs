@@ -259,7 +259,7 @@ fn deployment_class_hint(class: DeploymentClass) -> &'static str {
     match class {
         DeploymentClass::HostExec => {
             "deployment-class host-exec: file capabilities on /usr/bin/git required \
-             (NoNewPrivs must be 0); run make install-guard-host-exec"
+             (NoNewPrivs must be 0); run sudo make deploy-guard"
         }
         DeploymentClass::SandboxService => {
             "deployment-class sandbox-service: ambient capabilities required from \
@@ -267,7 +267,7 @@ fn deployment_class_hint(class: DeploymentClass) -> &'static str {
         }
         DeploymentClass::Unknown => {
             "deployment-class missing or unknown in /usr/lib/workspace-guard/deployment-class; \
-             run make install-guard-host-exec"
+             run sudo make deploy-guard"
         }
     }
 }

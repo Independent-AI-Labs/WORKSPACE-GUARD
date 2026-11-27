@@ -19,7 +19,7 @@ The replacement is a **Rust binary** installed as a **capability-enabled** execu
 
 For environments where file capabilities are unavailable (PRoot, containers running as root), a **root-only mode** (`--features root-only`) provides a soft barrier with the same policy engine.
 
-This document specifies the requirements for the Rust binary. The installation/deployment procedure is specified in [SPEC-GIT-GUARD-DEPLOYMENT](../specifications/SPEC-GIT-GUARD-DEPLOYMENT.md) and is handled by `make build-guard` and `make install-guard-host-exec`.
+This document specifies the requirements for the Rust binary. The installation/deployment procedure is specified in [SPEC-GIT-GUARD-DEPLOYMENT](../specifications/SPEC-GIT-GUARD-DEPLOYMENT.md) and is handled by `make build-guard` and `make deploy-guard`.
 
 ---
 
@@ -1072,8 +1072,8 @@ This document specifies the requirements for the Rust binary. The installation/d
 
 ### 15. Deployment and Installation
 
-- **REQ-GGUARD-140**: The git guard shall be installed by `make build-guard` and `make install-guard-host-exec`: not by `make install`. `make install` shall NOT touch the git binary or git guard. `make install-guard` shall hard-fail.
-- **REQ-GGUARD-141**: The `make install-guard-host-exec` script shall inform the user **before** any git-related changes are made, including: that the existing system git will be relocated, that a file-capability guard binary will be installed at `/usr/bin/git`, and that the real git will be restricted to mode 0700 root:root.
+- **REQ-GGUARD-140**: The git guard shall be installed by `make deploy-guard` (REQ-SHG-610, sealed release tree): not by `make install`. `make install` shall NOT touch the git binary or git guard. `make install-guard`, `make install-guard-host-exec` and `make reconcile-guard-host-exec` shall hard-fail and name `deploy-guard`.
+- **REQ-GGUARD-141**: The git-guard installer run by `make deploy-guard` shall inform the user **before** any git-related changes are made, including: that the existing system git will be relocated, that a file-capability guard binary will be installed at `/usr/bin/git`, and that the real git will be restricted to mode 0700 root:root.
 - **REQ-GGUARD-142**: The installation flow shall build the isolated
   `git-guard/Cargo.toml` package as an unprivileged build identity using the exact
   package/binary/target/mode selection and `--locked --frozen --offline` contract
@@ -1095,7 +1095,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   3. Running `git --version` as the current user and confirming it succeeds
   4. Running `git reset --hard` as the current user and confirming it is blocked
 - **REQ-GGUARD-147**: If any step of the installation fails, the script shall attempt to restore the original state: copy `/usr/bin/git.original` back to `/usr/bin/git` and set permissions to 0755. A clear error message shall be displayed.
-- **REQ-GGUARD-148**: `make install-guard-host-exec` shall be idempotent for the host-exec class: it reconciles drift when `deployment-class` is `host-exec` or missing after legacy uninstall, including stale guard binary hash, stale `git-ssh-wrapper` or `agent-git-identity` hash, wrong file caps on `/usr/bin/git` or `git-ssh-wrapper`, pam artifacts, missing `dpkg-divert` (for `/usr/bin/git` or `/usr/lib/git-core/git`), a missing or incorrect `/usr/lib/git-core/git` guard symlink, apt hook, or immutable flags. Drift detection shall read `/usr/lib/workspace-guard/deployment-class` only (not infer from CapAmb or pam state). Functional verify shall use `runuser`, not `su -`. The script shall skip re-installation only when **fully healthy**. `make reconcile-guard-host-exec` with `GUARD_FORCE_RECONCILE=1` shall always reconcile.
+- **REQ-GGUARD-148**: `make deploy-guard` shall be idempotent for the host-exec class: it reconciles drift when `deployment-class` is `host-exec` or missing after legacy uninstall, including stale guard binary hash, stale `git-ssh-wrapper` or `agent-git-identity` hash, wrong file caps on `/usr/bin/git` or `git-ssh-wrapper`, pam artifacts, missing `dpkg-divert` (for `/usr/bin/git` or `/usr/lib/git-core/git`), a missing or incorrect `/usr/lib/git-core/git` guard symlink, apt hook, or immutable flags. Drift detection shall read `/usr/lib/workspace-guard/deployment-class` only (not infer from CapAmb or pam state). Functional verify shall use `runuser`, not `su -`. The script shall skip re-installation only when **fully healthy**. `make deploy-guard` sets `GUARD_FORCE_RECONCILE=1` and shall always reconcile.
 - **REQ-GGUARD-149**: An uninstall procedure shall be available via `make uninstall-guard` which:
   1. Removes `/usr/bin/git` (the guard)
   2. Restores `/usr/bin/git.original` to `/usr/bin/git` with mode 0755
@@ -1107,9 +1107,9 @@ This document specifies the requirements for the Rust binary. The installation/d
 - **REQ-GGUARD-159**: When invoked through a multi-call helper name (`argv[0]` basename `git-<cmd>`, reached via the `/usr/lib/git-core/git-*` symlinks), the binary shall normalise the invocation to the `git <cmd>` dispatcher form before policy evaluation and execution, so the same rules apply as the `/usr/bin/git` path and real git resolves the helper identically. The original invocation bytes shall remain the basis of the audit/block record.
 - **REQ-GGUARD-151**: The installation script shall remove the older bash wrapper at `.boot-linux/bin/git` to prevent PATH-based bypass. If `.boot-linux/bin/git` exists, it shall be removed during guard installation.
 - **REQ-GGUARD-152**: If the guard detects that `/usr/bin/git` has been replaced (e.g., by a manual override or failed divert), the guard binary shall refuse to `execve()` real git if the inode of `/usr/bin/git` does not match its own. This prevents a scenario where an attacker replaces the capability-enabled guard binary at the filesystem level.
-- **REQ-GGUARD-153**: The installation script shall register an apt post-invoke hook (`/etc/apt/apt.conf.d/99workspace-guard`) that detects when the `git` package is installed, upgraded, or removed, and emits a warning directing the user to re-run `make install-guard-host-exec`. The hook shall NOT reinstall the guard on its own; it only warns.
+- **REQ-GGUARD-153**: The installation script shall register an apt post-invoke hook (`/etc/apt/apt.conf.d/99workspace-guard`) that detects when the `git` package is installed, upgraded, or removed, and emits a warning directing the user to re-run `make deploy-guard`. The hook shall NOT reinstall the guard on its own; it only warns.
 - **REQ-GGUARD-154**: The installation script shall detect and warn about alternative git installations (`snap`, `flatpak`, `nix`, `/usr/local/bin/git`). The user shall be informed that these provide alternate paths to git that bypass the guard. This is informational only: the guard does not attempt to disable them.
-- **REQ-GGUARD-182**: `make install-guard-host-exec` shall idempotently
+- **REQ-GGUARD-182**: `make deploy-guard` shall idempotently
   provision the exempt-project registry required by REQ-GGUARD-179: create
   `/etc/workspace-guard/` as `root:root` exact mode `0755` if absent, and create
   `/etc/workspace-guard/exempt-projects.yaml` as `root:root` exact mode `0644`,
@@ -1252,7 +1252,7 @@ guard, not in operator discipline.
   there is no GNU or architecture substitute.
 - **No shell, no Python, no interpreter**: the binary is fully self-contained.
 - **Binary size target**: under 500KB stripped.
-- **Deployment is via `make build-guard` + `make install-guard-host-exec`**: the `make install` flow shall NOT handle git or the git guard.
+- **Deployment is via `make build-guard` + `make deploy-guard`**: the `make install` flow shall NOT handle git or the git guard.
 
 ## Non-Requirements
 

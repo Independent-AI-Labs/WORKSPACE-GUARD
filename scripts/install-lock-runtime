@@ -86,7 +86,7 @@ done
 # 1. Preflight: root, config present, lock surface non-empty.
 # ---------------------------------------------------------------------------
 if [[ "$(id -u)" != "0" ]]; then
-    echo "ERROR: install-lock needs root: sudo make install-lock" >&2
+    echo "ERROR: install-lock needs root: sudo make deploy-guard INSTALL_LOCK=true" >&2
     exit 2
 fi
 if [[ ! -f "$CONFIG" ]]; then

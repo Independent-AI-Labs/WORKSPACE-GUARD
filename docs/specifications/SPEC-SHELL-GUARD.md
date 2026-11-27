@@ -674,9 +674,11 @@ and is always surfaced through stderr and distinct tty.
 
 ## 12. Deployment
 
-### 12.1 Install (`scripts/install-shell-guard`, `make install-shell-guard`)
+### 12.1 Install (`scripts/install-shell-guard`, `make deploy-guard`)
 
-Root-only. All paths target the RESOLVED bash path (usrmerge:
+Root-only. `make deploy-guard` (REQ-SHG-610) runs this script from the sealed
+release tree `/var/lib/workspace-guard/deploy/current`. It is the only
+sanctioned caller; `make install-shell-guard` hard-fails. All paths target the RESOLVED bash path (usrmerge:
 `/bin` symlinks to `usr/bin`, so the divert and the guard land on
 `/usr/bin/bash`). Flow:
 
@@ -742,9 +744,11 @@ sealed-shell mode are repaired; a fully healthy install is a no-op.
 ### 12.3 Makefile Targets and Operator Flow
 
 ```makefile
-install-shell-guard:      sudo scripts/install-shell-guard (ROOT)
+deploy-guard:             build, test, seal + install the guard stack (ROOT)
+install-shell-guard:      REMOVED - hard-fails, names deploy-guard
 uninstall-shell-guard:    sudo scripts/uninstall-shell-guard (ROOT)
-shell-guard-check:        read-only health check (modes, caps, divert, +i, hash)
+shell-guard-check:        read-only health check (modes, caps, divert, +i, hash
+                          vs deployed-release record, else the repo build)
 ```
 
 `shell-guard-check` is caller-agnostic:
@@ -772,12 +776,10 @@ shell-guard-check:        read-only health check (modes, caps, divert, +i, hash)
 The canonical operator flow (`scripts/guard-operator.sh`, REQ-SHG-600)
 wires the shell guard in alongside the git guard:
 
-- `guard-up`: after the git guard is healthy, runs
-  `shell-guard-check`; on `NOT INSTALLED`/`DRIFTED`/check failure it
-  runs `install-shell-guard`. While the shell guard scripts do not
-  exist, the step is skipped with a NOTICE (soft-fail by design: a
-  host must never fail bring-up because the shell guard is
-  unimplemented).
+- `guard-up`: runs `shell-guard-check` and the git guard drift check;
+  when either guard is `NOT INSTALLED`/`DRIFTED` it runs
+  `make deploy-guard` once for the whole stack.
+- `guard-refresh`: always runs `make deploy-guard`.
 - `guard-down`: removes the shell guard FIRST (it wraps the shell
   everything else runs under), then the git guard.
 - `guard-refresh`: reconciles the shell guard after the git guard
@@ -1098,7 +1100,7 @@ before it reads a request path, and exits 2 if any remains.
 
 The entrypoint dispatches only when `argv[0]` names `inline-scan` and
 `/proc/self/exe` is the installed path. It serves scanner requests only.
-`make install-shell-guard` installs the copy with the guard and removes any
+`make deploy-guard` installs the copy with the guard and removes any
 obsolete `sealed/inline-scan`.
 
 ### 20.3 Policy Schema Extensions

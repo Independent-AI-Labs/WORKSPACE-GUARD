@@ -142,11 +142,11 @@ sh_covered() {
 # --- root gate ---------------------------------------------------------------
 if [ "$DRY_RUN" -eq 0 ]; then
     if [ "$(id -u)" != "0" ] && [ -z "$SHG_ROOT" ]; then
-        echo "ERROR: install-shell-guard needs root: sudo make install-shell-guard" >&2
+        echo "ERROR: install-shell-guard needs root: sudo make deploy-guard" >&2
         exit 2
     fi
     if [ -z "$SHG_ROOT" ] && [ "$(id -u)" = "0" ] && ! is_trusted_tier "$0"; then
-        echo "ERROR: install-shell-guard must run from the trusted tier; use: sudo make install-shell-guard" >&2
+        echo "ERROR: install-shell-guard must run from the trusted tier; use: sudo make deploy-guard" >&2
         exit 2
     fi
 fi
@@ -217,7 +217,7 @@ for path in /usr/lib/workspace-guard/sealed/pkg/bash /usr/lib/workspace-guard/se
     if [[ -e "$path" ]]; then
         mode="$(/usr/bin/stat -c %a "$path")"
         if [[ "$mode" != "700" ]]; then
-            echo "WARN: workspace-shell-guard diverted shell is not root-only; run: sudo make install-shell-guard" >&2
+            echo "WARN: workspace-shell-guard diverted shell is not root-only; run: sudo make deploy-guard" >&2
         fi
     fi
 done

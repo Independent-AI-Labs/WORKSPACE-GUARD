@@ -68,8 +68,9 @@ must already know how to handle each binary, not just the handful this host
 happens to have today. So the policy table covers the entire GTFOBins
 universe at build time, and the install step selects the on-host subset. No
 recompile, no per-binary cargo feature, no `policy_<binary>.rs` source files.
-The build produces exactly one `workspace-binary-guard` binary; `make
-install-lock` copies that one binary to every contained path.
+The build produces exactly one `workspace-binary-guard` binary;
+`make deploy-guard INSTALL_LOCK=true` copies that one binary to every
+contained path.
 
 ### 1.3 Codegen boundary
 
@@ -508,7 +509,7 @@ make build-binary-guard
   -> cargo build --release --features binary-guard
   -> target/release/workspace-binary-guard
 
-make install-lock            # ROOT
+make deploy-guard INSTALL_LOCK=true            # ROOT
   -> ensure target/release/workspace-binary-guard is up to date
   -> for each <path> in res/binary-lock.yaml with installable flag:
        copy the one binary to <path>, apply contain procedure (section 4.2)

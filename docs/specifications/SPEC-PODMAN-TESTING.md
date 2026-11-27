@@ -161,7 +161,7 @@ the now-removed `/opt/workspace-ci/scripts/bootstrap-workspace-guard install`,
 ran a fresh-repo sanity check (root-local `git config` identity; `git status`
 succeeds, `git reset --hard` blocked), then uninstalled. That obsolete install
 path is gone. Guard installs now run only through the in-repo installer
-(`scripts/install-git-guard`, invoked by `make install-guard-host-exec`); the
+(`scripts/install-git-guard`, invoked by `make deploy-guard`); the
 Tier 3 host-exec E2E drives that installer directly.
 
 ---
@@ -225,15 +225,16 @@ hook-check-push:      pre-push hook entry: test-podman (Darwin) | check-push (Li
 hook-verify-coverage: pre-push hook entry: SKIP (Darwin) | sealed run-hook ci_verify_coverage (Linux)
 
 build-guard:               sudo make build-guard   (routes via scripts/guard-root-exec)
-install-guard-host-exec:   sudo make install-guard-host-exec
+deploy-guard:              sudo make deploy-guard  (sealed release install)
 uninstall-guard:           sudo make uninstall-guard
 check-guard-host-exec:     make check-guard-host-exec
-reconcile-guard-host-exec: sudo make reconcile-guard-host-exec
 ```
 
-`make build-guard` and `make install-guard-host-exec` execute the in-repo
-installer `scripts/install-git-guard` (through `scripts/guard-root-exec` for the
-build); there is no separate deployed-CI install entry point.
+`make build-guard` runs `scripts/install-git-guard build-only` through
+`scripts/guard-root-exec`. `make deploy-guard` runs `install-git-guard
+install-host-exec` from the sealed release tree (REQ-SHG-610). The
+`install-guard-host-exec` and `reconcile-guard-host-exec` targets hard-fail
+and name `deploy-guard`. The e2e harnesses call the scripts directly.
 
 `scripts/test-in-podman.sh` calls `ensure-machine.sh` at startup (machine
 ready + base image pull) before Tier 0.

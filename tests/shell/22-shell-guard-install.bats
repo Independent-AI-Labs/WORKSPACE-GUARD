@@ -177,6 +177,36 @@ assert_diverted() {
     assert_output --partial "shell guard: OK"
 }
 
+@test "shell-guard-check: deployed-release record is the hash reference" {
+    run bash "$INSTALL"
+    assert_success
+    printf 'rev=abc123\nshell_guard_sha256=%s\n' "$(hash_of "$GUARD_FIX")" \
+        > "$FAKE/usr/lib/workspace-guard/deployed-release"
+    run bash "$CHECK"
+    assert_success
+    assert_output --partial "matches deployed release abc123"
+    refute_output --partial "matches repo build"
+}
+
+@test "shell-guard-check: flags a bash that differs from the deployed release" {
+    run bash "$INSTALL"
+    assert_success
+    printf 'rev=abc123\nshell_guard_sha256=%s\n' "$(printf 'x' | sha256sum | awk '{print $1}')" \
+        > "$FAKE/usr/lib/workspace-guard/deployed-release"
+    run bash "$CHECK"
+    assert_failure
+    assert_output --partial "differs from deployed release abc123"
+}
+
+@test "shell-guard-check: flags a deployed-release record without a hash" {
+    run bash "$INSTALL"
+    assert_success
+    printf 'rev=abc123\n' > "$FAKE/usr/lib/workspace-guard/deployed-release"
+    run bash "$CHECK"
+    assert_failure
+    assert_output --partial "has no shell_guard_sha256"
+}
+
 @test "shell-guard-check: flags a missing apt hook as DRIFTED" {
     run bash "$INSTALL"
     assert_success

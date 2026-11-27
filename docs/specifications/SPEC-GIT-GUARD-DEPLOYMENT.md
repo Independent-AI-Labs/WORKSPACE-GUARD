@@ -8,7 +8,7 @@
 
 | Class | Install target | Cap source |
 |-------|----------------|------------|
-| host-exec | `make install-guard-host-exec` | `setcap` on `/usr/bin/git` |
+| host-exec | `make deploy-guard` | `setcap` on `/usr/bin/git` |
 | sandbox-service | `make install-sandbox` | systemd `AmbientCapabilities` |
 
 One host runs one git class. Two git classes on one host is forbidden.

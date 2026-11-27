@@ -522,8 +522,9 @@ match the shell guard's `alt-interp`/`inline-shell` rules, so editing the
 shell-guard policy and matrix through the secure editor works
 (AUDIT-EXCLUSIVE-POSTURE-2026-09 F-01).
 
-Install: `make install-yaml-edit` (root) runs
-`install -o root -g root -m 0755 target/release/workspace-yaml-edit /usr/bin/`,
+Install: `make deploy-guard` (root) runs
+`install -o root -g root -m 0755 target/release/workspace-yaml-edit /usr/bin/`
+from the sealed release tree,
 following the `install-lock-runtime` precedent (WG-owned install, no
 CI bootstrap change required). Adding the binary to CI's drift-check
 manifest is an optional follow-up requiring operator sudo on the
