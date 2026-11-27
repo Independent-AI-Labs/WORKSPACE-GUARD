@@ -190,3 +190,26 @@ fn views_schema_decodes_encoded_payload() {
         .iter()
         .any(|view| view.name == "decoded" && view.text == "select from"));
 }
+
+#[test]
+fn scanner_name_alone_does_not_dispatch() {
+    // HG-05: argv[0] naming inline-scan is not enough; /proc/self/exe must be
+    // the installed scanner path. The test binary is never that path.
+    for argv0 in ["inline-scan", "/tmp/x/inline-scan", INLINE_SCAN] {
+        let args = vec![std::ffi::OsString::from(argv0)];
+        assert!(!is_scanner_invocation(&args), "{argv0} must not dispatch");
+    }
+}
+
+#[test]
+fn scanner_lives_outside_the_sealed_dir() {
+    // HG-13: the sealed dir stays 0700; the scanner must not depend on it.
+    assert!(!INLINE_SCAN.starts_with(&format!("{}/", crate::SEALED_DIR)));
+}
+
+#[test]
+fn other_names_never_dispatch() {
+    let args = vec![std::ffi::OsString::from("bash")];
+    assert!(!is_scanner_invocation(&args));
+    assert!(!is_scanner_invocation(&[]));
+}

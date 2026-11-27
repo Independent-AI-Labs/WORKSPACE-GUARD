@@ -132,7 +132,9 @@ _cleanup_git_guard_sidecars() {
         guard_remove_git_install_artifacts
     fi
     rm -rf /usr/lib/ami-git-guard
-    rm -rf /var/log/workspace-guard
+    if [[ ! -f /usr/lib/workspace-guard/sealed/bash ]]; then
+        rm -rf /var/log/workspace-guard
+    fi
     rm -rf /var/log/ami-git-guard
 }
 

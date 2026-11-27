@@ -101,6 +101,7 @@ pub fn check_subcommand_rules(
 ) -> Result<(), GuardError> {
     let operator_root = crate::is_config_privileged();
     let config_privileged = operator_root;
+    crate::block_diff::check(subcommand, argv_os)?;
     if subcommand == "config" {
         // Only block git config when setting a dangerous key.
         // Legitimate git config (user.name, user.email, etc.) is allowed.

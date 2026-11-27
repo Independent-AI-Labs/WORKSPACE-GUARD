@@ -70,14 +70,24 @@ SEALED_DIR="$SHG_ROOT/usr/lib/workspace-guard/sealed"
 SEALED_PKG_DIR="$SEALED_DIR/pkg"
 REAL_PATH="$SEALED_DIR/bash"
 DISTRIB_PATH="$SEALED_PKG_DIR/bash"
+DASH_LINK="$SHG_ROOT/usr/bin/dash"
+DASH_PATH=""
+if [ -e "$DASH_LINK" ]; then
+    DASH_PATH="$(readlink -f "$DASH_LINK" 2>"$DEVNULL")"
+fi
+SEALED_DASH="$SEALED_DIR/dash"
+DASH_DISTRIB="$SEALED_PKG_DIR/dash"
 LEGACY_REAL="$SHG_ROOT/bin/bash.real"
 LEGACY_DISTRIB="$BASH_PATH.distrib"
 APT_HOOK="$SHG_ROOT/etc/apt/apt.conf.d/99workspace-guard-shell"
 APT_CHECK="$SHG_ROOT/usr/lib/workspace-guard/apt-shell-check"
 
-divert_target() {
-    dpkg-divert --list "$BASH_PATH" 2>"$DEVNULL" \
+divert_target_for() {
+    dpkg-divert --list "$1" 2>"$DEVNULL" \
         | sed -n 's/.*diversion of .* to \([^ ]*\).*/\1/p'
+}
+divert_target() {
+    divert_target_for "$BASH_PATH"
 }
 
 if [ "$DRY_RUN" -eq 0 ]; then
@@ -92,7 +102,8 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 guard_present() {
-    [ -f "$REAL_PATH" ] || [ -f "$DISTRIB_PATH" ] || [ -f "$LEGACY_REAL" ] \
+    [ -f "$REAL_PATH" ] || [ -f "$DISTRIB_PATH" ] || [ -f "$SEALED_DASH" ] \
+        || [ -f "$LEGACY_REAL" ] \
         || getcap "$BASH_PATH" 2>"$DEVNULL" | grep -q 'cap_dac_override=ep'
 }
 
@@ -149,8 +160,35 @@ else
     die "cannot restore stock bash: no diversion and no sealed or older original"
 fi
 
+# 2b. Restore dash when it was covered.
+if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
+    _dash_current="$(divert_target_for "$DASH_PATH")"
+    if [ -n "$_dash_current" ]; then
+        log "removing dash diversion (restores $_dash_current -> $DASH_PATH)"
+        rm -f "$DASH_PATH" || die "cannot remove dash guard at $DASH_PATH"
+        dpkg-divert --remove --rename "$DASH_PATH"
+        chmod 0755 "$DASH_PATH" || die "cannot restore mode on $DASH_PATH"
+    elif [ -f "$SEALED_DASH" ]; then
+        log "no dash diversion found; restoring $DASH_PATH from $SEALED_DASH"
+        if lsattr -d "$SEALED_DASH" 2>"$DEVNULL" | awk '{print $1}' | grep -q 'i'; then
+            if ! chattr -i "$SEALED_DASH"; then
+                log "warning: could not clear immutable on $SEALED_DASH"
+            fi
+        fi
+        _dash_rb="$DASH_PATH.restore.$$"
+        cp "$SEALED_DASH" "$_dash_rb"
+        chown root:root "$_dash_rb"
+        chmod 0755 "$_dash_rb"
+        mv -T "$_dash_rb" "$DASH_PATH"
+    fi
+fi
+
 # 3. Remove the sealed tree and the apt hook.
-rm -f "$REAL_PATH" "$SEALED_DIR/inline-scan" "$DISTRIB_PATH" "$LEGACY_REAL" "$LEGACY_DISTRIB"
+if [ -f "$SEALED_DASH" ] && lsattr -d "$SEALED_DASH" 2>"$DEVNULL" | awk '{print $1}' | grep -q 'i'; then
+    chattr -i "$SEALED_DASH"
+fi
+rm -f "$REAL_PATH" "$SEALED_DASH" "$SEALED_DIR/inline-scan" \
+    "$SHG_ROOT/usr/lib/workspace-guard/inline-scan" "$DISTRIB_PATH" "$DASH_DISTRIB" "$LEGACY_REAL" "$LEGACY_DISTRIB"
 rmdir "$SEALED_PKG_DIR" 2>"$DEVNULL" || log "sealed package dir not empty (left in place)"
 rmdir "$SEALED_DIR" 2>"$DEVNULL" || log "sealed dir not empty (left in place)"
 [ ! -e "$APT_HOOK" ] || { rm -f "$APT_HOOK"; log "removed apt hook"; }

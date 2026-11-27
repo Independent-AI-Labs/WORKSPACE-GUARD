@@ -337,7 +337,8 @@ EOF
     done
 
     mkdir -p /var/log/workspace-guard
-    chmod 1777 /var/log/workspace-guard
+    chown root:root /var/log/workspace-guard
+    chmod 0755 /var/log/workspace-guard
 
     echo ""
     log_info "Running post-installation verification..."

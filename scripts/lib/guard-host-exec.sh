@@ -62,128 +62,8 @@ guard_host_profile_class() {
     return 1
 }
 
-guard_host_provision_config_file() {
-    if [[ -n "${WORKSPACE_HOST_PROVISION_FILE:-}" ]]; then
-        printf '%s\n' "$WORKSPACE_HOST_PROVISION_FILE"
-        return 0
-    fi
-    local system_cfg="/etc/workspace-guard/host-provision.yaml"
-    if [[ -f "$system_cfg" ]]; then
-        printf '%s\n' "$system_cfg"
-        return 0
-    fi
-    printf '%s/config/host-provision.yaml\n' "$_guard_dir"
-}
-
-guard_host_provision_marker_file() {
-    local base="${WORKSPACE_GUARD_STATE_DIR:-/usr/lib/workspace-guard}"
-    printf '%s/host-provision.ok\n' "$base"
-}
-
-guard_host_provision_user_mgmt_enabled() {
-    local cfg
-    cfg="$(guard_host_provision_config_file)"
-    [[ -f "$cfg" ]] || return 1
-    local HP_CONFIG="$cfg" HP_REPO_ROOT="$_guard_dir"
-    local enabled=""
-    enabled="$(_guard_capture_line awk '
-        /^[[:space:]]*user_management:[[:space:]]*$/ { in_um=1; next }
-        in_um && /^[[:space:]]*enabled:/ {
-            v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\'']/, "", v)
-            print v; exit
-        }
-        /^[^[:space:]#]/ { in_um=0 }
-    ' "$cfg")"
-    [[ "${enabled:-true}" == "true" || "${enabled:-true}" == "1" || "${enabled:-true}" == "yes" ]]
-}
-
-guard_host_provision_fleet_file() {
-    local cfg rel
-    cfg="$(guard_host_provision_config_file)"
-    [[ -f "$cfg" ]] || return 1
-    rel="$(_guard_capture_line awk '
-        /^[[:space:]]*fleet_users_file:/ {
-            v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\'']/, "", v); print v; exit
-        }
-    ' "$cfg")"
-    [[ -z "$rel" ]] && rel="config/home-lock-users.yaml"
-    if [[ "$rel" != /* ]]; then
-        printf '%s/%s\n' "$_guard_dir" "$rel"
-    else
-        printf '%s\n' "$rel"
-    fi
-}
-
-guard_host_provision_fleet_in_sudo() {
-    local fleet user _users_file _awk_rc=0
-    fleet="$(_guard_capture_line guard_host_provision_fleet_file)" || return 1
-    [[ -f "$fleet" ]] || return 1
-    getent group sudo 2>&1 || return 1
-    _users_file="$(mktemp)"
-    awk '
-        /^[[:space:]]*-[[:space:]]*name:/ {
-            v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\'']/, "", v)
-            if (v) print v
-        }
-    ' "$fleet" >"$_users_file" || _awk_rc=$?
-    if [[ $_awk_rc -ne 0 ]]; then
-        rm -f "$_users_file"
-        return 1
-    fi
-    while IFS= read -r user; do
-        local _id_err _id_rc=0 _groups=""
-        [[ -z "$user" ]] && continue
-        _id_err="$(mktemp)"
-        _groups="$(id -nG "$user" 2>"$_id_err")" || _id_rc=$?
-        if [[ $_id_rc -ne 0 ]]; then
-            rm -f "$_id_err"
-            continue
-        fi
-        rm -f "$_id_err"
-        if printf '%s\n' "$_groups" | tr ' ' '\n' | grep -qx sudo; then
-            rm -f "$_users_file"
-            printf '%s\n' "$user"
-            return 0
-        fi
-    done < "$_users_file"
-    rm -f "$_users_file"
-    return 1
-}
-
-guard_assert_host_provision_complete() {
-    guard_host_provision_user_mgmt_enabled || return 0
-    if [[ "${GUARD_PROVISION_CONTEXT:-}" == "1" ]]; then
-        return 0
-    fi
-    local marker cfg_admin marker_admin offender
-    marker="$(guard_host_provision_marker_file)"
-    if [[ ! -f "$marker" ]]; then
-        log_error "Host provision incomplete: $marker missing"
-        log_error "Run: sudo make guard-up"
-        return 1
-    fi
-    cfg_admin="$(_guard_capture_line awk '
-        /^[[:space:]]*admin:[[:space:]]*$/ { in_a=1; next }
-        in_a && /^[[:space:]]*name:/ {
-            v=$0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\'']/, "", v); print v; exit
-        }
-        /^[^[:space:]#]/ { in_a=0 }
-    ' "$(guard_host_provision_config_file)")"
-    marker_admin="$(_guard_capture_line awk -F= '$1=="admin"{print $2; exit}' "$marker")"
-    if [[ -n "$cfg_admin" && -n "$marker_admin" && "$cfg_admin" != "$marker_admin" ]]; then
-        log_error "Host provision marker admin=$marker_admin does not match config ($cfg_admin)"
-        log_error "Re-run: sudo make guard-up"
-        return 1
-    fi
-    offender=""
-    local _fleet_rc=0
-    offender="$(_guard_try_line guard_host_provision_fleet_in_sudo)" || _fleet_rc=$?
-    if [[ -n "$offender" ]]; then
-        log_warn "Fleet user '$offender' is in group sudo (audit-only; install continues)"
-        log_warn "Use break-glass admin for root ops; provision does not demote fleet sudo."
-    fi
-    return 0
-}
+# shellcheck source=guard-host-provision.sh
+source "${BASH_SOURCE[0]%/*}/guard-host-provision.sh" || return 1
 
 guard_assert_host_profile_host_exec() {
     local host expected actual
@@ -469,6 +349,21 @@ install_guard_host_exec() {
         log_error "File capabilities on /usr/bin/git do not match expected: $cap_str"
         log_error "getcap output: ${_gc_full:-<empty>}"
         return 1
+    fi
+
+    local _sealed_git=/usr/lib/workspace-guard/sealed/git
+    if [[ -f "$_sealed_git" ]]; then
+        if [[ -n "$(command -v chattr)" ]]; then
+            _guard_attempt chattr -i "$_sealed_git"
+        fi
+        if ! "$_setcap_path" cap_dac_override=ep "$_sealed_git"; then
+            log_error "Failed to set CAP_DAC_OVERRIDE on $_sealed_git"
+            return 1
+        fi
+        if ! "$_getcap_path" "$_sealed_git" | grep -q 'cap_dac_override=ep'; then
+            log_error "CAP_DAC_OVERRIDE missing on $_sealed_git"
+            return 1
+        fi
     fi
 
     install_guard_git_core_frontend || return 1

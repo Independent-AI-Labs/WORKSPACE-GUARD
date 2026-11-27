@@ -94,6 +94,41 @@ assert_diverted() {
         "$FAKE/etc/apt/apt.conf.d/99workspace-guard-shell"
 }
 
+@test "shell-guard-install: inline scanner is a capability-less copy outside sealed/" {
+    # HG-13: an obsolete hardlink in the sealed dir must be removed.
+    mkdir -p "$SEALED"
+    : > "$SEALED/inline-scan"
+    run bash "$INSTALL"
+    assert_success
+    scanner="$FAKE/usr/lib/workspace-guard/inline-scan"
+    [ -f "$scanner" ]
+    [ ! -e "$SEALED/inline-scan" ]
+    [ "$(stat -c %a "$scanner")" = "755" ]
+    [ "$(hash_of "$scanner")" = "$(hash_of "$GUARD_FIX")" ]
+    [ "$(stat -c %i "$scanner")" != "$(stat -c %i "$FAKE/bin/bash")" ]
+    run getcap "$scanner"
+    assert_success
+    [ -z "$output" ]
+}
+
+@test "shell-guard-check: flags file capabilities on the inline scanner" {
+    run bash "$INSTALL"
+    assert_success
+    setcap cap_dac_override=ep "$FAKE/usr/lib/workspace-guard/inline-scan"
+    run bash "$CHECK"
+    assert_output --partial "inline-scan carries file capabilities"
+    assert_output --partial "DRIFTED"
+}
+
+@test "shell-guard-check: flags an inline scanner hardlinked to the guard" {
+    run bash "$INSTALL"
+    assert_success
+    ln -f "$FAKE/bin/bash" "$FAKE/usr/lib/workspace-guard/inline-scan"
+    run bash "$CHECK"
+    assert_output --partial "inline-scan shares the guard inode"
+    assert_output --partial "DRIFTED"
+}
+
 @test "shell-guard-install: second run is a reconciling no-op" {
     run bash "$INSTALL"
     assert_success

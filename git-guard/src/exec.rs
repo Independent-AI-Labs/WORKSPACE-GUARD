@@ -9,6 +9,8 @@ use nix::sys::signal::{kill, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
+pub(crate) use crate::child_env::is_nested_session;
+use crate::child_env::{collect_sudo_gated_env_warnings, should_drop_child_env};
 use crate::child_status::{
     read_child_status, ChildStatus, CHILD_SETUP_CAP_FAIL, CHILD_SETUP_EXEC_FAIL, CHILD_SETUP_EXIT,
 };
@@ -30,40 +32,21 @@ pub(crate) use crate::git_binary::is_guard_binary;
 pub(crate) use crate::git_binary::verify_git_original;
 #[cfg(feature = "capability-mode")]
 pub fn raise_ambient_caps() -> Result<(), GuardError> {
-    // Raise all guard caps into the Inheritable set so forked children
-    // can promote them into Ambient before exec. We do NOT raise
-    // anything into Ambient here: the parent already has Effective caps
-    // from the file's +ep flags and does not need Ambient. Keeping
-    // Ambient empty ensures policy-check sub-calls (block.rs git_cmd)
-    // that fork+exec sealed/git from the parent get NO caps.
-    const INHERITABLE_CAPS: [caps::Capability; 4] = [
-        caps::Capability::CAP_SETPCAP,
-        caps::Capability::CAP_CHOWN,
-        caps::Capability::CAP_DAC_OVERRIDE,
-        caps::Capability::CAP_FOWNER,
-    ];
-    for cap in INHERITABLE_CAPS.iter().copied() {
-        caps::raise(None, caps::CapSet::Inheritable, cap).map_err(|_| GuardError::MissingCap)?;
-    }
-    Ok(())
+    // sealed/git receives CAP_DAC_OVERRIDE from its own file capability.
+    // No capability is loaned through Inheritable or Ambient state.
+    caps::clear(None, caps::CapSet::Inheritable).map_err(|_| GuardError::MissingCap)?;
+    caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)
 }
 
 /// Called in the child process after fork, just before execve(sealed/git).
-/// Raises CAP_DAC_OVERRIDE into the child's Ambient set so that
-/// sealed/git (a non-privileged binary with no file caps) inherits it
-/// across exec and can write to root-owned .git/ files.
-///
-/// Requires CAP_SETPCAP in Effective (inherited from parent via fork)
-/// and CAP_DAC_OVERRIDE in Inheritable+Permitted (also inherited).
+/// The real Git binary carries only `CAP_DAC_OVERRIDE` as a file capability,
+/// so the exec boundary grants it without placing the capability in Ambient.
+/// A non-privileged child of real Git (pager, editor, external diff, hook)
+/// therefore receives no capability.
 #[cfg(feature = "capability-mode")]
 fn raise_child_dac_override() -> Result<(), GuardError> {
-    caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)?;
-    caps::raise(
-        None,
-        caps::CapSet::Ambient,
-        caps::Capability::CAP_DAC_OVERRIDE,
-    )
-    .map_err(|_| GuardError::MissingCap)
+    caps::clear(None, caps::CapSet::Inheritable).map_err(|_| GuardError::MissingCap)?;
+    caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)
 }
 
 #[cfg(not(feature = "capability-mode"))]
@@ -109,60 +92,6 @@ fn post_exec_reconcile(git_dir: Option<&Path>, mutating: bool, git_code: i32) {
 pub fn set_resource_limits() {
     let _ = setrlimit(Resource::RLIMIT_NOFILE, NOFILE_LIMIT, NOFILE_LIMIT);
     let _ = setrlimit(Resource::RLIMIT_CORE, CORE_LIMIT, CORE_LIMIT);
-}
-
-fn collect_sudo_gated_env_warnings(privileged: bool) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if privileged {
-        return warnings;
-    }
-    for &var in crate::SUDO_GATED_IDENTITY_ENV_VARS {
-        if let Some(val) = std::env::var_os(var) {
-            if !val.is_empty() {
-                warnings.push(format!(
-                    "[{}] NON-ROOT USER HAS SET CUSTOM GIT CONFIG COMMITTER DATA - IGNORING.",
-                    var
-                ));
-            }
-        }
-    }
-    for &var in crate::SUDO_GATED_EDITOR_ENV_VARS {
-        if let Some(val) = std::env::var_os(var) {
-            if !val.is_empty() {
-                warnings.push(format!(
-                    "[{}] NON-ROOT USER HAS SET CUSTOM GIT EDITOR - IGNORING.",
-                    var
-                ));
-            }
-        }
-    }
-    warnings
-}
-
-/// True when a caller-provided environment variable must not reach real Git.
-/// Hook-bypass names are always dropped. For non-root callers the cataloged
-/// identity and editor names are dropped too: the "IGNORING" warning in
-/// `collect_sudo_gated_env_warnings` is only truthful if this filter actually
-/// removes the variable, otherwise `GIT_AUTHOR_*`/`GIT_COMMITTER_*` override
-/// the guard-injected identity and forge commit authorship.
-fn should_drop_child_env(key: &str, privileged: bool) -> bool {
-    // Caller-supplied guard-owned names are discarded before the one
-    // canonical guard value is injected (REQ-GGUARD-070).
-    key == crate::SESSION_ENV
-        || crate::BLOCKED_BYPASS_VARS.contains(&key)
-        || (!privileged
-            && (crate::SUDO_GATED_IDENTITY_ENV_VARS.contains(&key)
-                || crate::SUDO_GATED_EDITOR_ENV_VARS.contains(&key)))
-}
-
-/// True when this guard invocation is nested inside a guard-managed git
-/// operation. Git exports `GIT_AUTHOR_*`/`GIT_EDITOR` into its own hooks, so a
-/// nested call sees the guard's canonical identity, not a caller override.
-/// Its evidence is written to the audit sink without echoing to stderr and
-/// `/dev/tty`, which keeps one commit from flooding the caller on every
-/// nested `git` invocation. Stripping and the evidence record are unchanged.
-pub(crate) fn is_nested_session() -> bool {
-    std::env::var_os(crate::SESSION_ENV).is_some_and(|v| v == "1")
 }
 
 /// Convert caller arguments into NUL-terminated C strings, preserving every

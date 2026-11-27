@@ -62,7 +62,21 @@ teardown_file() {
 
 setup() {
     guard_setup
-    AUDIT_LOG="$(getent passwd "$(id -u)" | cut -d: -f6)/.workspace-guard.log"
+    AUDIT_LOG=/var/log/workspace-guard/current
+}
+
+reset_audit_log() {
+    install -d -m 0755 -o root -g root /var/log/workspace-guard
+    if [ ! -e "$AUDIT_LOG" ]; then
+        install -m 0600 -o root -g root /dev/null "$AUDIT_LOG"
+    fi
+    if lsattr -d "$AUDIT_LOG" 2>/dev/null | awk '{print $1}' | grep -q 'a'; then
+        chattr -a "$AUDIT_LOG"
+    fi
+    : > "$AUDIT_LOG"
+    chown root:root "$AUDIT_LOG"
+    chmod 0600 "$AUDIT_LOG"
+    chattr +a "$AUDIT_LOG"
 }
 
 teardown() { guard_teardown; }
@@ -943,7 +957,7 @@ line2" ]
 
 @test "shell-guard: block writes an audit log line" {
     require_root_guard
-    : > "$AUDIT_LOG"
+    reset_audit_log
     run shg -c 'somecmd | tail'
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
@@ -953,7 +967,7 @@ line2" ]
 
 @test "shell-guard: audit line records the working directory" {
     require_root_guard
-    : > "$AUDIT_LOG"
+    reset_audit_log
     cd "$TEST_TMPDIR"
     run shg -c 'somecmd | tail'
     [ "$status" -eq 1 ]
@@ -963,7 +977,7 @@ line2" ]
 
 @test "shell-guard: audit redacts NAME=value tokens" {
     require_root_guard
-    : > "$AUDIT_LOG"
+    reset_audit_log
     run shg -c 'SHGTOKEN=hunter2 somecmd | tail'
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
@@ -974,7 +988,7 @@ line2" ]
 
 @test "shell-guard: audit truncates overlong commands" {
     require_root_guard
-    : > "$AUDIT_LOG"
+    reset_audit_log
     local long
     long="$(head -c 300 /dev/zero | tr '\0' 'a')"
     run shg -c "$long | tail"
@@ -989,22 +1003,23 @@ line2" ]
     printf '#!/bin/bash\nsomecmd | tail\n' > "$TEST_TMPDIR/trusted-audit/t.sh"
     chown -R root:root "$TEST_TMPDIR/trusted-audit"
     chmod 755 "$TEST_TMPDIR/trusted-audit" "$TEST_TMPDIR/trusted-audit/t.sh"
-    : > "$AUDIT_LOG"
+    reset_audit_log
     run shg "$TEST_TMPDIR/trusted-audit/t.sh"
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
     [[ "$output" == *"blocked rule: suppress-pipe"* ]]
 }
 
-@test "shell-guard: non-root invocation audits to the passwd home" {
+@test "shell-guard: non-root invocation audits to the root-owned sink" {
     require_root_guard
     [ -n "$PUBLIC_SHG" ] || skip "file-capability execution is unavailable"
     command -v useradd >/dev/null || skip "useradd not available"
     useradd -m shg-bats-user
+    reset_audit_log
     run su -s /bin/sh shg-bats-user -c "$PUBLIC_SHG -c 'somecmd | tail'"
     [ "$status" -eq 1 ]
     [[ "$output" == *"BLOCKED"* ]]
-    run cat "$(getent passwd shg-bats-user | cut -d: -f6)/.workspace-guard.log"
+    run cat "$AUDIT_LOG"
     [ "$status" -eq 0 ]
     [[ "$output" == *"blocked rule: suppress-pipe"* ]]
 }

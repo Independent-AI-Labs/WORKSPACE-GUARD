@@ -47,8 +47,9 @@ handled by `make install-shell-guard`.
 
 - **REQ-SHG-001**: The program shall provide a Rust binary,
   `workspace-shell-guard`, installed as a root-owned replacement at
-  `/bin/bash` with the real bash relocated to `/bin/bash.real`
-  (owner root:root, mode 0700).
+  `/bin/bash` with the real bash relocated to
+  `/usr/lib/workspace-guard/sealed/bash` under a sealed root of mode
+  0700 (owner root:root).
 
 - **REQ-SHG-002**: Where `/bin/sh` is a symlink to bash (or is the
   bash binary), the guard shall also be installed at `/bin/sh`. The
@@ -564,12 +565,12 @@ handled by `make install-shell-guard`.
   reverse the install.
 
 - **REQ-SHG-601**: Install shall relocate the real shell: copy the
-  resolved bash path to `/bin/bash.real`, `chown root:root`,
-  `chmod 0700`, verify the copy is a valid ELF, and seal it with
-  `chattr +i`. On reconcile, an already-immutable `.real` proves
-  ownership and mode; the chown/chmod step is skipped (it would
-  fail EPERM). The guard binary is installed at the resolved bash
-  path with `cap_dac_override=ep`.
+  resolved bash path to `/usr/lib/workspace-guard/sealed/bash`, create the
+  sealed root as root-owned mode 0700, `chown root:root`, `chmod 0700`,
+  verify the copy is a valid ELF, and seal it with `chattr +i`. On
+  reconcile, an already-immutable sealed shell proves ownership and mode;
+  the chown/chmod step is skipped (it would fail EPERM). The guard binary is
+  installed at the resolved bash path with `cap_dac_override=ep`.
 
 - **REQ-SHG-602**: Install shall register a `dpkg-divert` for
   `/bin/bash` (and `/bin/sh` when covered) redirecting to
@@ -704,13 +705,19 @@ handled by `make install-shell-guard`.
   property and its recovery runbook: stripping the guard's file
   capability makes every new shell exit 3, and recovery is staged
   root-owned execution of the installer under the sealed
-  `/bin/bash.real` (0700, root-only), after which
+  `/usr/lib/workspace-guard/sealed/bash` (0700, root-only), after which
   `shell-guard-check` reports OK.
 
 - **REQ-SHG-807**: The diverted package copy at `<resolved-bash>.distrib`
   shall be root-owned with mode `0700`. It is recovery state only and shall
   never be used by tests, hooks, or user-facing tooling as an executable shell.
   `shell-guard-check` shall report drift when this mode or ownership is wrong.
+
+- **REQ-SHG-808**: Tests shall verify that the sealed path constants match the
+  documented fixed paths `/usr/lib/workspace-guard/sealed/bash` and
+  `/usr/lib/workspace-guard/inline-scan`, and that normative
+  documentation names no obsolete real-shell path. Documentation and constants
+  are checked locally; there is no cross-repository runtime contract.
 
 ---
 
@@ -795,12 +802,18 @@ handled by `make install-shell-guard`.
   used in-process by the shell guard and by a scanner entrypoint built from
   the same binary.
 
-- **REQ-SHG-1001**: The scanner entrypoint shall be installed as a hardlink of
-  the guard binary at `/usr/lib/workspace-guard/sealed/inline-scan`, owner
-  root:root, mode 0755, under the sealed guard root. The sealed guard root
-  shall be root:root mode 0711 so a non-root consumer can traverse to the
-  scanner. The entrypoint shall dispatch on `argv[0]` and shall not alter
-  shell invocation behaviour.
+- **REQ-SHG-1001**: The scanner entrypoint shall be installed as a separate
+  copy of the guard binary at `/usr/lib/workspace-guard/inline-scan`, owner
+  root:root, mode 0755. It shall carry no file capabilities and shall not
+  share an inode with the guard. It shall live outside the sealed guard root,
+  which stays root:root mode 0700. The entrypoint shall dispatch only when
+  `argv[0]` names `inline-scan` and `/proc/self/exe` is that path. Before
+  reading any request path, a non-root scanner shall clear all capability
+  sets and exit 2 if any capability remains. The scanner therefore reads only
+  what its caller can read (HG-13). The entrypoint shall not alter shell
+  invocation behaviour. `shell-guard-check` shall report drift when the
+  scanner carries file capabilities, shares the guard inode, or still exists
+  inside the sealed guard root.
 
 - **REQ-SHG-1002**: The canonical inline policy shall be root-owned guard
   configuration compiled into the guard at build time. It shall declare

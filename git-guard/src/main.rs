@@ -14,7 +14,9 @@ use nix::unistd::geteuid;
 mod agent_identity;
 mod args;
 mod block;
+mod block_diff;
 mod child;
+mod child_env;
 mod child_status;
 mod ci_integrity;
 mod commit;
@@ -442,7 +444,7 @@ fn run(argv_os: &[OsString]) -> Result<(), GuardError> {
 pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Test helper: a `git` command whose child environment has the guard's blocked
-// hook-bypass variables removed. Env-mutating tests (block_bypass_env_tests)
+// hook-bypass variables removed. Env-mutating tests (bypass_env_* in block_tests)
 // set those process-wide; because tests run in parallel, a spawned guard would
 // otherwise inherit e.g. SKIP and correctly block the command, flaking every
 // git-spawning test. Scrubbing the child keeps those tests isolated.

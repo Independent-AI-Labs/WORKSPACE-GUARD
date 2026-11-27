@@ -106,7 +106,8 @@ if [ -z "$BASH_PATH" ]; then
 fi
 SEALED_ROOT="$SHG_ROOT/usr/lib/workspace-guard/sealed"
 REAL_PATH="$SEALED_ROOT/bash"
-SCANNER_PATH="$SEALED_ROOT/inline-scan"
+SCANNER_PATH="$SHG_ROOT/usr/lib/workspace-guard/inline-scan"
+OLD_SCANNER_PATH="$SEALED_ROOT/inline-scan"
 SEALED_PKG_DIR="$SHG_ROOT/usr/lib/workspace-guard/sealed/pkg"
 DISTRIB_PATH="$SEALED_PKG_DIR/bash"
 APT_HOOK="$SHG_ROOT/etc/apt/apt.conf.d/99workspace-guard-shell"
@@ -189,13 +190,32 @@ else
 fi
 
 # --- inline scanner -----------------------------------------------------------
+# HG-13: a capability-less copy outside the 0700 sealed dir.
+[ "$(stat -c %a "$SEALED_ROOT" 2>&1)" = "700" ] || bad "$SEALED_ROOT mode != 0700"
+# Visible to root only; under the 0700 dir a non-root caller sees nothing.
+[ ! -e "$OLD_SCANNER_PATH" ] || bad "obsolete scanner present at $OLD_SCANNER_PATH"
 if [ ! -f "$SCANNER_PATH" ]; then
     bad "$SCANNER_PATH missing"
 else
-    [ "$(stat -c %a "$SEALED_ROOT")" = "711" ] || bad "$SEALED_ROOT mode != 0711"
     [ -n "$SHG_ROOT" ] || [ "$(stat -c %U:%G "$SCANNER_PATH")" = "root:root" ] || bad "$SCANNER_PATH not root:root"
     [ "$(stat -c %a "$SCANNER_PATH")" = "755" ] || bad "$SCANNER_PATH mode != 0755"
+    if [ -z "$GETCAP" ]; then
+        bad "getcap not found; cannot verify $SCANNER_PATH has no file capabilities"
+    else
+        scanner_caps_rc=0
+        scanner_caps="$("$GETCAP" "$SCANNER_PATH" 2>&1)" || scanner_caps_rc=$?
+        if [ "$scanner_caps_rc" -ne 0 ]; then
+            bad "getcap failed on $SCANNER_PATH (rc=$scanner_caps_rc): $scanner_caps"
+        elif [ -n "$scanner_caps" ]; then
+            bad "$SCANNER_PATH carries file capabilities: $scanner_caps"
+        else
+            ok "$SCANNER_PATH has no file capabilities"
+        fi
+    fi
     if [ -f "$BASH_PATH" ]; then
+        if [ "$(stat -c %i "$SCANNER_PATH")" = "$(stat -c %i "$BASH_PATH")" ]; then
+            bad "$SCANNER_PATH shares the guard inode"
+        fi
         if [ "$(hash_of "$SCANNER_PATH")" = "$(hash_of "$BASH_PATH")" ]; then
             ok "$SCANNER_PATH matches installed guard"
         else

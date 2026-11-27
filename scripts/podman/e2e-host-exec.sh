@@ -110,6 +110,13 @@ if [[ "$_orig_mode" != "700" || "$_orig_owner" != "root:root" ]]; then
 fi
 echo "PASS: sealed/git is 0700 root:root"
 
+_sealed_git_caps="$(getcap /usr/lib/workspace-guard/sealed/git)"
+if [[ "$_sealed_git_caps" != *"cap_dac_override=ep"* ]]; then
+    echo "ERROR: sealed/git missing CAP_DAC_OVERRIDE (got '${_sealed_git_caps:-none}')" >&2
+    exit 1
+fi
+echo "PASS: sealed/git carries CAP_DAC_OVERRIDE"
+
 echo "==> Tier 3: sanity check tests as $HP_E2E_AGENT_USER (runuser)..."
 tmpdir="$(mktemp -d)"
 chmod 755 "$tmpdir"
@@ -138,9 +145,8 @@ _git_owner="$(stat -c '%U:%G' .git)"
 if [[ "$_git_owner" == "root:root" ]]; then
     echo "PASS: .git is root:root after guard lock"
 else
-    # Podman user namespaces may block cap_chown-based gitdir::lock; policy blocks still verified below.
-    echo "WARN: .git is $_git_owner (expected root:root); gitdir lock may not apply in Podman"
-    echo "PASS: Podman gitdir ownership lock skipped (container limitation)"
+    # Podman user namespaces may block cap_chown-based gitdir::lock.
+    echo "SKIP: .git is $_git_owner (expected root:root); gitdir lock not applied in this container"
 fi
 _rev_rc=0
 _rev_out="$(git rev-parse --show-toplevel 2>&1)" || _rev_rc=$?

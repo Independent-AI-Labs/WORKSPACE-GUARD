@@ -419,7 +419,3 @@ fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "gitdir_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "gitdir_glob_tests.rs"]
-mod glob_tests;

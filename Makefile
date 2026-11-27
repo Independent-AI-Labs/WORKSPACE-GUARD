@@ -285,6 +285,27 @@ check-push: ## Pre-push quality gate: fmt + clippy + check + tests + shell tests
 	$(MAKE) test-shell
 	$(MAKE) test-podman
 
+# Native hook entries. The sealed hook generator rejects inline interpreter
+# forms (REQ-HOOK-TRUST-BOUNDARY), so the per-platform dispatch of the
+# pre-push hooks lives here (REQ-POD-003, REQ-POD-003a, REQ-POD-004).
+# run-hook is addressed by its fixed sealed path, never through CI_DIR.
+# The coverage runner calls bare cargo, so it gets the same toolchain
+# environment as $(CARGO); without it the boot rustup proxy has no default.
+.PHONY: hook-check-push hook-verify-coverage
+hook-check-push: ## Pre-push hook entry: test-podman on Darwin, check-push on Linux.
+	if [ "$(_OS)" = "Darwin" ]; then \
+		$(MAKE) test-podman; \
+	else \
+		$(MAKE) check-push; \
+	fi
+
+hook-verify-coverage: ## Pre-push hook entry: sealed ci_verify_coverage on Linux; Darwin is covered by test-podman Tier 1.
+	if [ "$(_OS)" = "Darwin" ]; then \
+		echo "SKIP: covered by make test-podman (Tier 1)"; \
+	else \
+		RUSTUP_HOME="$(RUSTUP_HOME)" CARGO_HOME="$(CARGO_HOME)" PATH="$(_CARGO_BOOT):$$PATH" /opt/workspace-ci/scripts/run-hook ci_verify_coverage; \
+	fi
+
 # Podman test harness: macOS + Linux hosts without native Linux kernel.
 # See docs/specifications/SPEC-PODMAN-TESTING.md
 # =============================================================================

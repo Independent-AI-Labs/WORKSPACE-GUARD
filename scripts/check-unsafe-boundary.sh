@@ -18,9 +18,6 @@ cd "$root"
 allowed=(
     "git-guard/src/linux_ffi.rs"
     "git-guard/src/exec_tests.rs"
-    # Temporary deviation tracked by REQ-GGUARD-121: shell_guard still owns
-    # its immutable-flag ioctl until the shared reviewed wrapper lands.
-    "src/shell_guard/main.rs"
 )
 
 pattern='unsafe[[:space:]]*\{|unsafe[[:space:]]+fn|unsafe[[:space:]]+trait|unsafe[[:space:]]+impl|(^|[^_[:alnum:]])asm!|global_asm!|libc::[a-z_][a-z_0-9]*\('

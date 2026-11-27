@@ -326,7 +326,7 @@ fn sanitize_truncates_and_replaces_quotes() {
 
 #[test]
 fn parents_of_tmp_are_not_root_locked() {
-    let dir = std::env::temp_dir().join(format!("shg-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shg-parents-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let f = dir.join("x.sh");
     fs::write(&f, b"echo hi\n").unwrap();
@@ -336,9 +336,9 @@ fn parents_of_tmp_are_not_root_locked() {
 
 #[test]
 fn tmpdir_is_not_immutable() {
-    let dir = std::env::temp_dir().join(format!("shg-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shg-immutable-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    assert!(!dir_is_immutable(&dir));
+    assert!(!super::fsflags::dir_is_immutable(&dir));
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -379,4 +379,70 @@ fn trusted_regular_script_over_text_limit_is_classified_trusted() {
     let class = classify_script(&path.into_os_string());
     assert!(matches!(class, ScriptClass::Trusted));
     fs::remove_dir_all(&dir).ok();
+}
+
+fn argv(parts: &[&str]) -> Vec<OsString> {
+    parts.iter().map(OsString::from).collect()
+}
+
+fn command_text(parts: &[&str]) -> Option<Vec<u8>> {
+    match classify(&argv(parts)) {
+        Invocation::Command(text) => Some(text),
+        _ => None,
+    }
+}
+
+#[test]
+fn any_short_bundle_containing_c_is_a_command() {
+    // HG-06: -cx and friends must be scanned exactly like -c.
+    for flag in ["-c", "-cx", "-xc", "-ec", "-ce", "-exc"] {
+        assert_eq!(
+            command_text(&["bash", flag, "payload"]),
+            Some(b"payload".to_vec()),
+            "{flag} must classify as a command"
+        );
+    }
+}
+
+#[test]
+fn c_after_other_options_is_a_command() {
+    assert_eq!(
+        command_text(&["bash", "-o", "errexit", "-c", "payload"]),
+        Some(b"payload".to_vec())
+    );
+    assert_eq!(
+        command_text(&["bash", "-eo", "pipefail", "-c", "payload"]),
+        Some(b"payload".to_vec())
+    );
+    assert_eq!(
+        command_text(&["bash", "-O", "extglob", "-c", "payload"]),
+        Some(b"payload".to_vec())
+    );
+    assert_eq!(
+        command_text(&["bash", "--norc", "-c", "payload"]),
+        Some(b"payload".to_vec())
+    );
+    assert_eq!(
+        command_text(&["bash", "-x", "-c", "payload"]),
+        Some(b"payload".to_vec())
+    );
+}
+
+#[test]
+fn bundle_with_c_and_no_text_passes_through() {
+    assert!(matches!(
+        classify(&argv(&["bash", "-xc"])),
+        Invocation::PassThrough
+    ));
+}
+
+#[test]
+fn option_argument_is_not_taken_as_the_script() {
+    match classify(&argv(&["bash", "-o", "errexit", "script.sh"])) {
+        Invocation::Script(path, idx) => {
+            assert_eq!(path, OsString::from("script.sh"));
+            assert_eq!(idx, 3);
+        }
+        _ => panic!("expected the script after -o errexit"),
+    }
 }

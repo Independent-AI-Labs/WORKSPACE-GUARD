@@ -292,8 +292,9 @@ armed.
 `guard-refresh` stage it (warn-only); `guard-check` reports it; `guard-down`
 unstages it. None of these arm it - that is `enable-exec-policy` alone.
 
-- **Break-glass**: root remains unconfined. Recovery uses `/bin/bash.real` and
-  a loader stop from an unconfined root shell. The agent has no path to
+- **Break-glass**: root remains unconfined. Recovery uses
+  `/usr/lib/workspace-guard/sealed/bash` and a loader stop from an unconfined
+  root shell. The agent has no path to
   modify policy or stop the loader (`CAP_BPF` absent).
 
 ---

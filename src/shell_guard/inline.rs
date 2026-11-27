@@ -14,6 +14,7 @@ use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::shell_config;
+use crate::INLINE_SCAN;
 
 #[path = "inline_views.rs"]
 mod views;
@@ -270,10 +271,18 @@ struct Response {
 }
 
 pub fn is_scanner_invocation(args: &[OsString]) -> bool {
-    args.first()
+    let requested_by_name = args
+        .first()
         .and_then(|arg| Path::new(arg).file_name())
         .and_then(|name| name.to_str())
-        == Some("inline-scan")
+        == Some("inline-scan");
+    if !requested_by_name {
+        return false;
+    }
+    match std::fs::read_link("/proc/self/exe") {
+        Ok(path) => path == Path::new(INLINE_SCAN),
+        Err(_) => false,
+    }
 }
 
 fn fail(message: &str) -> ! {
@@ -332,7 +341,32 @@ fn process_request(raw: &str) -> Result<Response, String> {
     })
 }
 
+/// HG-13 defense in depth. The installed scanner has no file capabilities,
+/// so a non-root caller starts with empty sets. Clear them anyway and refuse
+/// to read any request path if any capability remains. Root is not reduced:
+/// it already reads every path.
+fn drop_privilege() {
+    use rustix::thread::{capabilities, set_capabilities, CapabilitySet, CapabilitySets};
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let empty = CapabilitySets {
+        effective: CapabilitySet::empty(),
+        permitted: CapabilitySet::empty(),
+        inheritable: CapabilitySet::empty(),
+    };
+    if let Err(error) = set_capabilities(None, empty) {
+        fail(&format!("cannot drop capabilities: {}", error));
+    }
+    match capabilities(None) {
+        Ok(sets) if sets == empty => {}
+        Ok(_) => fail("capabilities remain after drop"),
+        Err(error) => fail(&format!("cannot read capabilities: {}", error)),
+    }
+}
+
 pub fn run_scanner() -> ! {
+    drop_privilege();
     let response = match process_request(&read_input()) {
         Ok(response) => response,
         Err(message) => fail(&message),

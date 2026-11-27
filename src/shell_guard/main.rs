@@ -1,4 +1,5 @@
-use nix::unistd::{execve, geteuid, getuid, Uid, User};
+#![forbid(unsafe_code)]
+use nix::unistd::{execve, geteuid, getuid, AccessFlags};
 use regex::bytes::Regex;
 use std::ffi::{CString, OsString};
 use std::fs;
@@ -12,11 +13,14 @@ mod shell_config {
     include!(concat!(env!("OUT_DIR"), "/shell_guard_config.rs"));
 }
 mod fd;
+mod fsflags;
 mod inline;
 mod report;
+mod shells;
 include!("../../sealed_paths.rs");
 const MAX_TEXT: usize = 1 << 20;
-const LOG_FILE_NAME: &str = ".workspace-guard.log";
+const LOG_DIR: &str = "/var/log/workspace-guard";
+const LOG_FILE_NAME: &str = "current";
 const REMOVED_EXACT: &[&str] = &[
     "BASH_ENV",
     "ENV",
@@ -100,17 +104,18 @@ fn classify(args: &[OsString]) -> Invocation {
                 continue;
             }
             let bundle = &bytes[1..];
-            if let Some(pos) = bundle.iter().position(|&c| c == b'c') {
-                if pos == bundle.len() - 1 {
-                    match args.get(i + 1) {
-                        Some(s) => return Invocation::Command(s.as_bytes().to_vec()),
-                        None => return Invocation::PassThrough,
-                    }
+            if bundle.contains(&b'c') {
+                match args.get(i + 1) {
+                    Some(s) => return Invocation::Command(s.as_bytes().to_vec()),
+                    None => return Invocation::PassThrough,
                 }
-                return Invocation::PassThrough;
             }
             if bundle.contains(&b'i') {
                 return Invocation::PassThrough;
+            }
+            // -o/-O take the option name as the next argument.
+            if matches!(bundle.last(), Some(b'o') | Some(b'O')) {
+                i += 1;
             }
             i += 1;
             continue;
@@ -137,23 +142,6 @@ fn dir_is_root_locked(path: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-// _IOR('f', 1, long) on 64-bit Linux; libc::FS_IOC_GETFLAGS is not
-// exported by all pinned libc versions, and FS_IMMUTABLE_FL is not in
-// the libc crate at all.
-const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
-const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
-
-fn dir_is_immutable(path: &Path) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let f = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut flags: libc::c_long = 0;
-    let rc = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) };
-    rc == 0 && (flags & FS_IMMUTABLE_FL) != 0
 }
 
 // Anchored trust: every ancestor from the script's parent upward must be
@@ -184,7 +172,7 @@ fn parents_root_locked_or_anchored(path: &Path) -> bool {
         cur = p.parent().map(|x| x.to_path_buf());
     }
     match top_locked {
-        Some(p) => dir_is_immutable(&p),
+        Some(p) => fsflags::dir_is_immutable(&p),
         None => false,
     }
 }
@@ -230,6 +218,9 @@ fn classify_script(path: &OsString) -> ScriptClass {
         // reading their body so the untrusted-input size limit cannot reject
         // a trusted package script.
         return ScriptClass::Trusted;
+    }
+    if nix::unistd::access(&resolved, AccessFlags::R_OK).is_err() {
+        return ScriptClass::Unreadable;
     }
     let file = match fs::OpenOptions::new()
         .read(true)
@@ -281,22 +272,21 @@ fn timestamp() -> String {
 
 fn audit(reason: &str, cmd: &str) {
     let uid = getuid().as_raw();
-    let home = User::from_uid(Uid::from_raw(uid))
-        .ok()
-        .flatten()
-        .map(|u| u.dir);
-    if let Some(dir) = home {
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "?".to_string());
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(LOG_FILE_NAME))
-        {
-            let _ = writeln!(f, "{}|{}|{}|{}|uid={}", timestamp(), cwd, cmd, reason, uid);
+    let path = Path::new(LOG_DIR).join(LOG_FILE_NAME);
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    let opened = fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path);
+    match opened {
+        Ok(mut f) => {
+            if let Err(e) = writeln!(f, "{}|{}|{}|{}|uid={}", timestamp(), cwd, cmd, reason, uid) {
+                eprintln!("shell guard: audit write failed: {}", e);
+            }
         }
+        Err(e) => eprintln!("shell guard: audit open failed: {}", e),
     }
 }
 
@@ -365,26 +355,26 @@ fn set_rlimits() {
     let _ = setrlimit(Resource::RLIMIT_CORE, 0, 0);
 }
 
-fn verify_real_shell() {
+fn verify_real_shell(real: &str) {
     use std::os::unix::fs::MetadataExt;
-    let meta = match fs::metadata(SEALED_BASH) {
+    let meta = match fs::metadata(real) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("shell guard: cannot stat {}: {}", SEALED_BASH, e);
+            eprintln!("shell guard: cannot stat {}: {}", real, e);
             process::exit(3);
         }
     };
     if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o7777) != 0o700 {
         eprintln!(
             "shell guard: {} failed verification (regular file, uid 0, mode 0700)",
-            SEALED_BASH
+            real
         );
         process::exit(3);
     }
 }
 
-fn exec_real(args: &[OsString], staged: Option<(usize, String, PathBuf)>) -> ! {
-    verify_real_shell();
+fn exec_real(args: &[OsString], staged: Option<(usize, String, PathBuf)>, real: &str) -> ! {
+    verify_real_shell(real);
     let envp = build_envp(staged.as_ref().map(|(_, _, orig)| orig.as_path()));
     set_rlimits();
     let mut argv: Vec<CString> = Vec::with_capacity(args.len());
@@ -401,7 +391,7 @@ fn exec_real(args: &[OsString], staged: Option<(usize, String, PathBuf)>) -> ! {
             }
         }
     }
-    let path = CString::new(SEALED_BASH).unwrap();
+    let path = CString::new(real).unwrap();
     match execve(&path, &argv, &envp) {
         Ok(inf) => match inf {},
         Err(errno) => {
@@ -451,9 +441,10 @@ fn main() {
     }
 
     let rules = compile_rules();
+    let real = shells::real_shell(&args);
 
     match classify(&args) {
-        Invocation::PassThrough => exec_real(&args, None),
+        Invocation::PassThrough => exec_real(&args, None, real),
         Invocation::Command(text) => {
             if text.contains(&0) {
                 eprintln!("shell guard: null byte in command string");
@@ -471,7 +462,7 @@ fn main() {
                 }
                 report::report_notice(hit.rule, &display, &excerpt, &timestamp());
             }
-            exec_real(&args, None);
+            exec_real(&args, None, real);
         }
         Invocation::Script(path, idx) => match classify_script(&path) {
             ScriptClass::ForeignFd => {
@@ -488,7 +479,7 @@ fn main() {
                 block_unreadable(&display);
             }
             ScriptClass::Trusted => {
-                exec_real(&args, None);
+                exec_real(&args, None, real);
             }
             ScriptClass::Untrusted(content) => {
                 if let Some(hit) = report::find_hit(&content, &rules, "untrusted-script") {
@@ -502,7 +493,7 @@ fn main() {
                 let fdpath = fd::memfd_exec_path(&content);
                 let orig =
                     fs::canonicalize(Path::new(&path)).unwrap_or_else(|_| PathBuf::from(&path));
-                exec_real(&args, Some((idx, fdpath, orig)));
+                exec_real(&args, Some((idx, fdpath, orig)), real);
             }
         },
     }

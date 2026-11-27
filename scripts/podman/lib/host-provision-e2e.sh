@@ -17,11 +17,12 @@ hp_e2e_guard_root() {
 }
 
 hp_e2e_prepare_git_safe_directory() {
-    local guard_root
+    local guard_root err=""
     guard_root="$(hp_e2e_guard_root)"
     if command -v git; then
-        if ! git config --global --add safe.directory "$guard_root" 2>"$DEVNULL"; then
-            echo "WARN: git safe.directory not set for $guard_root" >&2
+        if ! err="$(git config --global --add safe.directory "$guard_root" 2>&1)"; then
+            echo "ERROR: git safe.directory not set for $guard_root: $err" >&2
+            return 1
         fi
     fi
 }

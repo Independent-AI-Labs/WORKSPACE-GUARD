@@ -33,7 +33,7 @@ Agent / user invokes: bash -c '<command string>'     (or: bash script.sh, sh -c 
                            YES     NO
                             │       │
                             ▼       ▼
-                     Block + log  execve("/bin/bash.real",
+                     Block + log  execve("/usr/lib/workspace-guard/sealed/bash",
                      (exit 1)     original argv, clean envp)
                      all tiers    real shell: root:root 0700, +i
 ```
@@ -99,7 +99,8 @@ The threat, in order of severity:
    edit them away. They are a complementary layer, not a control.
 
 **Mitigation**: `/bin/bash` is a compiled root-owned guard. The real
-shell at `/bin/bash.real` is mode 0700 root:root: a non-root agent
+shell at `/usr/lib/workspace-guard/sealed/bash` is mode 0700 root:root: a
+non-root agent
 cannot read or execute it directly, cannot `LD_PRELOAD` around the
 guard (§8), and cannot learn a bypass by reading guard source. The
 guard pattern-scans the command string before any exec and blocks
@@ -131,11 +132,12 @@ The guard detects its capability context by parsing
 `unsafe`; the git guard uses `libc::getauxval`, SPEC-GIT-GUARD
 §2.2). If `AT_SECURE == 0`, the guard refuses to operate (exit 3):
 an attacker-compiled copy of the guard without the file capability
-cannot read `bash.real` and fails closed.
+cannot read the sealed shell and fails closed.
 
 ### 3.3 Real Shell Verification
 
-Before `execve()`, the guard verifies `<path>.real`:
+Before `execve()`, the guard verifies the sealed real shell at
+`/usr/lib/workspace-guard/sealed/bash`:
 
 1. `lstat()`: must exist and be a regular file (`S_IFREG`), not a
    symlink.
@@ -210,9 +212,14 @@ Parsing rules:
 - Null bytes anywhere in argv: exit 2.
 - Command strings or script content over 1 MiB: exit 2.
 
-The sh personality is selected from `basename(argv[0])` with a
-leading `-` stripped: `sh` at `/bin/sh` execs `/bin/bash.real` with
-argv[0] `sh`, so bash runs in POSIX mode exactly as before.
+The personality is selected from `basename(argv[0])` with a leading `-`
+stripped (`src/shell_guard/shells.rs`):
+
+- `bash` execs `/usr/lib/workspace-guard/sealed/bash`.
+- `dash` execs `/usr/lib/workspace-guard/sealed/dash`.
+- `sh` execs the sealed dash when the installer sealed one (`/bin/sh` is
+  dash). Otherwise `/bin/sh` is the guard installed over bash, and `sh` execs
+  the sealed bash with argv[0] `sh`, so bash runs in POSIX mode.
 
 ---
 
@@ -572,9 +579,10 @@ match nix::unistd::execve(real_path, &argv_c, &envp) {
 }
 ```
 
-- `real_path` is `/bin/bash.real` for both personalities; the sh
-  personality is conveyed by argv[0] (`sh`/`-sh`), which bash
-  honours by entering POSIX mode.
+- `real_path` is chosen per personality (§4): sealed bash for `bash`,
+  sealed dash for `dash`, and for `sh` the sealed dash when present,
+  otherwise the sealed bash, which honours argv[0] `sh`/`-sh` by entering
+  POSIX mode.
 - `bash --version`, `bash --help`, interactive, and login forms
   reach the real shell byte-identical argv: observable behaviour is
   unchanged.
@@ -598,7 +606,7 @@ therefore executes the SCANNED bytes:
    (`F_ADD_SEALS`: `SEAL_SHRINK|SEAL_WRITE|SEAL_GROW|SEAL_SEAL`).
 3. Clear `FD_CLOEXEC`; the fd is intentionally leaked past the
    guard's Rust drop scope so it survives the exec;
-   `execve("/bin/bash.real", ["bash",
+   `execve("/usr/lib/workspace-guard/sealed/bash", ["bash",
 "/proc/self/fd/<n>", args...], clean_envp)`.
 
 Observable difference: `$0` and `BASH_SOURCE` name the
@@ -678,11 +686,13 @@ Root-only. All paths target the RESOLVED bash path (usrmerge:
 2. Self-stage when `$0` is outside the trusted tier (e.g. the
    agent-owned repo): copy to `/var/lib/workspace-guard/` (root:root 0700) and re-exec. The staged copy is trusted-tier, so the guard
    execs the backing shell for it without scanning the body; the re-exec
-   does not invoke `/bin/bash.real` directly.
-3. Seal the stock bash as `/bin/bash.real`: copy from the resolved
+   does not invoke `/usr/lib/workspace-guard/sealed/bash` directly.
+3. Seal the stock bash as `/usr/lib/workspace-guard/sealed/bash`: create the
+   sealed root root-owned mode 0700, copy from the resolved
    bash path (first install) or from `<bash>.distrib` (reconcile).
    `chown root:root`, `chmod 0700`, ELF-magic check. When
-   `/bin/bash.real` is already `chattr +i`, the immutable flag
+   `/usr/lib/workspace-guard/sealed/bash` is already `chattr +i`, the
+   immutable flag
    itself proves ownership and mode; the chown/chmod step is
    skipped (it would fail EPERM).
 4. Sanity probes via `runuser` as a non-root probe user
@@ -700,30 +710,31 @@ Root-only. All paths target the RESOLVED bash path (usrmerge:
    invoke that checker. The checker warns when the diverted shell changes;
    the hook never auto-reinstalls. Keeping shell logic out of the apt
    configuration avoids nested quoting failures during apt parsing.
-8. Lock the sealed original: `chattr +i /bin/bash.real`.
+8. Lock the sealed original: `chattr +i /usr/lib/workspace-guard/sealed/bash`.
 9. Post-install verification (REQ-SHG-605): modes/owners/caps,
    divert registered, hook present, guard hash matches the release
    build, root `-c` exits 3, non-root benign `-c` exits 0.
 
-Any failure rolls back: `.real` is copied back over the guard path
+Any failure rolls back: the sealed shell is copied back over the guard path
 (mode 0755), the divert is removed, and a clear error is printed. A
 host is never left without a working `/bin/bash`.
 
 Install is idempotent and reconciling (REQ-SHG-603): stale guard
 hash, wrong caps, missing divert/hook, missing `+i`, or relaxed
-`.real` mode are repaired; a fully healthy install is a no-op.
+sealed-shell mode are repaired; a fully healthy install is a no-op.
 
 ### 12.2 Uninstall (`make uninstall-shell-guard`)
 
-1. Relax the seal: `chattr "-i" /bin/bash.real` (quoted flag; the
-   policy pattern matches only the unquoted form).
+1. Relax the seal: `chattr "-i" /usr/lib/workspace-guard/sealed/bash`
+   (quoted flag; the policy pattern matches only the unquoted form).
 2. Remove the guard binary at the bash path, then
    `dpkg-divert --remove --rename`: `<bash>.distrib` renames back
    over the now-absent path in a single rename. (dpkg-divert
    refuses to rename over a file that differs from the diverted
    original, so the guard binary must be removed first.) When the
-   diversion is already gone (drift), copy `.real` back instead.
-3. Remove `/bin/bash.real`, the apt hook, and its checker (restore
+   diversion is already gone (drift), copy the sealed shell back instead.
+3. Remove `/usr/lib/workspace-guard/sealed/bash`, the apt hook, and its
+   checker (restore
    `/bin/sh` the same way when covered).
 4. Verify `bash --version`, `bash -c 'echo sh-ok'`, and
    `/bin/sh -c 'echo sh-ok'` succeed.
@@ -752,7 +763,8 @@ shell-guard-check:        read-only health check (modes, caps, divert, +i, hash)
 - `getcap` lives in `/usr/sbin`, which the guard's PATH reset
   removes, so the check resolves it absolutely (`SHG_GETCAP`
   overrides for tests).
-- `lsattr` on the 0700 root-only `/bin/bash.real` fails with EACCES
+- `lsattr` on the 0700 root-only
+  `/usr/lib/workspace-guard/sealed/bash` fails with EACCES
   for non-root callers; that is the installed posture, so the +i
   probe reports OK-with-note when the file is unreadable (drift is
   reported only when `lsattr` runs and shows no `+i`).
@@ -783,15 +795,16 @@ guest has no bats), with six phases:
 1. **build**: `cargo build` (debug + release) with the guest's
    rustup env.
 2. **standalone battery**: scratch guard copy +
-   `cap_dac_override=ep` against a manual `/bin/bash.real`; the
+   `cap_dac_override=ep` against a manual
+   `/usr/lib/workspace-guard/sealed/bash`; the
    AT_SECURE gate (no-cap copy exits 3), the full 16-rule block
    matrix (incl. the command-scoped `alt-interp` rule and its
    invisibility proof in script bodies), argv classification, env
    hygiene (incl. `AMI_*` preservation), rlimits, trust tiers,
    sealed-memfd exec, audit (format, evidence fidelity), oversize bound,
-   and fail-closed verify (relaxed `.real` mode exits 3).
+   and fail-closed verify (relaxed sealed-shell mode exits 3).
 3. **install lifecycle**: check reports NOT INSTALLED, install,
-   check OK as root (via `bash.real`) AND as the non-root user
+   check OK as root (via the sealed shell) AND as the non-root user
    through the installed guard (memfd staging, absolute getcap,
    note-only lsattr), structural assertions (seal, +i, caps, divert,
    hook, hash), live-fire through the installed `/bin/bash` as root
@@ -802,7 +815,8 @@ guest has no bats), with six phases:
 5. **reconcile**: missing-hook and stale-binary drift are reported
    DRIFTED and repaired; fail-closed proof (cap-stripped guard
    exits 3) plus the recovery runbook: stage the installer
-   root-owned and run it under the sealed `/bin/bash.real`
+   root-owned and run it under the sealed
+   `/usr/lib/workspace-guard/sealed/bash`
    (REQ-SHG-806).
 6. **uninstall**: NOT INSTALLED afterwards, sealed original/divert/
    hook removed, `/bin/bash` byte-identical to the phase-0
@@ -949,8 +963,8 @@ immutable-flag reads use REQ-GGUARD-121's centralized reviewed wrapper, and
   caller-controlled input (e.g. a system script doing `eval "$1"`), the
   agent could route a blocked idiom through it. Operators should treat any
   argument-evaluating root-owned script as a defect.
-- **Interpreter-internal suppression**: `python3 -c
-'subprocess.run(..., stdout=subprocess.DEVNULL)'` hides output
+- **Interpreter-internal suppression**: a Python child that calls
+  `subprocess.run(..., stdout=subprocess.DEVNULL)` hides output
   without shell grammar. Not detectable at this layer (REQ-SHG-NG-07).
 - **memfd `$0` divergence**: untrusted scripts observe
   `/proc/self/fd/<n>` as `$0`/`BASH_SOURCE` (§9.1); the guard
@@ -1068,16 +1082,24 @@ matching implementation.
 
 ### 20.2 Entrypoint
 
-The scanner is a hardlink of the guard binary:
+The scanner is a separate copy of the guard binary (HG-13):
 
-- path: `/usr/lib/workspace-guard/sealed/inline-scan`
+- path: `/usr/lib/workspace-guard/inline-scan`
 - owner: root:root
 - mode: 0755
-- sealed root: root:root, mode 0711 (traversable, not listable)
-- parent chain: sealed
+- file capabilities: none; its own inode, never a hardlink of the guard
+- parent chain: root-owned, not group or other writable
+- sealed root: unchanged, root:root mode 0700; the scanner is not inside it
 
-The entrypoint dispatches on `argv[0]` and serves scanner requests only.
-`make install-shell-guard` installs the hardlink with the guard.
+A hardlink would share the guard inode and its `cap_dac_override=ep`, so an
+agent running the scanner directly could read any root file. The copy has no
+file capabilities. A non-root scanner also clears every capability set
+before it reads a request path, and exits 2 if any remains.
+
+The entrypoint dispatches only when `argv[0]` names `inline-scan` and
+`/proc/self/exe` is the installed path. It serves scanner requests only.
+`make install-shell-guard` installs the copy with the guard and removes any
+obsolete `sealed/inline-scan`.
 
 ### 20.3 Policy Schema Extensions
 
@@ -1152,3 +1174,6 @@ CI consumes the one scanner. The guard is installed before the CI artifact.
   return identical findings for the same text, language, and context.
 - The scanner protocol is tested for schema mismatch, invalid UTF-8, NUL
   bytes, and an empty batch.
+- A constant/document consistency test proves the sealed path constants match
+  the documented fixed paths.
+- A documentation test rejects obsolete real-shell paths in normative documents.

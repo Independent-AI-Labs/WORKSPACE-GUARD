@@ -83,6 +83,13 @@ has_guard_cap() {
     "$GETCAP" "$1" 2>"$DEVNULL" | grep -q 'cap_dac_override=ep'
 }
 
+# True when the file carries no file capabilities (getcap prints nothing).
+has_no_file_caps() {
+    local out rc=0
+    out="$("$GETCAP" "$1" 2>&1)" || rc=$?
+    [ "$rc" -eq 0 ] && [ -z "$out" ]
+}
+
 is_immutable() {
     lsattr -d "$1" 2>"$DEVNULL" | awk '{print $1}' | grep -q 'i'
 }
@@ -110,8 +117,17 @@ BASH_PATH="$(readlink -f "$BASH_LINK")"
 SEALED_DIR="$SHG_ROOT/usr/lib/workspace-guard/sealed"
 SEALED_PKG_DIR="$SEALED_DIR/pkg"
 REAL_PATH="$SEALED_DIR/bash"
-SCANNER_PATH="$SEALED_DIR/inline-scan"
+# HG-13: the scanner is a capability-less copy outside the 0700 sealed dir.
+SCANNER_PATH="$SHG_ROOT/usr/lib/workspace-guard/inline-scan"
+OLD_SCANNER_PATH="$SEALED_DIR/inline-scan"
 DISTRIB_PATH="$SEALED_PKG_DIR/bash"
+DASH_LINK="$SHG_ROOT/usr/bin/dash"
+DASH_PATH=""
+if [ -e "$DASH_LINK" ]; then
+    DASH_PATH="$(readlink -f "$DASH_LINK")"
+fi
+SEALED_DASH="$SEALED_DIR/dash"
+DASH_DISTRIB="$SEALED_PKG_DIR/dash"
 LEGACY_REAL="$SHG_ROOT/bin/bash.real"
 LEGACY_DISTRIB="$BASH_PATH.distrib"
 APT_HOOK="$SHG_ROOT/etc/apt/apt.conf.d/99workspace-guard-shell"
@@ -139,9 +155,13 @@ fi
 elf_magic "$GUARD_BIN" || die "guard binary is not an ELF: $GUARD_BIN"
 GUARD_HASH="$(hash_of "$GUARD_BIN")"
 
+guard_binary_at() {
+    [ -f "$1" ] && elf_magic "$1" \
+        && [ "$(hash_of "$1")" = "$GUARD_HASH" ]
+}
+
 guard_installed() {
-    [ -f "$BASH_PATH" ] && elf_magic "$BASH_PATH" \
-        && [ "$(hash_of "$BASH_PATH")" = "$GUARD_HASH" ]
+    guard_binary_at "$BASH_PATH"
 }
 
 # --- rollback ----------------------------------------------------------------
@@ -236,7 +256,7 @@ fi
 #    then migrate the older copy, then the diverted original; refuse when no
 #    source exists (cannot reconstruct stock bash).
 if [ ! -f "$REAL_PATH" ]; then
-    install -d -m 0711 -o root -g root "$SEALED_DIR"
+    install -d -m 0700 -o root -g root "$SEALED_DIR"
     if [ -f "$LEGACY_REAL" ]; then
         log "migrating $LEGACY_REAL -> $REAL_PATH"
         cp "$LEGACY_REAL" "$REAL_PATH"
@@ -253,7 +273,7 @@ if [ ! -f "$REAL_PATH" ]; then
         die "guard installed but no stock bash source (sealed, older, or diverted) exists"
     fi
 fi
-chmod 0711 "$SEALED_DIR"
+chmod 0700 "$SEALED_DIR"
 install -d -m 0700 -o root -g root "$SEALED_PKG_DIR"
 # chown/chmod on an already-sealed (+i) copy fail with EPERM; the
 # immutable flag itself proves ownership and mode are locked in.
@@ -268,9 +288,12 @@ fi
 sanity_probes
 
 # 3. Repoint the package diversion at the sealed package slot (idempotent).
-divert_target() {
-    dpkg-divert --list "$BASH_PATH" 2>"$DEVNULL" \
+divert_target_for() {
+    dpkg-divert --list "$1" 2>"$DEVNULL" \
         | sed -n 's/.*diversion of .* to \([^ ]*\).*/\1/p'
+}
+divert_target() {
+    divert_target_for "$BASH_PATH"
 }
 current="$(divert_target)"
 if [ -z "$current" ]; then
@@ -326,8 +349,17 @@ if ! is_immutable "$REAL_PATH"; then
     chattr +i "$REAL_PATH" || { echo "ERROR: chattr +i failed on $REAL_PATH" >&2; exit 3; }
 fi
 
-# 5b. Inline scanner entrypoint: a hardlink of the guard binary.
-ln -f "$BASH_PATH" "$SCANNER_PATH" || die "cannot hardlink inline scanner at $SCANNER_PATH"
+# 5b. Inline scanner entrypoint (HG-13). A hardlink would share the guard
+# inode and its cap_dac_override file capability, so the scanner is a
+# separate copy with no file capabilities. It reads request paths with the
+# caller's own DAC only.
+rm -f "$OLD_SCANNER_PATH"
+install -d -m 0755 -o root -g root "$(dirname "$SCANNER_PATH")"
+scanner_stage="$SCANNER_PATH.stage.$$"
+cp "$GUARD_BIN" "$scanner_stage" || die "cannot stage inline scanner at $scanner_stage"
+chown root:root "$scanner_stage"
+chmod 0755 "$scanner_stage"
+mv -T "$scanner_stage" "$SCANNER_PATH" || die "cannot install inline scanner at $SCANNER_PATH"
 
 # 6. /bin/sh coverage (only when it resolves to the replaced bash).
 if sh_covered; then
@@ -345,17 +377,95 @@ else
     log "/bin/sh does not resolve to bash (left untouched)"
 fi
 
+# 6b. Cover dash so sh -c and dash -c are scanned like bash -c.
+if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
+    log "installing dash guard at $DASH_PATH (real: $SEALED_DASH)"
+    if [ ! -f "$SEALED_DASH" ]; then
+        if [ -f "$DASH_DISTRIB" ]; then
+            cp "$DASH_DISTRIB" "$SEALED_DASH"
+        elif [ -f "$DASH_PATH" ] && ! guard_binary_at "$DASH_PATH"; then
+            cp "$DASH_PATH" "$SEALED_DASH"
+        else
+            die "cannot seal dash: no original at $DASH_PATH or $DASH_DISTRIB"
+        fi
+    fi
+    if ! is_immutable "$SEALED_DASH"; then
+        chown root:root "$SEALED_DASH"
+        chmod 0700 "$SEALED_DASH"
+        elf_magic "$SEALED_DASH" || die "sealed dash $SEALED_DASH is not a valid ELF"
+    fi
+    _dash_current="$(divert_target_for "$DASH_PATH")"
+    if [ -z "$_dash_current" ]; then
+        dpkg-divert --add --rename --divert "$DASH_DISTRIB" "$DASH_PATH"
+    elif [ "$_dash_current" != "$DASH_DISTRIB" ]; then
+        dpkg-divert --remove "$DASH_PATH"
+        if [ -f "$_dash_current" ] && [ ! -e "$DASH_DISTRIB" ]; then
+            mv -T "$_dash_current" "$DASH_DISTRIB"
+        fi
+        dpkg-divert --add --divert "$DASH_DISTRIB" "$DASH_PATH"
+    fi
+    if [ -e "$DASH_DISTRIB" ]; then
+        chown root:root "$DASH_DISTRIB"
+        chmod 0700 "$DASH_DISTRIB"
+    fi
+    if ! guard_binary_at "$DASH_PATH" || ! has_guard_cap "$DASH_PATH"; then
+        _dash_stage="$DASH_PATH.guard.$$"
+        cp "$GUARD_BIN" "$_dash_stage"
+        chown root:root "$_dash_stage"
+        chmod 0755 "$_dash_stage"
+        "$SETCAP" cap_dac_override=ep "$_dash_stage"
+        mv -T "$_dash_stage" "$DASH_PATH"
+    fi
+    if ! is_immutable "$SEALED_DASH"; then
+        chattr +i "$SEALED_DASH" || die "chattr +i failed on $SEALED_DASH"
+    fi
+fi
+
 # 7. apt hook.
 write_apt_hook
+
+# 7b. Root-owned, append-only audit sink.
+LOG_DIR="$SHG_ROOT/var/log/workspace-guard"
+LOG_FILE="$LOG_DIR/current"
+install -d -m 0755 -o root -g root "$LOG_DIR"
+chown root:root "$LOG_DIR"
+chmod 0755 "$LOG_DIR"
+if [ -z "$SHG_ROOT" ] && [ -e "$LOG_FILE" ]; then
+    chattr -a "$LOG_FILE" || die "cannot clear append-only on $LOG_FILE"
+fi
+if [ ! -e "$LOG_FILE" ]; then
+    install -m 0600 -o root -g root /dev/null "$LOG_FILE"
+fi
+chown root:root "$LOG_FILE"
+chmod 0600 "$LOG_FILE"
+if [ -z "$SHG_ROOT" ]; then
+    chattr +a "$LOG_FILE" || die "cannot make the audit sink append-only: $LOG_FILE"
+fi
 
 # 8. Post-install verification (REQ-SHG-605).
 elf_magic "$BASH_PATH" || die "post-check: $BASH_PATH is not ELF"
 has_guard_cap "$BASH_PATH" || die "post-check: guard capability missing on $BASH_PATH"
 [ "$(stat -c %a "$BASH_PATH")" = "755" ] || die "post-check: $BASH_PATH mode is not 0755"
 is_immutable "$REAL_PATH" || die "post-check: $REAL_PATH lost +i"
-[ "$(stat -c %a "$SEALED_DIR")" = "711" ] || die "post-check: $SEALED_DIR mode is not 0711"
+[ "$(stat -c %a "$SEALED_DIR")" = "700" ] || die "post-check: $SEALED_DIR mode is not 0700"
 [ -f "$SCANNER_PATH" ] || die "post-check: inline scanner missing at $SCANNER_PATH"
 [ "$(hash_of "$SCANNER_PATH")" = "$GUARD_HASH" ] || die "post-check: inline scanner is not the installed guard"
+[ "$(stat -c %a "$SCANNER_PATH")" = "755" ] || die "post-check: $SCANNER_PATH mode is not 0755"
+[ "$(stat -c %i "$SCANNER_PATH")" != "$(stat -c %i "$BASH_PATH")" ] \
+    || die "post-check: $SCANNER_PATH shares the guard inode"
+has_no_file_caps "$SCANNER_PATH" || die "post-check: $SCANNER_PATH carries file capabilities"
+[ ! -e "$OLD_SCANNER_PATH" ] || die "post-check: obsolete scanner still at $OLD_SCANNER_PATH"
+[ -f "$LOG_FILE" ] || die "post-check: audit sink missing at $LOG_FILE"
+if [ -z "$SHG_ROOT" ]; then
+    lsattr -d "$LOG_FILE" | awk '{print $1}' | grep -q 'a' \
+        || die "post-check: audit sink is not append-only: $LOG_FILE"
+fi
+if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
+    guard_binary_at "$DASH_PATH" || die "post-check: dash guard missing at $DASH_PATH"
+    has_guard_cap "$DASH_PATH" || die "post-check: dash guard capability missing"
+    [ "$(stat -c %a "$DASH_PATH")" = "755" ] || die "post-check: $DASH_PATH mode is not 0755"
+    is_immutable "$SEALED_DASH" || die "post-check: $SEALED_DASH lost +i"
+fi
 if [ -z "$SHG_ROOT" ]; then
     # Root bypasses the AT_SECURE gate: benign commands pass through and
     # destructive commands are still blocked. Non-root runtime behavior is

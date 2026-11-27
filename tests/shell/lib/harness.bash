@@ -248,8 +248,8 @@ _clear_stub_env() {
           GUARD_DIVERT_DB
 }
 
-# When the shell guard is installed on the host, every `bash <script>`
-# a test spawns crosses the guard: the environment is scrubbed (stub
+# When the shell guard is installed on the host, every script a test
+# spawns through bash crosses the guard: the environment is scrubbed (stub
 # control vars lost), PATH is reset (stubs unreachable), and untrusted
 # script bodies are scanned. That breaks fixture hermeticity, which
 # targets the repo scripts, not the host guard (host-guard runtime is

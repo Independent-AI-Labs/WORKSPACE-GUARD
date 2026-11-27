@@ -32,7 +32,8 @@ recorded to the audit sink as an `event=allow` record before real Git runs
 
 The shell guard installs `workspace-shell-guard` at the resolved bash
 path (usrmerge: `/usr/bin/bash`) via `dpkg-divert`, seals the stock
-bash as `/bin/bash.real` (0700 root:root, `chattr +i`), and drops an
+bash as `/usr/lib/workspace-guard/sealed/bash` (0700 root:root, `chattr +i`,
+sealed root 0700), and drops an
 apt `Post-Invoke` warn hook (`/etc/apt/apt.conf.d/99workspace-guard-shell`).
 
 ```bash
@@ -43,17 +44,17 @@ sudo bash scripts/uninstall-shell-guard  # restore stock bash byte-identical
 
 While the guard is live, root and non-root automation use guarded `/bin/bash`.
 Command strings and untrusted scripts are scanned for both. The backing
-`/bin/bash.real` interpreter is a guard implementation detail, not an
-automation interface. Runs through the guard use environment scrubbing and
-sealed-memfd staging:
+sealed `/usr/lib/workspace-guard/sealed/bash` interpreter is a guard
+implementation detail, not an automation interface. Runs through the guard use
+environment scrubbing and sealed-memfd staging:
 the check resolves the repo root explicitly from its first argument,
 `SHG_REPO_ROOT`, or its own script path (under memfd staging `$0` is
 a `/proc/self/fd/<n>` path; the guard publishes the original as
 `SHG_SCRIPT_PATH`, REQ-SHG-213: pass the root as an argument
 regardless; cwd is never consulted),
 resolves `getcap` from `/usr/sbin` by absolute path, and treats an
-unreadable 0700 `/bin/bash.real` as the installed posture
-(OK-with-note), not drift.
+unreadable 0700 `/usr/lib/workspace-guard/sealed/bash` as the installed
+posture (OK-with-note), not drift.
 
 Blocked `-c` text and untrusted script bodies include general-purpose
 interpreters (`python*`, `perl`, `ruby`, `node`, `php`, `lua`, `awk`, ...;
@@ -82,12 +83,12 @@ exits 3):
 sudo install -d -m 0700 /var/lib/workspace-guard
 sudo install -m 0700 -o root -g root scripts/install-shell-guard \
     /var/lib/workspace-guard/shg-repair
-sudo /bin/bash.real /var/lib/workspace-guard/shg-repair
+sudo /usr/lib/workspace-guard/sealed/bash /var/lib/workspace-guard/shg-repair
 sudo rm -f /var/lib/workspace-guard/shg-repair
 ```
 
-The sealed `/bin/bash.real` (0700, root-only) never scans; the
-root-owned staging copy satisfies the trusted-tier check.
+The sealed `/usr/lib/workspace-guard/sealed/bash` (0700, root-only) never
+scans; the root-owned staging copy satisfies the trusted-tier check.
 
 ## Policy YAML edits
 

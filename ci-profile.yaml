@@ -18,4 +18,4 @@ hooks:
     - block-coauthored-history
 overrides:
   ci-check-push:
-    entry: "bash -c 'if [ \"$(uname -s)\" = Darwin ]; then make test-podman; else make check-push; fi'"
+    entry: "make hook-check-push"

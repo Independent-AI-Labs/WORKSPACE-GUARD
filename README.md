@@ -110,7 +110,7 @@ flowchart TB
   S2 --> E2["workspace-binary-guard → path.real"]
 
   SH[Shell guard] --> S5["/bin/bash (dpkg-divert)"]
-  S5 --> E5["workspace-shell-guard → bash.real (sealed +i)"]
+  S5 --> E5["workspace-shell-guard → sealed/bash (0700, +i)"]
 
   P2B --> S3["workspace-agent@.service"]
   S3 --> E3["unit template; launcher roadmap"]
@@ -175,11 +175,11 @@ Shell-guard invariants:
   scanning; its provenance is the trust decision.
 - Root and non-root automation use guarded `/bin/bash`. The `AT_SECURE` gate
   fails closed for non-root execution outside the installed capability context.
-- Stock bash is sealed as `/bin/bash.real` (0700 root:root, `chattr +i`)
-  behind a `dpkg-divert`; blocks are appended to the invoking user's
-  root-owned per-UID audit files with complete reversibly encoded evidence;
-  inline credentials are prohibited and sanctioned secret-store paths are
-  required.
+- Stock bash is sealed as `/usr/lib/workspace-guard/sealed/bash` (0700
+  root:root, `chattr +i`) behind a `dpkg-divert`; blocks are appended to the
+  invoking user's root-owned per-UID audit files with complete reversibly
+  encoded evidence; inline credentials are prohibited and sanctioned
+  secret-store paths are required.
 
 ---
 

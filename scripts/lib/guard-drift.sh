@@ -343,6 +343,11 @@ guard_install_drift_reasons() {
     if [[ "$gmode" != "700" || "$gowner" != "root:root" ]]; then
         reasons+=("/usr/lib/workspace-guard/sealed/git wrong permissions (expected 0700 root:root, got ${gmode} ${gowner})")
     fi
+    local sealed_git_caps
+    sealed_git_caps="$(_guard_capture getcap /usr/lib/workspace-guard/sealed/git)"
+    if [[ "$sealed_git_caps" != *"cap_dac_override=ep"* ]]; then
+        reasons+=("/usr/lib/workspace-guard/sealed/git missing cap_dac_override=ep (got '${sealed_git_caps:-none}')")
+    fi
 
     if [[ ! -x /usr/bin/git ]]; then
         reasons+=("/usr/bin/git missing or not executable")

@@ -68,44 +68,28 @@ fn raise_child_dac_override_returns_without_panic() {
 
 #[cfg(feature = "capability-mode")]
 #[test]
-fn raise_ambient_caps_matches_kernel_inheritable_rule() {
-    // Kernel capset rule for adding to the Inheritable set: the cap must
-    // already be in Inheritable or Permitted, OR CAP_SETPCAP is Effective
-    // and the cap is in the Bounding set. The guard loans its caps to
-    // children through Inheritable (the binary's file caps are +ep:
-    // Effective only), so a capped child - e.g. the pre-push hook running
-    // this suite - carries the loan in Inheritable, NOT Permitted. The
-    // old P-only model mispredicted exactly that context.
-    // Cap list kept in sync with INHERITABLE_CAPS in src/exec.rs.
-    let permitted = caps::read(None, caps::CapSet::Permitted).unwrap_or_default();
-    let inheritable = caps::read(None, caps::CapSet::Inheritable).unwrap_or_default();
-    let effective = caps::read(None, caps::CapSet::Effective).unwrap_or_default();
-    let bounding = caps::read(None, caps::CapSet::Bounding).unwrap_or_default();
-    let setpcap_effective = effective.contains(&caps::Capability::CAP_SETPCAP);
-    let can_raise = [
-        caps::Capability::CAP_SETPCAP,
-        caps::Capability::CAP_CHOWN,
-        caps::Capability::CAP_DAC_OVERRIDE,
-        caps::Capability::CAP_FOWNER,
-    ]
-    .iter()
-    .all(|c| {
-        permitted.contains(c)
-            || inheritable.contains(c)
-            || (setpcap_effective && bounding.contains(c))
-    });
-    let dump = format!("P={permitted:?} I={inheritable:?} E={effective:?} B={bounding:?}");
-    let result = raise_ambient_caps();
-    if can_raise {
-        assert!(
-            result.is_ok(),
-            "should succeed when every guard cap is raisable (kernel I-set rule); {dump}"
-        );
-    } else {
-        assert!(
-            result.is_err(),
-            "should fail when a guard cap is not raisable (kernel I-set rule); {dump}"
-        );
+fn capability_loan_is_cleared_in_forked_child() {
+    // SAFETY: the child exercises the same cap-clearing path as production
+    // and exits with libc::_exit without running Rust drop handlers.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork should succeed");
+    if pid == 0 {
+        let cleared = raise_ambient_caps().and_then(|_| raise_child_dac_override());
+        let inheritable = caps::read(None, caps::CapSet::Inheritable).unwrap_or_default();
+        let ambient = caps::read(None, caps::CapSet::Ambient).unwrap_or_default();
+        let code = if cleared.is_ok() && inheritable.is_empty() && ambient.is_empty() {
+            0
+        } else {
+            1
+        };
+        // SAFETY: _exit is the async-signal-safe exit path after fork.
+        unsafe { libc::_exit(code) }
+    }
+    match nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
+            assert_eq!(code, 0, "Inheritable and Ambient must be empty");
+        }
+        other => panic!("unexpected wait status: {other:?}"),
     }
 }
 
@@ -129,57 +113,6 @@ fn is_guard_binary_detects_self_by_inode() {
 
     let missing = tmpdir.path().join("missing");
     assert!(!is_guard_binary(&missing));
-}
-
-#[cfg(feature = "capability-mode")]
-#[test]
-fn host_exec_cap_loan_after_inheritable_promotion() {
-    if raise_ambient_caps().is_err() {
-        return;
-    }
-    // The fork child raises CAP_DAC_OVERRIDE into Ambient, which
-    // additionally requires CAP_SETPCAP in Effective. Effective survives
-    // exec only for file-cap binaries (the production guard); a plain
-    // test binary exec'd from a capped ancestor loses it, so the loan
-    // path is not exercisable there. Skip when the precondition is absent.
-    let setpcap_effective = caps::read(None, caps::CapSet::Effective)
-        .map(|set| set.contains(&caps::Capability::CAP_SETPCAP))
-        .unwrap_or(false);
-    if !setpcap_effective {
-        return;
-    }
-    // SAFETY: libc::fork is exercised here intentionally so the test suite
-    // hits the exact same async-signal-safe FFI the production exec path
-    // uses (see src/exec.rs). No allocations occur between fork and exit
-    // in the child branch.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork should succeed");
-    if pid == 0 {
-        let exit_code = match raise_child_dac_override() {
-            Ok(()) => {
-                let ambient = caps::read(None, caps::CapSet::Ambient).unwrap_or_default();
-                if ambient.contains(&caps::Capability::CAP_DAC_OVERRIDE) {
-                    0
-                } else {
-                    1
-                }
-            }
-            Err(_) => 2,
-        };
-        // SAFETY: libc::_exit is the only async-signal-safe exit path; using
-        // std::process::exit here would run Drop handlers and could deadlock
-        // on malloc locks held across fork. nix has no _exit wrapper.
-        unsafe {
-            libc::_exit(exit_code);
-        }
-    } else {
-        match nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None) {
-            Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
-                assert_eq!(code, 0, "CAP_DAC_OVERRIDE must be in Ambient after loan");
-            }
-            other => panic!("unexpected wait status: {:?}", other),
-        }
-    }
 }
 
 #[test]

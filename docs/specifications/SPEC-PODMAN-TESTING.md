@@ -221,6 +221,8 @@ test-podman:    init-check + scripts/test-in-podman.sh (all tiers)
 test-podman-quick: init-check + TEST_PODMAN_QUICK=1 + scripts/test-in-podman.sh
 test-podman-provision: init-check + scripts/podman/run-tier3-provision.sh (phases 0-4)
 check-push:     lint + check + test + test-shell + test-podman-provision (Linux pre-push)
+hook-check-push:      pre-push hook entry: test-podman (Darwin) | check-push (Linux)
+hook-verify-coverage: pre-push hook entry: SKIP (Darwin) | sealed run-hook ci_verify_coverage (Linux)
 
 build-guard:               sudo make build-guard   (routes via scripts/guard-root-exec)
 install-guard-host-exec:   sudo make install-guard-host-exec
@@ -246,6 +248,10 @@ ready + base image pull) before Tier 0.
 | `cargo-clippy`    | SKIP (Tier 1 covers)                                       | `cargo clippy`                                       |
 | `ci-check-push`   | `make test-podman` (includes host-provision in Tier 3)     | `make check-push` (includes `test-podman-provision`) |
 | `verify-coverage` | SKIP (Tier 1 `make test`; coverage disabled in thresholds) | `ci_verify_coverage`                                 |
+
+The sealed hook generator rejects inline interpreter entries, so the platform
+dispatch of the two pre-push hooks lives in the Makefile: `ci-check-push` runs
+`make hook-check-push` and `verify-coverage` runs `make hook-verify-coverage`.
 
 ---
 

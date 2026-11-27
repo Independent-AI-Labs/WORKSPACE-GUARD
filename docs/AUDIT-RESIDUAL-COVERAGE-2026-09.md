@@ -10,6 +10,11 @@ host inspection (file metadata, capabilities, installed binaries). No
 deployed file, policy catalog, or artifact was changed while gathering
 evidence; this report is the only artifact written.
 
+> **Historical snapshot:** host rows below describe 2026-09-28. Current
+> host state and fixes are in `AUDIT-HARDENING-2026-11.md`. Notably, Git no
+> longer carries `cap_fsetid`; the sealed shell is at
+> `/usr/lib/workspace-guard/sealed/bash`; the shell is not at `bash.real`.
+
 ## Executive Summary
 
 Each guard specification names the residual risks it accepts and the layer
