@@ -90,6 +90,11 @@ EOF
         skip "root required for provision-host integration"
     fi
     _write_host_config "$TEST_TMPDIR"
+    # provision-host resolves a relative fleet file against the real repo root,
+    # where config/home-lock-users.yaml is gitignored host-local state (absent
+    # in a release clone). Pin the fixture by absolute path: hermetic test.
+    sed -i "s|^fleet_users_file: .*|fleet_users_file: $TEST_TMPDIR/config/home-lock-users.yaml|" \
+        "$TEST_TMPDIR/config/host-provision.yaml"
     cp "$GUARD_ROOT/scripts/provision-host" "$TEST_TMPDIR/provision-host"
     cp -r "$GUARD_ROOT/scripts/lib" "$TEST_TMPDIR/scripts/"
     mkdir -p "$TEST_TMPDIR/scripts"
