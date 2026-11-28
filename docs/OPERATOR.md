@@ -47,9 +47,15 @@ cat /usr/lib/workspace-guard/deployed-release
 Pipeline:
 
 1. The checkout must be on `main`, at `origin/main`, with no tracked changes.
+   The agent git identity must exist: `config/agent-git-identity` in the
+   checkout, else the installed `/usr/lib/workspace-guard/agent-git-identity`
+   is kept. With neither, the run stops and prints the `cp` command.
 2. Root clones REV into `/var/lib/workspace-guard-candidate/WORKSPACE-GUARD`
-   (root-owned sources). The checkout owner runs `make test`, `make test-shell`
-   and the release builds there, with the deployed CI at `/opt/workspace-ci`.
+   (root-owned sources) and runs its `install-git-guard check-host`:
+   `setcap`/`getcap` present, host provisioned, installed class is
+   `host-exec`. A host the installers would refuse stops here, before the
+   build. The checkout owner then runs `make test`, `make test-shell` and the
+   release builds there, with the deployed CI at `/opt/workspace-ci`.
 3. Root copies in the gitignored host-local config (`agent-git-identity`,
    `host-provision.yaml`, `home-lock-users.yaml`), verifies ownership and
    modes, and seals the tree (`chattr +i`).

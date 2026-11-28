@@ -1,43 +1,82 @@
 //! Protected-branch policy tests using a real git repository fixture.
+//!
+//! The fixture must build on every host these tests run on: stock git, and a
+//! guarded host where `/usr/bin/git` is the guard itself. It therefore runs no
+//! command the guard gates (`git config user.*`, `checkout`, `branch -M`) and
+//! sets no gated identity variable. A fixture step that fails panics: a test
+//! that cannot build its repository must fail, never pass unexercised.
 
 use super::*;
 use crate::args;
 use std::path::Path;
 
-fn find_git() -> Option<String> {
+fn find_git() -> String {
     for candidate in ["/usr/bin/git", "/usr/local/bin/git"] {
         if Path::new(candidate).is_file() {
-            return Some(candidate.to_string());
+            return candidate.to_string();
         }
     }
-    crate::test_git_command("git")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|_| "git".to_string())
+    let probe = crate::test_git_command("git").arg("--version").output();
+    assert!(
+        matches!(&probe, Ok(o) if o.status.success()),
+        "protected-branch tests need git (/usr/bin/git, /usr/local/bin/git or PATH): {probe:?}"
+    );
+    "git".to_string()
 }
 
-fn init_main_repo(dir: &Path, git: &str) -> bool {
-    let run = |args: &[&str]| -> bool {
-        crate::test_git_command(git)
+/// One-commit repository whose current branch is `branch`.
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    git: String,
+    cwd: String,
+}
+
+/// Commit identity comes from the fixture's own global config file. Stock git
+/// reads it. A guarded git ignores the caller's global config and injects the
+/// provisioned agent identity, so the same steps succeed on both.
+fn fixture(branch: &str) -> Fixture {
+    let git = find_git();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let global = tmp.path().join("gitconfig");
+    std::fs::create_dir(&repo).expect("create fixture repo dir");
+    std::fs::write(
+        &global,
+        "[user]\n\tname = Protected Branch Test\n\temail = protected@test.local\n",
+    )
+    .expect("write fixture gitconfig");
+    let run = |args: &[&str]| {
+        let out = crate::test_git_command(&git)
             .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .output()
+            .unwrap_or_else(|e| panic!("fixture: cannot run {git} {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "fixture step `{git} {}` failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
-    run(&["init", "-q"])
-        && run(&["config", "user.email", "protected@test.local"])
-        && run(&["config", "user.name", "Protected Branch Test"])
-        && std::fs::write(dir.join("file.txt"), b"x").is_ok()
-        && run(&["add", "file.txt"])
-        && run(&["commit", "-q", "-m", "init"])
-        && run(&["branch", "-M", "main"])
+    let initial_branch = format!("--initial-branch={branch}");
+    run(&["init", "-q", &initial_branch]);
+    std::fs::write(repo.join("file.txt"), b"x").expect("write fixture file");
+    run(&["add", "file.txt"]);
+    run(&["commit", "-q", "-m", "init"]);
+    let cwd = repo.to_string_lossy().to_string();
+    assert_eq!(
+        get_current_branch(&git, Some(&cwd)).as_deref(),
+        Ok(branch),
+        "fixture repo must be on {branch}"
+    );
+    Fixture {
+        _tmp: tmp,
+        git,
+        cwd,
+    }
 }
 
 fn evaluate(argv: &[&str], git: &str, cwd: &str) -> Result<(), GuardError> {
@@ -105,16 +144,22 @@ fn near_miss_names_do_not_overmatch() {
 }
 
 #[test]
+fn fixture_branch_detection_separates_protected_from_unprotected() {
+    // Guards the fixture itself: an unprotected branch must not block, so a
+    // "blocked" verdict below is caused by the branch, not by the fixture.
+    let fx = fixture("feature/topic");
+    let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
+    assert!(
+        result.is_ok(),
+        "pull on an unprotected branch should be allowed: {:?}",
+        result
+    );
+}
+
+#[test]
 fn protected_branch_pull_without_safe_flag_blocked() {
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "pull"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
     assert!(
         matches!(result, Err(GuardError::Blocked { .. })),
         "pull on main without --ff-only/--rebase should block: {:?}",
@@ -124,15 +169,8 @@ fn protected_branch_pull_without_safe_flag_blocked() {
 
 #[test]
 fn protected_branch_pull_ff_only_allowed() {
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "pull", "--ff-only"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "pull", "--ff-only"], &fx.git, &fx.cwd);
     assert!(
         result.is_ok(),
         "pull --ff-only on main should be allowed: {:?}",
@@ -145,15 +183,8 @@ fn protected_branch_merge_without_ff_only_blocked_for_non_root() {
     if crate::is_config_privileged() {
         return;
     }
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "merge", "feature"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "merge", "feature"], &fx.git, &fx.cwd);
     assert!(
         matches!(result, Err(GuardError::Blocked { .. })),
         "merge on main without --ff-only should block for non-root: {:?}",
@@ -163,15 +194,8 @@ fn protected_branch_merge_without_ff_only_blocked_for_non_root() {
 
 #[test]
 fn protected_branch_merge_ff_only_allowed() {
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "merge", "--ff-only", "feature"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "merge", "--ff-only", "feature"], &fx.git, &fx.cwd);
     assert!(
         result.is_ok(),
         "merge --ff-only on main should be allowed: {:?}",
@@ -181,15 +205,8 @@ fn protected_branch_merge_ff_only_allowed() {
 
 #[test]
 fn protected_branch_pull_rebase_allowed() {
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "pull", "--rebase"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "pull", "--rebase"], &fx.git, &fx.cwd);
     assert!(
         result.is_ok(),
         "pull --rebase on main should be allowed: {:?}",
@@ -200,15 +217,8 @@ fn protected_branch_pull_rebase_allowed() {
 #[test]
 fn protected_branch_pull_rebase_false_blocked() {
     // REQ-GGUARD-061: `--rebase=false` disables rebase and is not safe.
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "pull", "--rebase=false"], &git, &cwd);
+    let fx = fixture("main");
+    let result = evaluate(&["git", "pull", "--rebase=false"], &fx.git, &fx.cwd);
     assert!(
         matches!(result, Err(GuardError::Blocked { .. })),
         "pull --rebase=false on main should block: {:?}",
@@ -219,20 +229,13 @@ fn protected_branch_pull_rebase_false_blocked() {
 #[test]
 fn protected_branch_pull_ordered_override_blocked() {
     // REQ-GGUARD-061: a later `--no-ff`/`--ff` overrides `--ff-only`.
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
+    let fx = fixture("main");
     for argv in [
         &["git", "pull", "--ff-only", "--no-ff"][..],
         &["git", "pull", "--ff-only", "--ff"][..],
         &["git", "pull", "--rebase", "--no-rebase"][..],
     ] {
-        let result = evaluate(argv, &git, &cwd);
+        let result = evaluate(argv, &fx.git, &fx.cwd);
         assert!(
             matches!(result, Err(GuardError::Blocked { .. })),
             "{argv:?} on main should block: {:?}",
@@ -247,19 +250,12 @@ fn protected_branch_merge_ordered_override_blocked_for_non_root() {
         return;
     }
     // REQ-GGUARD-062: a later `--ff`/`--no-ff` overrides `--ff-only`.
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
+    let fx = fixture("main");
     for argv in [
         &["git", "merge", "--ff-only", "--ff", "topic"][..],
         &["git", "merge", "--ff-only", "--no-ff", "topic"][..],
     ] {
-        let result = evaluate(argv, &git, &cwd);
+        let result = evaluate(argv, &fx.git, &fx.cwd);
         assert!(
             matches!(result, Err(GuardError::Blocked { .. })),
             "{argv:?} on main should block for non-root: {:?}",
@@ -270,30 +266,8 @@ fn protected_branch_merge_ordered_override_blocked_for_non_root() {
 
 #[test]
 fn protected_branch_release_prefix_pull_blocked() {
-    let Some(git) = find_git() else {
-        return;
-    };
-    let dir = tempfile::tempdir().expect("tempdir");
-    if !init_main_repo(dir.path(), &git) {
-        return;
-    }
-    let git_cmd = |args: &[&str]| -> bool {
-        crate::test_git_command(&git)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    if !git_cmd(&["checkout", "-q", "-b", "release/1.0"]) {
-        return;
-    }
-    let cwd = dir.path().to_string_lossy().to_string();
-    let result = evaluate(&["git", "pull"], &git, &cwd);
+    let fx = fixture("release/1.0");
+    let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
     assert!(
         matches!(result, Err(GuardError::Blocked { .. })),
         "pull on release/* without safe flags should block: {:?}",

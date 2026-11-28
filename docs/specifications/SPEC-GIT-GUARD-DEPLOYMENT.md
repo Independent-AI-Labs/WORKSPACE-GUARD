@@ -22,8 +22,15 @@ invocations are capless after exec.
 
 ## Host binding
 
-`config/shared_host_profiles.yaml` maps `hostname -s` → class. Install refuses
-unknown hosts and class mismatches. No env override.
+The install does not depend on the machine's hostname. A host is bound to a
+class by its own state: the host-provision gate
+(`/usr/lib/workspace-guard/host-provision.ok`) and the installed record below.
+Install refuses an unprovisioned host and a class mismatch. No env override.
+`config/shared_host_profiles.yaml` is no longer read by any script.
+
+`scripts/install-git-guard check-host` runs the same refusals read-only
+(`setcap`/`getcap` present, provision gate, installed class). `deploy-guard`
+runs it before it builds or installs anything.
 
 ## Installed record
 
@@ -32,7 +39,7 @@ unknown hosts and class mismatches. No env override.
 
 ## host-exec install
 
-1. Assert hostname profile is `host-exec`
+1. Assert the host-provision gate is complete
 2. Refuse if `deployment-class` differs without uninstall
 3. Refuse legacy `delivery.mode=pam` without uninstall
 4. Scrub pam artifacts (`capability.conf` block, pam_cap auth lines)

@@ -4,7 +4,7 @@
 # used only for the Rust toolchain (bootstrap-rust / boot cargo); the install
 # logic lives here.
 #
-# Modes: install-host-exec | check-host-exec | uninstall | build-only
+# Modes: install-host-exec | check-host-exec | check-host | uninstall | build-only
 # Root modes run through scripts/guard-root-exec when invoked from the
 # Makefile. The sealed tree, dpkg-divert slots, and /usr/lib/git-core
 # exec-path guard follow the same scheme as install-shell-guard.
@@ -28,7 +28,7 @@ log_info()  { echo -e "${GREEN}[INFO]${NC} $*"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 
-MODE="${1:-install-host-exec}"  # install-host-exec | check-host-exec | uninstall | build-only
+MODE="${1:-install-host-exec}"  # install-host-exec | check-host-exec | check-host | uninstall | build-only
 
 _guard_removed_target_error() {
     local removed_target="$1" replacement="$2"
@@ -295,6 +295,8 @@ check_guard() {
 case "$MODE" in
     uninstall) uninstall_guard ;;
     check-host-exec) check_guard ;;
+    # Read-only install preconditions; deploy-guard runs this before it builds.
+    check-host) guard_check_host_ready ;;
     check) _guard_removed_target_error check-guard check-guard-host-exec ;;
     build-only) build_guard_binary ;;
     install-host-exec)

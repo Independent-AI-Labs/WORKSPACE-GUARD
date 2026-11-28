@@ -573,9 +573,19 @@ handled by `make deploy-guard`.
     tracked changes; the staged orchestrator shall match the HEAD blob;
   - REV is `origin/main` unless REV= names a committed ancestor of it
     (rollback);
-  - root clones REV into a root-owned candidate; the checkout owner runs
-    `make test`, `make test-shell` and the release builds with the sealed CI
-    toolchain; root then verifies ownership and modes, and seals the tree;
+  - the agent git identity shall be resolved before anything is created: the
+    checkout's `config/agent-git-identity`, else the installed
+    `/usr/lib/workspace-guard/agent-git-identity`. With neither, the run
+    shall stop with the command that creates it. It shall never install the
+    `.example` identity;
+  - root clones REV into a root-owned candidate and runs its
+    `install-git-guard check-host` (`setcap`/`getcap` present, host-provision
+    gate, installed class) before the build, so a host the installers would
+    refuse is refused with nothing built or installed. The install shall not
+    depend on the machine's hostname;
+  - the checkout owner runs `make test`, `make test-shell` and the release
+    builds with the sealed CI toolchain; root then verifies ownership and
+    modes, and seals the tree;
   - gitignored host-local config (`agent-git-identity`, `host-provision.yaml`,
     `home-lock-users.yaml`) is copied in as regular files only;
   - `scripts/guard-preflight` shall refuse a release whose

@@ -70,18 +70,6 @@ hp_should_run_phase() {
     [[ -z "$PHASE_ONLY" || "$PHASE_ONLY" == "$n" ]]
 }
 
-hp_write_marker() {
-    local admin="$1" fleet_sha="$2" um="$3"
-    mkdir -p "$HP_STATE_DIR"
-    {
-        echo "admin=$admin"
-        echo "fleet_sha256=$fleet_sha"
-        echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        echo "user_management=$um"
-    } > "$HP_MARKER"
-    chmod 0644 "$HP_MARKER"
-}
-
 hp_run_preflight() {
     local fleet_user token_path
     echo "==> Host provision preflight (read-only)"

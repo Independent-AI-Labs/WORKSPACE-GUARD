@@ -15,14 +15,12 @@ source "$_SCRIPT_DIR/lib/host-provision-e2e.sh" || exit 1
 
 _CI_ROOT="${CI_ROOT:-/projects/WORKSPACE-CI}"
 _GUARD_ROOT="${GUARD_ROOT:-$(hp_e2e_guard_root)}"
-_TEST_HOST="workspace-guard-test"
 
 if [[ ! -f "$_GUARD_ROOT/scripts/install-git-guard" ]]; then
     echo "ERROR: scripts/install-git-guard not found at $_GUARD_ROOT" >&2
     exit 1
 fi
 
-hostname "$_TEST_HOST"
 hp_e2e_prepare_git_safe_directory
 
 # Phases 0-4: isolated configs, real password verify, install-gate negative tests.
@@ -42,8 +40,25 @@ fi
 
 hp_e2e_prepare_git_safe_directory
 hp_e2e_prepare_cargo_env
-echo "==> Tier 3: provision-host phase 5 (guard stack)..."
-bash "$_GUARD_ROOT/scripts/provision-host" --phase 5
+echo "==> Tier 3: guard stack from the tree under test (phase 5 equivalent)..."
+# provision-host phase 5 runs `make deploy-guard`, which installs only a
+# reviewed release of origin/main and refuses this unreviewed tree by design.
+# This E2E covers the installers of the tree under test, so it runs the
+# git-guard installer sequence deploy-guard runs after publishing, then the
+# phase-5 completion step through the same library functions. The release
+# pipeline itself (clone, gates, seal, preflight) is not covered here.
+make -C "$_GUARD_ROOT" CI_DIR="$_CI_ROOT" build-guard
+_inst=(env CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" GUARD_PROVISION_CONTEXT=1 GUARD_FORCE_RECONCILE=1)
+"${_inst[@]}" bash "$_GUARD_ROOT/scripts/install-git-guard" check-host
+"${_inst[@]}" bash "$_GUARD_ROOT/scripts/guard-root-exec" "$_GUARD_ROOT/scripts/install-git-guard" install-host-exec
+bash "$_GUARD_ROOT/scripts/install-exempt-registry"
+bash "$_GUARD_ROOT/scripts/check-guard-host-exec-readonly"
+# shellcheck source=scripts/lib/host-provision-state.sh
+source "$_GUARD_ROOT/scripts/lib/host-provision-state.sh" || exit 1
+HP_STATE_DIR="$WORKSPACE_GUARD_STATE_DIR"
+hp_install_system_config "$WORKSPACE_HOST_PROVISION_FILE"
+_fleet_sha="$(sha256sum "$WORKSPACE_HOME_LOCK_USERS_FILE")"
+hp_write_marker "$HP_E2E_ADMIN_NAME" "${_fleet_sha%% *}" "true"
 
 echo "==> Tier 3: verifying installation..."
 if ! command -v getcap; then

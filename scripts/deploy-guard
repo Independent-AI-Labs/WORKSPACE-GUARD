@@ -44,6 +44,7 @@ readonly CANDIDATE=$CAND_PARENT/WORKSPACE-GUARD
 readonly CAND_CI=$CAND_PARENT/WORKSPACE-CI
 readonly TOOLS=$CAND_PARENT/tools
 readonly RECORD=/usr/lib/workspace-guard/deployed-release
+readonly IDENTITY_INSTALLED=/usr/lib/workspace-guard/agent-git-identity
 readonly AUDIT_LOG=/var/log/workspace-guard/current
 readonly LOCK=/run/lock/workspace-guard-deploy.lock
 readonly LOCK_STATE=${WORKSPACE_BINARY_GUARD_STATE_DIR:-/usr/lib/workspace-binary-guard}/lock-state.yaml
@@ -56,6 +57,26 @@ remove_tree() {
     [[ ! -L $1 && -d $1 ]] || die "unsafe object: $1"
     seal_tree "$1" -i
     find "$1" -xdev -depth -delete
+}
+
+# The agent identity is host-local (gitignored). Print its source: the
+# checkout's copy, else the one already installed. Never invent one (it names
+# real commits): with neither, stop and say how to create it.
+resolve_identity_src() {
+    local src=$SOURCE_ROOT/config/agent-git-identity
+    if [[ -e $src || -L $src ]]; then
+        [[ -f $src && ! -L $src ]] || die "host-local config is not a regular file: $src"
+        printf '%s\n' "$src"
+    elif [[ -f $IDENTITY_INSTALLED && ! -L $IDENTITY_INSTALLED ]]; then
+        printf 'deploy-guard: no config/agent-git-identity in the checkout; keeping the installed identity\n' >&2
+        printf '%s\n' "$IDENTITY_INSTALLED"
+    else
+        printf 'deploy-guard: no agent git identity on this host. Create it, then rerun:\n' >&2
+        printf '  cp %s/config/agent-git-identity.example %s/config/agent-git-identity\n' \
+            "$SOURCE_ROOT" "$SOURCE_ROOT" >&2
+        printf '  (edit user.email and user.name; the file is gitignored)\n' >&2
+        die "agent git identity missing; nothing was changed"
+    fi
 }
 
 # Every recovery step runs even when an earlier one fails (each in a subshell,
@@ -125,6 +146,10 @@ tree=$("${owner_git[@]}" rev-parse "${rev}^{tree}")
 remote=$("${owner_git[@]}" remote get-url origin)
 [[ -d $CI_ROOT/.git ]] || die "deployed WORKSPACE-CI required at $CI_ROOT (toolchain and test layout)"
 
+# Host preconditions come before the build: a host the installers would refuse
+# is refused here, with nothing built, published or installed.
+identity_src=$(resolve_identity_src)
+
 trap cleanup EXIT INT TERM
 remove_tree "$CAND_PARENT"
 install -d -o root -g root -m 0755 "$CAND_PARENT" "$TOOLS" "$CAND_CI"
@@ -141,6 +166,22 @@ git_root -C "$CANDIDATE" checkout -q --detach "$rev"
 chown -R root:root "$CANDIDATE"
 chmod -R go-w "$CANDIDATE"
 git_root -C "$CI_ROOT" archive HEAD | tar -x -C "$CAND_CI"
+
+# The release's own read-only install preconditions (cap tools, provision
+# gate, installed class), run from the root-owned candidate before the build.
+# The candidate has no host-local config yet, so name the provision config the
+# install will see.
+check_env=(env CI_DIR="$CI_ROOT" WORKSPACE_GUARD_ROOT="$CANDIDATE")
+if [[ -z ${WORKSPACE_HOST_PROVISION_FILE:-} && ! -f /etc/workspace-guard/host-provision.yaml \
+      && -f $SOURCE_ROOT/config/host-provision.yaml ]]; then
+    check_env+=(WORKSPACE_HOST_PROVISION_FILE="$SOURCE_ROOT/config/host-provision.yaml")
+fi
+if grep -q '^    check-host) ' "$CANDIDATE/scripts/install-git-guard"; then
+    "${check_env[@]}" /bin/bash "$CANDIDATE/scripts/install-git-guard" check-host \
+        || die "host is not ready for the guard install (see above); nothing was changed"
+else
+    printf 'deploy-guard: NOTICE: %s predates the early host check; its installer checks the host at install time\n' "$rev"
+fi
 install -d -o "$owner" -g "$owner_group" -m 0755 "$CANDIDATE/target" "$CANDIDATE/git-guard/target"
 
 /usr/sbin/runuser -u "$owner" -- env HOME="$home" CI_DIR="$CI_ROOT" \
@@ -166,8 +207,11 @@ done
 [[ -z $(git_root -C "$CANDIDATE" status --porcelain --untracked-files=all) ]] \
     || die "candidate sources changed during build"
 # Host-local, gitignored inputs (identity, provision config, fleet users) are
-# not in the release; carry the operator's copies in before sealing.
-for local_cfg in agent-git-identity host-provision.yaml home-lock-users.yaml; do
+# not in the release; carry the operator's copies in before sealing. They go
+# in after the gates, so release tests never read host-local state.
+[[ -f $identity_src && ! -L $identity_src ]] || die "agent git identity changed during the build: $identity_src"
+install -o root -g root -m 0644 -- "$identity_src" "$CANDIDATE/config/agent-git-identity"
+for local_cfg in host-provision.yaml home-lock-users.yaml; do
     src_cfg="$SOURCE_ROOT/config/$local_cfg"
     [[ -e $src_cfg || -L $src_cfg ]] || continue
     [[ -f $src_cfg && ! -L $src_cfg ]] || die "host-local config is not a regular file: $src_cfg"

@@ -86,8 +86,8 @@ lifecycle. Programs I, II-A and the shell guard share one release install:
 | `root-only`       | `BUILD_MODE=root-only` in the harness               | CI soft barrier (Podman Tier 2 / PRoot / macOS); no host git guard                                |
 
 The installed class is recorded at `/usr/lib/workspace-guard/deployment-class`,
-which is the source of truth for drift, check, and runtime. Per-host binding:
-`config/shared_host_profiles.yaml` (`hostname -s` to class). See
+which is the source of truth for drift, check, and runtime. The install does
+not depend on the machine's hostname. See
 [SPEC-GIT-GUARD-DEPLOYMENT](docs/specifications/SPEC-GIT-GUARD-DEPLOYMENT.md).
 
 ---

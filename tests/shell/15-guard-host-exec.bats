@@ -6,17 +6,68 @@ load lib/harness
 setup()    { guard_setup; }
 teardown() { guard_teardown; }
 
-@test "guard-host-exec: host profile resolves vm-ws to host-exec" {
-    local ci_root profiles
-    ci_root="${CI_ROOT:-/opt/workspace-ci}"
-    profiles="$GUARD_ROOT/config/shared_host_profiles.yaml"
+# Source the installer libs the way install-git-guard does, against a fixture
+# state dir, then run one function.
+_host_exec_lib() {
     run bash -c "
         _guard_dir='$GUARD_ROOT'
-        source \"$GUARD_ROOT/scripts/lib/guard-host-exec.sh\"
-        guard_host_profile_class vm-ws
+        log_error() { echo \"ERROR: \$*\"; }
+        log_warn() { echo \"WARN: \$*\"; }
+        export WORKSPACE_GUARD_STATE_DIR='$TEST_TMPDIR/state'
+        export WORKSPACE_HOST_PROVISION_FILE='$TEST_TMPDIR/host-provision.yaml'
+        unset GUARD_PROVISION_CONTEXT
+        source \"$GUARD_ROOT/scripts/lib/guard-drift.sh\" || exit 90
+        source \"$GUARD_ROOT/scripts/lib/guard-host-exec.sh\" || exit 91
+        $1
     "
-    [ "$status" -eq 0 ]
-    [ "$output" = "host-exec" ]
+}
+
+@test "guard-host-exec: install does not depend on the machine's hostname" {
+    local lib="$GUARD_ROOT/scripts/lib/guard-host-exec.sh"
+    ! grep -q 'hostname' "$lib"
+    ! grep -q 'shared_host_profiles' "$lib"
+    mkdir -p "$TEST_TMPDIR/state"
+    _host_exec_lib guard_assert_installed_class_host_exec
+    assert_success
+}
+
+@test "guard-host-exec: an installed host-exec class is accepted" {
+    mkdir -p "$TEST_TMPDIR/state"
+    printf 'host-exec\n' > "$TEST_TMPDIR/state/deployment-class"
+    _host_exec_lib guard_assert_installed_class_host_exec
+    assert_success
+}
+
+@test "guard-host-exec: a different installed class is refused" {
+    mkdir -p "$TEST_TMPDIR/state"
+    printf 'sandbox-service\n' > "$TEST_TMPDIR/state/deployment-class"
+    _host_exec_lib guard_assert_installed_class_host_exec
+    assert_failure
+    assert_output --partial "Installed deployment class is 'sandbox-service'"
+    _host_exec_lib guard_check_host_ready
+    assert_failure
+    assert_output --partial "Installed deployment class is 'sandbox-service'"
+}
+
+@test "guard-host-exec: host check refuses an unprovisioned host" {
+    mkdir -p "$TEST_TMPDIR/state"
+    printf 'version: 1\nuser_management:\n  enabled: true\nadmin:\n  name: testadmin\n' \
+        > "$TEST_TMPDIR/host-provision.yaml"
+    _host_exec_lib guard_check_host_ready
+    assert_failure
+    assert_output --partial "Host provision incomplete"
+}
+
+@test "guard-host-exec: host check is read-only and wired as check-host" {
+    local lib="$GUARD_ROOT/scripts/lib/guard-host-exec.sh" body
+    grep -q '^    check-host) guard_check_host_ready ;;' "$GUARD_ROOT/scripts/install-git-guard"
+    body="$(sed -n '/^guard_check_host_ready()/,/^}/p' "$lib")"
+    [ -n "$body" ]
+    ! grep -qE '(^|[[:space:]])(chattr|setcap -r|rm|mv|install|mkdir|dpkg-divert)([[:space:]]|$)' <<< "$body"
+    # The installer enforces the same two assertions the early check runs.
+    body="$(sed -n '/^install_guard_host_exec()/,/^}/p' "$lib")"
+    grep -q 'guard_assert_host_provision_complete || return 1' <<< "$body"
+    grep -q 'guard_assert_installed_class_host_exec || return 1' <<< "$body"
 }
 
 @test "guard-host-exec: getcap parser handles space-separated format" {

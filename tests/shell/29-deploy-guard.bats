@@ -137,7 +137,76 @@ ci_index() {
     grep -q 'GUARD_PREFLIGHT_REV=\$rev' "$DEPLOY"
 }
 
-@test "deploy-guard: carries host-local config in as regular files only" {
-    grep -q 'for local_cfg in agent-git-identity host-provision.yaml home-lock-users.yaml' "$DEPLOY"
-    grep -q 'host-local config is not a regular file' "$DEPLOY"
+# First line number of a fixed string in the orchestrator.
+_line() { grep -n -m1 -F -- "$1" "$DEPLOY" | cut -d: -f1; }
+
+# Run the orchestrator's identity resolver against fixture paths.
+_resolve_identity() {
+    run bash -c '
+        set -euo pipefail
+        SOURCE_ROOT="$1"; IDENTITY_INSTALLED="$2"
+        source <(sed -n "/^die()/p;/^resolve_identity_src()/,/^}/p" "$3")
+        resolve_identity_src
+    ' _ "$TEST_TMPDIR/checkout" "$TEST_TMPDIR/installed-identity" "$DEPLOY"
+}
+
+@test "deploy-guard: carries host-local config in as regular files, after the gates" {
+    grep -qF 'for local_cfg in host-provision.yaml home-lock-users.yaml' "$DEPLOY"
+    grep -qF 'host-local config is not a regular file' "$DEPLOY"
+    grep -qF -- '-- "$identity_src" "$CANDIDATE/config/agent-git-identity"' "$DEPLOY"
+    local build carry
+    build="$(_line 'deploy-guard-candidate.sh" build')"
+    carry="$(_line 'for local_cfg in ')"
+    [ -n "$build" ] && [ -n "$carry" ] && [ "$build" -lt "$carry" ]
+}
+
+@test "deploy-guard identity: the checkout's copy wins" {
+    mkdir -p "$TEST_TMPDIR/checkout/config"
+    printf 'user.email=a@b.c\n' > "$TEST_TMPDIR/checkout/config/agent-git-identity"
+    printf 'user.email=old@b.c\n' > "$TEST_TMPDIR/installed-identity"
+    _resolve_identity
+    assert_success
+    [ "$output" = "$TEST_TMPDIR/checkout/config/agent-git-identity" ]
+}
+
+@test "deploy-guard identity: keeps the installed one when the checkout has none" {
+    mkdir -p "$TEST_TMPDIR/checkout/config"
+    printf 'user.email=old@b.c\n' > "$TEST_TMPDIR/installed-identity"
+    _resolve_identity
+    assert_success
+    assert_output --partial "keeping the installed identity"
+    assert_output --partial "$TEST_TMPDIR/installed-identity"
+}
+
+@test "deploy-guard identity: none anywhere stops with the fix, never the example" {
+    mkdir -p "$TEST_TMPDIR/checkout/config"
+    printf 'user.email=agent@example.local\n' > "$TEST_TMPDIR/checkout/config/agent-git-identity.example"
+    _resolve_identity
+    assert_failure
+    assert_output --partial "cp $TEST_TMPDIR/checkout/config/agent-git-identity.example"
+    assert_output --partial "agent git identity missing; nothing was changed"
+    [ ! -e "$TEST_TMPDIR/checkout/config/agent-git-identity" ]
+}
+
+@test "deploy-guard identity: a symlinked checkout copy is refused" {
+    mkdir -p "$TEST_TMPDIR/checkout/config"
+    printf 'user.email=old@b.c\n' > "$TEST_TMPDIR/installed-identity"
+    ln -s "$TEST_TMPDIR/installed-identity" "$TEST_TMPDIR/checkout/config/agent-git-identity"
+    _resolve_identity
+    assert_failure
+    assert_output --partial "not a regular file"
+}
+
+@test "deploy-guard: host checks run before the build, the build before the installers" {
+    local identity created check build install
+    identity="$(_line 'identity_src=$(resolve_identity_src)')"
+    created="$(_line 'trap cleanup EXIT INT TERM')"
+    check="$(_line 'install-git-guard" check-host')"
+    build="$(_line 'deploy-guard-candidate.sh" build')"
+    install="$(_line 'scripts/install-shell-guard"')"
+    [ -n "$identity" ] && [ -n "$created" ] && [ -n "$check" ] && [ -n "$build" ] && [ -n "$install" ]
+    [ "$identity" -lt "$created" ]
+    [ "$check" -lt "$build" ]
+    [ "$build" -lt "$install" ]
+    grep -qF 'host is not ready for the guard install (see above); nothing was changed' "$DEPLOY"
 }

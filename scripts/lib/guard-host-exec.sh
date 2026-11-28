@@ -24,61 +24,14 @@ GUARD_CAPABILITY_CONF_MARKERS=(
 )
 GUARD_CAPABILITY_CONF_END="# end workspace-guard ambient caps"
 
-guard_host_short_name() {
-    local short rc=0
-    short="$(hostname -s 2>&1)" || rc=$?
-    if [ $rc -eq 0 ] && [[ -n "$short" ]]; then
-        printf '%s\n' "$short"
-        return 0
-    fi
-    if [ $rc -ne 0 ]; then
-        printf 'guard probe: hostname -s failed (rc=%s)\n' "$rc" >&2
-    fi
-    hostname
-}
-
-guard_host_profiles_file() {
-    printf '%s/config/shared_host_profiles.yaml\n' "$_guard_dir"
-}
-
-# Emit deployment class for hostname from shared_host_profiles.yaml (empty if unknown).
-guard_host_profile_class() {
-    local host="${1:?host}"
-    local profiles
-    profiles="$(guard_host_profiles_file)"
-    [[ -f "$profiles" ]] || return 1
-    local line key val
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"
-        [[ "$line" =~ ^[[:space:]]*profiles:[[:space:]]*$ ]] && continue
-        [[ "$line" =~ ^[[:space:]]*([^:[:space:]]+)[[:space:]]*:[[:space:]]*([^[:space:]]+) ]] || continue
-        key="${BASH_REMATCH[1]}"
-        val="${BASH_REMATCH[2]}"
-        if [[ "$key" == "$host" ]]; then
-            printf '%s\n' "$val"
-            return 0
-        fi
-    done < "$profiles"
-    return 1
-}
-
 # shellcheck source=guard-host-provision.sh
 source "${BASH_SOURCE[0]%/*}/guard-host-provision.sh" || return 1
 
-guard_assert_host_profile_host_exec() {
-    local host expected actual
-    host="$(guard_host_short_name)"
-    expected="$(_guard_capture_line guard_host_profile_class "$host")"
-    if [[ -z "$expected" ]]; then
-        log_error "Hostname '$host' not in $(guard_host_profiles_file)"
-        log_error "Add a profiles entry for this host or run on a bound fleet host."
-        return 1
-    fi
-    if [[ "$expected" != "$GUARD_HOST_EXEC_CLASS" ]]; then
-        log_error "Host '$host' is bound to class '$expected', not host-exec"
-        log_error "Refusing host-exec install on wrong deployment class."
-        return 1
-    fi
+# The install is host-exec on every host: the operator's root invocation is
+# the authorization, not the machine's name. The only class refusal left is a
+# host that already records a different installed class.
+guard_assert_installed_class_host_exec() {
+    local actual
     actual="$(_guard_capture_line guard_read_deployment_class)"
     if [[ -n "$actual" && "$actual" != "$GUARD_HOST_EXEC_CLASS" ]]; then
         log_error "Installed deployment class is '$actual' (expected host-exec)"
@@ -86,6 +39,22 @@ guard_assert_host_profile_host_exec() {
         return 1
     fi
     return 0
+}
+
+# Read-only host preconditions of install_guard_host_exec. deploy-guard runs
+# these (install-git-guard check-host) before it builds or installs anything,
+# so a host that would be refused is refused with nothing changed.
+guard_check_host_ready() {
+    local tool rc=0
+    for tool in /usr/sbin/setcap /usr/sbin/getcap; do
+        if [[ ! -x "$tool" ]]; then
+            log_error "host-exec requires $tool (apt install libcap2-bin)"
+            rc=1
+        fi
+    done
+    guard_assert_host_provision_complete || rc=1
+    guard_assert_installed_class_host_exec || rc=1
+    return "$rc"
 }
 
 guard_clear_prior_delivery_mode() {
@@ -324,7 +293,7 @@ install_guard_host_exec() {
     guard_scrub_pam_artifacts
     guard_clear_prior_delivery_mode
     guard_assert_host_provision_complete || return 1
-    guard_assert_host_profile_host_exec || return 1
+    guard_assert_installed_class_host_exec || return 1
 
     local cap_str
     cap_str="$(guard_workload_file_cap_string)"

@@ -182,8 +182,13 @@ podman run --rm --privileged \
 
 1. Create `agent` user (uid 1001) if missing; add to `sudo` (simulates fleet misconfig).
 2. Copy `host-provision.yaml` / `home-lock-users.yaml` from `.example`.
-3. `export GUARD_NONINTERACTIVE=1` + `WORKSPACE_ADMIN_PASSWORD`; run `provision-host`
-   (admin break-glass, sudo strip, identities, guard stack).
+3. `export GUARD_NONINTERACTIVE=1` + `WORKSPACE_ADMIN_PASSWORD`; run
+   `provision-host` phases 0-4 (admin break-glass, sudo audit, identities).
+   Phase 5 is `make deploy-guard`, which installs only a pushed, sealed
+   release. The e2e tests the tree under test, so it runs the same steps
+   directly: `make build-guard`, `install-git-guard check-host`,
+   `install-git-guard install-host-exec`, `install-exempt-registry`,
+   `check-guard-host-exec-readonly`, then the provision marker.
 4. Verify `getcap /usr/bin/git` includes `cap_setpcap`, `cap_chown`,
    `cap_dac_override`, and `cap_fowner`, and excludes `cap_fsetid`.
 5. Verify `agent` ∉ `sudo` and `/usr/lib/workspace-guard/host-provision.ok` exists.
@@ -193,8 +198,9 @@ podman run --rm --privileged \
 9. `bash scripts/install-git-guard uninstall`
 
 `--privileged` is required so `setcap` and `chattr` behave like bare metal.
-Rootless Podman is a development sanity check only; release sign-off uses a
-separate real-Linux guest harness.
+Rootless Podman is a development sanity check only: `chattr +i` is not
+permitted there, so the run stops at `install-exempt-registry`. Release
+sign-off uses a separate real-Linux guest harness.
 
 ---
 
