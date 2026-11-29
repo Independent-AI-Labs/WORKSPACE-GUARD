@@ -79,6 +79,9 @@ const FILE_MODE: u32 = 0o644;
 /// linux/fs.h; the libc crate does not expose the FL flag values.
 const FS_IMMUTABLE_FL: i32 = 0x0000_0010;
 
+/// Linux inode flag: append-only (chattr +a). Same ABI source as above.
+const FS_APPEND_FL: i32 = 0x0000_0020;
+
 /// Tier registries that never change via `git pull` and keep `chattr
 /// +i` (REQ-GGUARD-178), relative to the workspace root.
 const TIER_REGISTRIES: [&str; 2] = [
@@ -329,11 +332,21 @@ fn warn_if_unlocked(path: &Path) {
 /// unsupported filesystem): callers treat None as "unknown", never as
 /// "immutable".
 pub(crate) fn immutable_flag(path: &Path) -> Option<bool> {
+    Some(inode_flags(path)? & FS_IMMUTABLE_FL as u32 != 0)
+}
+
+/// True when the inode carries immutable or append-only flags: the two
+/// states in which `setfacl` fails with EPERM and only the sudo-gated
+/// editor may write. None means the flag state could not be determined.
+pub(crate) fn write_locked(path: &Path) -> Option<bool> {
+    Some(inode_flags(path)? & (FS_IMMUTABLE_FL | FS_APPEND_FL) as u32 != 0)
+}
+
+/// The one reviewed ioctl wrapper (REQ-GGUARD-121); any error means
+/// "unknown", never a locked inode.
+fn inode_flags(path: &Path) -> Option<u32> {
     let fd = fs::File::open(path).ok()?;
-    // The one reviewed ioctl wrapper (REQ-GGUARD-121); any error means
-    // "unknown", never "immutable".
-    let flags = crate::linux_ffi::immutable_flags(fd.as_fd()).ok()?;
-    Some(flags & FS_IMMUTABLE_FL as u32 != 0)
+    crate::linux_ffi::immutable_flags(fd.as_fd()).ok()
 }
 
 fn warn(msg: &str) {
@@ -394,6 +407,29 @@ mod tests {
         // inode flags, and None where unsupported. Both are acceptable,
         // but Some(true) is impossible here.
         assert_ne!(immutable_flag(&f), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_locked_unknown_for_missing_path() {
+        assert_eq!(
+            write_locked(Path::new("/nonexistent-guard-test-path")),
+            None
+        );
+    }
+
+    #[test]
+    fn write_locked_reads_real_file_and_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("guard-reconcile-wlock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("plain.txt");
+        fs::write(&f, b"x").unwrap();
+        // Neither a fresh file nor its parent directory carries +i or +a,
+        // so the reader must not report a lock. None is acceptable where
+        // the filesystem exposes no inode flags.
+        assert_ne!(write_locked(&f), Some(true));
+        assert_ne!(write_locked(&dir), Some(true));
         let _ = fs::remove_dir_all(&dir);
     }
 

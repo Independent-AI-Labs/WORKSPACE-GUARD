@@ -134,75 +134,7 @@ fn apply_dir(
         }
     }
     if let Some(worktree) = worktree {
-        own_worktree_acls(worktree, wsgit, agent, drift);
-    }
-}
-
-/// Directory names the worktree ACL walk never descends into: the git dir is
-/// handled by the ownership split, the rest are gitignored build/dependency
-/// trees real Git never reads or writes.
-const WORKTREE_PRUNE_NAMES: &[&str] = &[".git", ".venv", "node_modules", "target"];
-
-/// Grant `wsgit` access to every existing worktree entry, preserving each
-/// entry's own permission bits, and set default ACLs on directories so new
-/// entries inherit the grant. Ownership is never changed here.
-fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Vec<String>) {
-    let meta = match fs::symlink_metadata(worktree) {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-    if meta.is_symlink() || !meta.is_dir() {
-        return;
-    }
-    let mode = meta.st_mode() & 0o777;
-    if let Err(e) = gitacl::ensure_acl(
-        worktree,
-        &gitacl::access_attr(),
-        &gitacl::access_entries_preserving(mode, wsgit),
-    ) {
-        drift.push(format!("{}: worktree ACL failed: {e}", worktree.display()));
-    }
-    if let Err(e) = gitacl::ensure_acl(
-        worktree,
-        &gitacl::default_attr(),
-        &gitacl::default_entries_preserving(mode, wsgit, agent),
-    ) {
-        drift.push(format!(
-            "{}: worktree default ACL failed: {e}",
-            worktree.display()
-        ));
-    }
-    let entries = match fs::read_dir(worktree) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for ent in entries.flatten() {
-        let path = ent.path();
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        if WORKTREE_PRUNE_NAMES.contains(&name) {
-            continue;
-        }
-        let ent_meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if ent_meta.is_symlink() {
-            continue;
-        }
-        let ent_mode = ent_meta.st_mode() & 0o777;
-        if let Err(e) = gitacl::ensure_acl(
-            &path,
-            &gitacl::access_attr(),
-            &gitacl::access_entries_preserving(ent_mode, wsgit),
-        ) {
-            drift.push(format!("{}: worktree ACL failed: {e}", path.display()));
-        }
-        if ent_meta.is_dir() {
-            own_worktree_acls(&path, wsgit, agent, drift);
-        }
+        gitacl::own_worktree_acls(worktree, wsgit, agent, drift);
     }
 }
 

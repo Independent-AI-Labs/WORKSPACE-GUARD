@@ -7,6 +7,8 @@
 //! permission, u32 id (0xffffffff when the entry is not named).
 
 use std::ffi::CString;
+use std::fs;
+use std::os::linux::fs::MetadataExt;
 use std::path::Path;
 
 use nix::unistd::Uid;
@@ -155,6 +157,94 @@ pub fn ensure_git_dir_acl(git_dir: &Path, wsgit: Uid) -> std::io::Result<()> {
     ensure_acl(git_dir, &access_attr(), &git_dir_entries(wsgit))
 }
 
+/// Directory names the worktree ACL walk never descends into: the git dir is
+/// handled by the ownership split, `.boot-linux`/`.boot-macos` are gitignored
+/// dev-toolchain overlays holding no tracked file, and the rest are gitignored
+/// build/dependency trees real Git never reads or writes.
+const WORKTREE_PRUNE_NAMES: &[&str] = &[
+    ".git",
+    ".venv",
+    "node_modules",
+    "target",
+    ".boot-linux",
+    ".boot-macos",
+];
+
+/// Grant `wsgit` access to every existing worktree entry, preserving each
+/// entry's own permission bits, and set default ACLs on directories so new
+/// entries inherit the grant. Ownership is never changed here.
+///
+/// Symlinks are never granted: the write follows them, so a link into the
+/// root-deployed trust boundary would be aimed at an arbitrary target.
+/// Immutable and append-only entries are skipped: they are committed policy
+/// and hook work that cannot carry an ACL write, and a write grant would
+/// strip the control protecting guard policy. Mode 0644 already grants read.
+pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(worktree) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if meta.is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if crate::reconcile::write_locked(worktree) == Some(true) {
+        return;
+    }
+    let mode = meta.st_mode() & 0o777;
+    if let Err(e) = ensure_acl(
+        worktree,
+        &access_attr(),
+        &access_entries_preserving(mode, wsgit),
+    ) {
+        drift.push(format!("{}: worktree ACL failed: {e}", worktree.display()));
+    }
+    if let Err(e) = ensure_acl(
+        worktree,
+        &default_attr(),
+        &default_entries_preserving(mode, wsgit, agent),
+    ) {
+        drift.push(format!(
+            "{}: worktree default ACL failed: {e}",
+            worktree.display()
+        ));
+    }
+    let entries = match fs::read_dir(worktree) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n,
+            None => continue,
+        };
+        if WORKTREE_PRUNE_NAMES.contains(&name) {
+            continue;
+        }
+        let ent_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if ent_meta.is_symlink() {
+            continue;
+        }
+        if crate::reconcile::write_locked(&path) == Some(true) {
+            continue;
+        }
+        let ent_mode = ent_meta.st_mode() & 0o777;
+        if let Err(e) = ensure_acl(
+            &path,
+            &access_attr(),
+            &access_entries_preserving(ent_mode, wsgit),
+        ) {
+            drift.push(format!("{}: worktree ACL failed: {e}", path.display()));
+        }
+        if ent_meta.is_dir() {
+            own_worktree_acls(&path, wsgit, agent, drift);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +347,98 @@ mod tests {
             .find(|e| e.tag == TAG_OTHER)
             .unwrap();
         assert_eq!(other.perm, 0);
+    }
+
+    fn walk(dir: &Path) -> Vec<String> {
+        let mut drift = Vec::new();
+        own_worktree_acls(dir, Uid::from_raw(4242), Uid::from_raw(1000), &mut drift);
+        drift
+    }
+
+    fn acl_of(path: &Path) -> Option<Vec<u8>> {
+        read_acl(path, &access_attr()).expect("acl read")
+    }
+
+    #[test]
+    fn worktree_walk_prunes_build_trees_and_boot_overlays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for pruned in [
+            ".git",
+            ".venv",
+            "node_modules",
+            "target",
+            ".boot-linux",
+            ".boot-macos",
+        ] {
+            let sub = root.join(pruned);
+            fs::create_dir_all(&sub).expect("pruned dir");
+            fs::write(sub.join("inner"), b"x").expect("inner");
+        }
+        let src = root.join("src");
+        fs::create_dir_all(&src).expect("src");
+        let kept = src.join("keep.rs");
+        fs::write(&kept, b"x").expect("kept");
+
+        assert!(walk(root).is_empty(), "walk must not report drift");
+        let raw = acl_of(&kept).expect("tracked entry must be granted");
+        assert!(grants_named_user(&raw, Uid::from_raw(4242), PERM_RWX));
+        for pruned in [
+            ".git",
+            ".venv",
+            "node_modules",
+            "target",
+            ".boot-linux",
+            ".boot-macos",
+        ] {
+            let sub = root.join(pruned);
+            assert_eq!(acl_of(&sub), None, "{pruned} must not be granted");
+            assert_eq!(acl_of(&sub.join("inner")), None, "{pruned}/inner");
+        }
+    }
+
+    #[test]
+    fn worktree_walk_never_grants_a_symlink_or_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).expect("repo");
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"x").expect("outside");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        assert!(walk(&root).is_empty());
+        // A symlink carries no ACL attribute of its own on most filesystems
+        // (EOPNOTSUPP); either way it must never hold a grant.
+        let link_acl = read_acl(&link, &access_attr());
+        assert!(
+            !matches!(link_acl, Ok(Some(_))),
+            "the link itself must stay ungranted: {link_acl:?}"
+        );
+        assert_eq!(
+            acl_of(&outside),
+            None,
+            "the link target must stay ungranted"
+        );
+    }
+
+    #[test]
+    fn worktree_walk_preserves_entry_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let f = root.join("policy.yaml");
+        fs::write(&f, b"x").expect("file");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).expect("mode");
+
+        assert!(walk(root).is_empty());
+        let entries = decode(&acl_of(&f).expect("acl")).expect("decode");
+        let owner = entries.iter().find(|e| e.tag == TAG_USER_OBJ).unwrap();
+        let group = entries.iter().find(|e| e.tag == TAG_GROUP_OBJ).unwrap();
+        let other = entries.iter().find(|e| e.tag == TAG_OTHER).unwrap();
+        assert_eq!((owner.perm, group.perm, other.perm), (6, 4, 0));
+        let default = read_acl(root, &default_attr()).unwrap().expect("default");
+        assert!(grants_named_user(&default, Uid::from_raw(1000), PERM_RWX));
     }
 
     #[test]
