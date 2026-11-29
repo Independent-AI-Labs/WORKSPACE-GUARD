@@ -99,3 +99,35 @@ _wsgit_acl() {
     assert_failure
     assert_output --partial "cannot read file attributes"
 }
+
+@test "wsgit ACL: a private home ancestor gets execute-only traverse" {
+    local home="$TEST_TMPDIR/private/agent" repo="$TEST_TMPDIR/private/agent/repo"
+    mkdir -p "$repo"
+    echo tracked > "$repo/file.txt"
+    chmod 0750 "$home"
+    _wsgit_acl "$repo"
+    assert_success
+    run getfacl -p -c "$home"
+    assert_output --partial "user:${_ACL_USER}:--x"
+    refute_output --partial "user:${_ACL_USER}:rw"
+}
+
+@test "wsgit ACL: a world-executable ancestor is left untouched" {
+    local home="$TEST_TMPDIR/private/agent" repo="$TEST_TMPDIR/private/agent/repo"
+    mkdir -p "$repo"
+    echo tracked > "$repo/file.txt"
+    chmod 0755 "$home"
+    _wsgit_acl "$repo"
+    assert_success
+    run getfacl -p -c "$home"
+    refute_output --partial "user:${_ACL_USER}:"
+}
+
+@test "wsgit ACL: a symlinked ancestor fails explicitly" {
+    mkdir -p "$TEST_TMPDIR/real/repo"
+    echo tracked > "$TEST_TMPDIR/real/repo/file.txt"
+    ln -s "$TEST_TMPDIR/real" "$TEST_TMPDIR/link"
+    _wsgit_acl "$TEST_TMPDIR/link/repo"
+    assert_failure
+    assert_output --partial "ancestor is a symlink"
+}

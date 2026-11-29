@@ -166,12 +166,42 @@ UNIT
 # including secrets written after Git exits (SPEC-GIT-WSGIT 4.4, S8).
 # Gitignored build/dependency trees and the root-owned .git policy tree are
 # excluded: Git does not need them, and .git is handled by the ownership split.
+# The Git identity must be able to reach the repository. A home directory is
+# commonly 0750 owner-only, so wsgit is refused at the parent even though every
+# entry below it is granted, and git dies with "cannot change to ...:
+# Permission denied". Execute-only is the minimum that restores traversal: no
+# listing, no read, no write. World-executable ancestors already allow it and
+# are left untouched, so the migration adds no ACL to / or /home.
+guard_grant_ancestor_traverse() {
+    local repo="$1" dir perms
+    dir="$(dirname "$repo")"
+    while [[ -n "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+        if [[ -L "$dir" ]]; then
+            log_error "worktree ACL: ancestor is a symlink: $dir"
+            return 1
+        fi
+        if [[ ! -d "$dir" ]]; then
+            log_error "worktree ACL: ancestor is not a directory: $dir"
+            return 1
+        fi
+        perms="$(stat -c '%A' "$dir")"
+        if [[ "${perms: -1}" != "x" && "${perms: -1}" != "t" ]]; then
+            if ! setfacl -m "u:${GUARD_WSGIT_USER}:--x" "$dir"; then
+                log_error "worktree ACL: ancestor traverse grant failed: $dir"
+                return 1
+            fi
+        fi
+        dir="$(dirname "$dir")"
+    done
+}
+
 guard_migrate_worktree_acls() {
     local repo="$1"
     if [[ ! -d "$repo" ]]; then
         log_error "worktree ACL migration: not a directory: $repo"
         return 1
     fi
+    guard_grant_ancestor_traverse "$repo" || return 1
     local -a paths=()
     local entry
     # Symlinks are never granted: setfacl follows them, so a broken link fails
