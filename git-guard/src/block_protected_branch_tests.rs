@@ -87,6 +87,18 @@ fn evaluate(argv: &[&str], git: &str, cwd: &str) -> Result<(), GuardError> {
     check_blocked(&state, sub, &os, git, Some(cwd))
 }
 
+/// The fixture spawns real git and `check_blocked` resolves the current branch
+/// through it, both of which read the process environment. The bypass-env tests
+/// mutate that environment (SKIP, PRE_COMMIT_ALLOW_NO_CONFIG) under this same
+/// lock, so every test here must hold it for its whole body: a leaked SKIP made
+/// the guard block the fixture's branch probe, which then read as "unprotected"
+/// and turned a required block into an allow.
+fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn every_catalog_entry_classifies_as_protected() {
     for name in PROTECTED_BRANCHES {
@@ -147,6 +159,7 @@ fn near_miss_names_do_not_overmatch() {
 fn fixture_branch_detection_separates_protected_from_unprotected() {
     // Guards the fixture itself: an unprotected branch must not block, so a
     // "blocked" verdict below is caused by the branch, not by the fixture.
+    let _env_guard = env_guard();
     let fx = fixture("feature/topic");
     let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
     assert!(
@@ -158,6 +171,7 @@ fn fixture_branch_detection_separates_protected_from_unprotected() {
 
 #[test]
 fn protected_branch_pull_without_safe_flag_blocked() {
+    let _env_guard = env_guard();
     let fx = fixture("main");
     let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
     assert!(
@@ -169,6 +183,7 @@ fn protected_branch_pull_without_safe_flag_blocked() {
 
 #[test]
 fn protected_branch_pull_ff_only_allowed() {
+    let _env_guard = env_guard();
     let fx = fixture("main");
     let result = evaluate(&["git", "pull", "--ff-only"], &fx.git, &fx.cwd);
     assert!(
@@ -180,6 +195,7 @@ fn protected_branch_pull_ff_only_allowed() {
 
 #[test]
 fn protected_branch_merge_without_ff_only_blocked_for_non_root() {
+    let _env_guard = env_guard();
     if crate::is_config_privileged() {
         return;
     }
@@ -194,6 +210,7 @@ fn protected_branch_merge_without_ff_only_blocked_for_non_root() {
 
 #[test]
 fn protected_branch_merge_ff_only_allowed() {
+    let _env_guard = env_guard();
     let fx = fixture("main");
     let result = evaluate(&["git", "merge", "--ff-only", "feature"], &fx.git, &fx.cwd);
     assert!(
@@ -205,6 +222,7 @@ fn protected_branch_merge_ff_only_allowed() {
 
 #[test]
 fn protected_branch_pull_rebase_allowed() {
+    let _env_guard = env_guard();
     let fx = fixture("main");
     let result = evaluate(&["git", "pull", "--rebase"], &fx.git, &fx.cwd);
     assert!(
@@ -217,6 +235,7 @@ fn protected_branch_pull_rebase_allowed() {
 #[test]
 fn protected_branch_pull_rebase_false_blocked() {
     // REQ-GGUARD-061: `--rebase=false` disables rebase and is not safe.
+    let _env_guard = env_guard();
     let fx = fixture("main");
     let result = evaluate(&["git", "pull", "--rebase=false"], &fx.git, &fx.cwd);
     assert!(
@@ -229,6 +248,7 @@ fn protected_branch_pull_rebase_false_blocked() {
 #[test]
 fn protected_branch_pull_ordered_override_blocked() {
     // REQ-GGUARD-061: a later `--no-ff`/`--ff` overrides `--ff-only`.
+    let _env_guard = env_guard();
     let fx = fixture("main");
     for argv in [
         &["git", "pull", "--ff-only", "--no-ff"][..],
@@ -246,6 +266,7 @@ fn protected_branch_pull_ordered_override_blocked() {
 
 #[test]
 fn protected_branch_merge_ordered_override_blocked_for_non_root() {
+    let _env_guard = env_guard();
     if crate::is_config_privileged() {
         return;
     }
@@ -266,6 +287,7 @@ fn protected_branch_merge_ordered_override_blocked_for_non_root() {
 
 #[test]
 fn protected_branch_release_prefix_pull_blocked() {
+    let _env_guard = env_guard();
     let fx = fixture("release/1.0");
     let result = evaluate(&["git", "pull"], &fx.git, &fx.cwd);
     assert!(
