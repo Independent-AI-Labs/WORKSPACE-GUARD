@@ -210,3 +210,53 @@ _resolve_identity() {
     [ "$build" -lt "$install" ]
     grep -qF 'host is not ready for the guard install (see above); nothing was changed' "$DEPLOY"
 }
+
+# Run the orchestrator's ssh-socket resolver against a fixture /proc tree.
+# $1 = SUDO_USER, $2 = SSH_AUTH_SOCK, $3 = HOME, $4 = ancestor socket (empty = none).
+_resolve_ssh_sock() {
+    run bash -c '
+        set -euo pipefail
+        DEPLOY="$1"; sudo_user="$2"; sock="$3"; home="$4"; ancestor="$5"
+        TEST_TMPDIR="$6"
+        proc_root="$TEST_TMPDIR/proc"
+        mkdir -p "$proc_root/$$"
+        printf "PPid:\t424242\n" > "$proc_root/$$/status"
+        if [ -n "$ancestor" ]; then
+            mkdir -p "$proc_root/424242"
+            printf "SSH_AUTH_SOCK=%s\0HOME=%s\0" "$ancestor" "$home" \
+                > "$proc_root/424242/environ"
+        fi
+        source <(sed -n "/^die()/p;/^resolve_ssh_sock()/,/^}/p" "$DEPLOY")
+        export SUDO_USER="$sudo_user" SSH_AUTH_SOCK="$sock" HOME="$home"
+        export GUARD_PROC_ROOT="$proc_root"
+        resolve_ssh_sock
+    ' _ "$DEPLOY" "$1" "$2" "$3" "$4" "$TEST_TMPDIR"
+}
+
+@test "deploy-guard ssh: restores the operator socket sudo stripped" {
+    _resolve_ssh_sock agent "" /root /run/user/1000/workspace-guard/agent.sock
+    assert_success
+    assert_output --partial "/run/user/1000/workspace-guard/agent.sock"
+    assert_output --partial "restored SSH_AUTH_SOCK from ancestor pid=424242"
+}
+
+@test "deploy-guard ssh: passes the socket into the owner git env" {
+    grep -qF 'owner_git_env+=(SSH_AUTH_SOCK="$ssh_sock")' "$DEPLOY"
+    grep -qF 'runuser -u "$owner" -- env "${owner_git_env[@]}" git -C "$SOURCE_ROOT"' "$DEPLOY"
+}
+
+@test "deploy-guard ssh: allows agent keys past IdentitiesOnly for the fetch" {
+    grep -qF "owner_git_env+=(GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')" "$DEPLOY"
+}
+
+@test "deploy-guard ssh: an inherited socket is kept without a proc walk" {
+    _resolve_ssh_sock "" /run/user/1000/keyring/ssh "$TEST_TMPDIR/agent-home" ""
+    assert_success
+    [ "$output" = /run/user/1000/keyring/ssh ]
+}
+
+@test "deploy-guard ssh: warns instead of inventing a socket" {
+    _resolve_ssh_sock agent "" /root ""
+    assert_success
+    [ "$output" = "deploy-guard: WARNING: SUDO_USER=agent but no ancestor SSH_AUTH_SOCK; the owner fetch will fail with publickey" ]
+}

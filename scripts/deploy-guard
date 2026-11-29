@@ -116,8 +116,53 @@ owner=$(stat -c %U "$SOURCE_ROOT")
 owner_group=$(id -gn "$owner")
 home=$(getent passwd "$owner" | cut -d: -f6)
 [[ -n $home ]] || die "cannot resolve the home of $owner"
-owner_git=(/usr/sbin/runuser -u "$owner" -- env HOME="$home"
-    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' git -C "$SOURCE_ROOT")
+
+# The owner git below needs the operator's ssh-agent. sudo's default env_keep
+# drops SSH_AUTH_SOCK and rewrites HOME to /root, so a bare fetch fails with
+# "Permission denied (publickey)". Reconstruct both from the /proc ancestor
+# chain, the same mechanism workspace/scripts/bin/bootstrap-repos uses, so the
+# operator needs no --preserve-env flags. Prints the socket, or nothing.
+resolve_ssh_sock() {
+    local proc_root=${GUARD_PROC_ROOT:-/proc}
+    local sock=${SSH_AUTH_SOCK:-}
+    if [[ -z ${SUDO_USER:-} || ( -n $sock && ${HOME:-} != /root ) ]]; then
+        printf '%s\n' "$sock"
+        return 0
+    fi
+    local pid=$$ next hops=0 env_text="" found_sock="" found_home=""
+    while [[ $pid != 1 && $hops -lt 32 ]]; do
+        [[ -r $proc_root/$pid/status ]] || break
+        next=$(awk '/^PPid:/ {print $2}' "$proc_root/$pid/status")
+        [[ -n $next && $next != 0 ]] || break
+        if [[ -r $proc_root/$next/environ ]]; then
+            env_text=$(tr '\0' '\n' < "$proc_root/$next/environ")
+            found_sock=$(awk -F= '/^SSH_AUTH_SOCK=/ {sub(/^SSH_AUTH_SOCK=/, ""); print; exit}' <<<"$env_text")
+            found_home=$(awk -F= '/^HOME=/ {sub(/^HOME=/, ""); print; exit}' <<<"$env_text")
+            if [[ -n $found_sock && -n $found_home ]]; then
+                printf 'deploy-guard: restored SSH_AUTH_SOCK from ancestor pid=%s (SUDO_USER=%s)\n' \
+                    "$next" "$SUDO_USER" >&2
+                printf '%s\n' "$found_sock"
+                return 0
+            fi
+        fi
+        pid=$next
+        hops=$((hops + 1))
+    done
+    printf 'deploy-guard: WARNING: SUDO_USER=%s but no ancestor SSH_AUTH_SOCK; the owner fetch will fail with publickey\n' \
+        "$SUDO_USER" >&2
+}
+
+ssh_sock=$(resolve_ssh_sock)
+owner_git_env=(HOME="$home"
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*')
+if [[ -n $ssh_sock ]]; then
+    owner_git_env+=(SSH_AUTH_SOCK="$ssh_sock")
+    # The host ssh config sets IdentitiesOnly yes, which stops ssh offering
+    # agent keys. The fetch authenticates with the provisioned agent, so allow
+    # them for this invocation only.
+    owner_git_env+=(GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
+fi
+owner_git=(/usr/sbin/runuser -u "$owner" -- env "${owner_git_env[@]}" git -C "$SOURCE_ROOT")
 
 install -d -o root -g root -m 0755 /run/lock
 exec 9>"$LOCK"
@@ -238,6 +283,11 @@ remove_tree "$OLD"
 
 ws_root=$(cd "$SOURCE_ROOT/../.." && pwd)
 inst=(env CI_DIR="$CI_ROOT" WORKSPACE_GUARD_ROOT="$CURRENT" WORKSPACE_ROOT="$ws_root")
+# Shared prerequisite: install-shell-guard sanity-probes the installed guard
+# before its own sink step, so the sink must exist before either installer runs.
+# shellcheck source=lib/guard-install-audit.sh
+source "$CURRENT/scripts/lib/guard-install-audit.sh" || exit 1
+guard_install_audit_sinks
 "${inst[@]}" /bin/bash "$CURRENT/scripts/install-shell-guard"
 "${inst[@]}" GUARD_FORCE_RECONCILE=1 /bin/bash "$CURRENT/scripts/install-git-guard" install-host-exec
 "${inst[@]}" /bin/bash "$CURRENT/scripts/install-exempt-registry"

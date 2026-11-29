@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lsattr stub: reports the immutability state of a path. Sources, in
+# lsattr stub: reports the immutability state of paths. Sources, in
 # priority order:
 #   1. $GUARD_LSATTR_DB: "path|flags" lines written by the chattr
 #      stub (stateful install/uninstall fixtures).
@@ -9,33 +9,39 @@
 #      a read-permission error (simulates a non-root caller hitting a
 #      0700 root-only file like /bin/bash.real).
 # All other paths report clear flags. Output: "<flags> <path>".
-# Usage: lsattr -d <path>
-path="${2:-}"
-if [ -z "$path" ]; then echo "lsattr stub: missing path" >&2; exit 1; fi
-while IFS= read -r pat; do
-    [ -z "$pat" ] && continue
+# Usage: lsattr -d <path>...   (real lsattr accepts several paths)
+found=0
+for path in "$@"; do
     case "$path" in
-        $pat) echo "lsattr: Permission denied While reading flags on $path" >&2; exit 1 ;;
+        -*) continue ;;
     esac
-done <<EOF
+    found=1
+    while IFS= read -r pat; do
+        [ -z "$pat" ] && continue
+        case "$path" in
+            $pat) echo "lsattr: Permission denied While reading flags on $path" >&2; exit 1 ;;
+        esac
+    done <<EOF
 ${GUARD_LSATTR_FAIL:-}
 EOF
-db="${GUARD_LSATTR_DB:-}"
-if [ -n "$db" ] && [ -f "$db" ]; then
-    hit="$(awk -F'|' -v p="$path" '$1 == p {print $2}' "$db")"
-    if [ -n "$hit" ]; then
-        printf '%s %s\n' "$hit" "$path"
-        exit 0
+    db="${GUARD_LSATTR_DB:-}"
+    if [ -n "$db" ] && [ -f "$db" ]; then
+        hit="$(awk -F'|' -v p="$path" '$1 == p {print $2}' "$db")"
+        if [ -n "$hit" ]; then
+            printf '%s %s\n' "$hit" "$path"
+            continue
+        fi
     fi
-fi
-flags="-------------"
-while IFS= read -r pat; do
-    [ -z "$pat" ] && continue
-    case "$path" in
-        $pat) flags="-i-----------"; break ;;
-    esac
-done <<EOF
+    flags="-------------"
+    while IFS= read -r pat; do
+        [ -z "$pat" ] && continue
+        case "$path" in
+            $pat) flags="-i-----------"; break ;;
+        esac
+    done <<EOF
 ${GUARD_LSATTR_IMMUTABLE:-}
 EOF
-printf '%s %s\n' "$flags" "$path"
+    printf '%s %s\n' "$flags" "$path"
+done
+if [ "$found" -eq 0 ]; then echo "lsattr stub: missing path" >&2; exit 1; fi
 exit 0

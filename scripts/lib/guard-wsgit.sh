@@ -174,24 +174,55 @@ guard_migrate_worktree_acls() {
     fi
     local -a paths=()
     local entry
+    # Symlinks are never granted: setfacl follows them, so a broken link fails
+    # with ENOENT and a link into /opt/workspace-ci would reach the protected
+    # root-deployed trust boundary. Git does not need the link itself.
+    # .boot-linux/.boot-macos are gitignored dev-toolchain overlays holding no
+    # tracked file, so a write grant there is surplus attack surface.
     while IFS= read -r entry; do
         paths+=("$entry")
     done < <(find "$repo" \
-        \( -name .git -o -name .venv -o -name node_modules -o -name target \) -prune \
-        -o -print)
+        \( -name .git -o -name .venv -o -name node_modules -o -name target \
+        -o -name .boot-linux -o -name .boot-macos \) -prune \
+        -o ! -type l -print)
     local spec="u:${GUARD_WSGIT_USER}:rwX,m::rwX"
-    local i total=${#paths[@]}
+    local i total=${#paths[@]} applied=0 rc
+    local -a batch mutable
+    local attrs flags path
     for ((i = 0; i < total; i += 400)); do
-        if ! setfacl -m "$spec" "${paths[@]:i:400}"; then
+        batch=("${paths[@]:i:400}")
+        mutable=()
+        rc=0
+        attrs="$(lsattr -d "${batch[@]}")" || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            log_error "worktree ACL: cannot read file attributes in $repo (rc=$rc)"
+            return 1
+        fi
+        # Immutable and append-only files are committed policy and hook work.
+        # Mode 0644 already grants the Git identity read access, and only the
+        # sudo-gated editor may write them. setfacl cannot modify them, and a
+        # write grant would strip the control protecting guard policy.
+        while read -r flags path; do
+            [[ -n "$path" ]] || continue
+            if [[ "$flags" == *i* || "$flags" == *a* ]]; then
+                continue
+            fi
+            mutable+=("$path")
+        done <<<"$attrs"
+        if [[ ${#mutable[@]} -eq 0 ]]; then
+            continue
+        fi
+        if ! setfacl -m "$spec" "${mutable[@]}"; then
             log_error "worktree access ACL failed: $repo"
             return 1
         fi
+        applied=$((applied + ${#mutable[@]}))
     done
     if ! setfacl -d -m "$spec" "$repo"; then
         log_error "worktree default ACL failed: $repo"
         return 1
     fi
-    log_info "Worktree ACLs applied: $repo (${#paths[@]} entries)"
+    log_info "Worktree ACLs applied: $repo ($applied entries)"
 }
 
 guard_migrate_workspace_worktrees() {

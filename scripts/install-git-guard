@@ -136,8 +136,9 @@ _cleanup_git_guard_sidecars() {
     rm -rf /usr/lib/ami-git-guard
     if [[ ! -f /usr/lib/workspace-guard/sealed/bash ]]; then
         rm -rf /var/log/workspace-guard
-        rm -rf /var/lib/workspace-guard/audit
     fi
+    # The audit sink is evidence, not an install artifact. A failed install or a
+    # rollback must never delete the record of what was attempted.
     rm -rf /var/log/ami-git-guard
 }
 

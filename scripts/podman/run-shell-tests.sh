@@ -13,7 +13,15 @@ if [[ ! -x "$PODMAN" ]]; then
     exit 1
 fi
 
-if ! "$PODMAN" image exists "$IMAGE"; then
+# An existing image can predate a Containerfile change. The ACL migration walk
+# needs setfacl/getfacl, so probe for them rather than trusting the tag: a stale
+# image otherwise fails the suite with "setfacl: command not found".
+_image_ready() {
+    "$PODMAN" image exists "$IMAGE" || return 1
+    "$PODMAN" run --rm "$IMAGE" /usr/bin/test -x /usr/bin/setfacl
+}
+
+if ! _image_ready; then
     "$PODMAN" build -f "$REPO_ROOT/Containerfile.test" -t "$IMAGE" "$REPO_ROOT"
 fi
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"

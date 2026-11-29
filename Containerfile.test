@@ -12,6 +12,7 @@ RUN apt-get update -qq \
         curl \
         ca-certificates \
         libcap2-bin \
+        acl \
         e2fsprogs \
         file \
         dpkg-dev \
