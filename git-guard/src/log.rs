@@ -1,14 +1,11 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nix::unistd::{getuid, Uid, User};
-
-use crate::LOG_FILE;
+use nix::unistd::getuid;
 
 /// Routes BLOCKED user-facing output (REQ-GGUARD-046): `stderr` (default)
 /// keeps the historical stderr + /dev/tty display; `liveaudit` writes the
@@ -56,16 +53,12 @@ pub fn block(reason: &str, hint: &str, cmd: &str) -> ! {
         }
     }
 
-    let home = get_user_home(uid);
-    if let Some(ref home_dir) = home {
-        let log_path = Path::new(home_dir).join(LOG_FILE);
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&log_path)
-        {
-            let _ = writeln!(f, "{}|{}|{}|{}|uid={}", ts, cwd, cmd, reason, uid);
+    let record = format!("{}|{}|{}|{}|uid={}", ts, cwd, cmd, reason, uid);
+    if let Err(e) = crate::audit_sink::append("git", &record) {
+        let fatal = format!("FATAL: git audit sink failed: {}", e);
+        eprintln!("{}", fatal);
+        if let Ok(tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = writeln!(&tty, "{}", fatal);
         }
     }
 
@@ -109,15 +102,8 @@ fn current_dir_lossy() -> String {
 }
 
 fn append_warn_audit(ts: &str, cwd: &str, uid: u32, message: &str) -> std::io::Result<()> {
-    let home = get_user_home(uid)
-        .ok_or_else(|| std::io::Error::other("no home directory for audit sink"))?;
-    let log_path = Path::new(&home).join(LOG_FILE);
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)?;
-    writeln!(f, "{}|{}|WARN|{}|uid={}", ts, cwd, message, uid)
+    let record = format!("{}|{}|WARN|{}|uid={}", ts, cwd, message, uid);
+    crate::audit_sink::append("git", &record)
 }
 
 /// RFC3339 UTC with a `Z` suffix (REQ-GGUARD-045 report/audit grammar).
@@ -160,23 +146,14 @@ pub fn audit_sanitize(report_fields: &str) -> std::io::Result<()> {
     let cwd = std::env::current_dir()
         .map(|p| pct_encode(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "?".to_string());
-    let home = get_user_home(uid)
-        .ok_or_else(|| std::io::Error::other("no home directory for audit sink"))?;
-    let log_path = Path::new(&home).join(LOG_FILE);
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)?;
-    writeln!(
-        f,
+    let record = format!(
         "v=1|ts={}|event=sanitize|exit=0|uid={}|cwd={}|{}|reason=read-only%20config%20sanitization",
         timestamp_utc_z(),
         uid,
         cwd,
         report_fields
-    )?;
-    Ok(())
+    );
+    crate::audit_sink::append("git", &record)
 }
 
 /// Build the `argc`/`argN`/`subcommand` field set for the allowed-operation
@@ -206,23 +183,14 @@ pub fn audit_allowed(record_fields: &str) -> std::io::Result<()> {
     let cwd = std::env::current_dir()
         .map(|p| pct_encode(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "?".to_string());
-    let home = get_user_home(uid)
-        .ok_or_else(|| std::io::Error::other("no home directory for audit sink"))?;
-    let log_path = Path::new(&home).join(LOG_FILE);
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)?;
-    writeln!(
-        f,
+    let record = format!(
         "v=1|ts={}|event=allow|exit=0|uid={}|cwd={}|{}|reason=root%20sudo-gated%20operation",
         timestamp_utc_z(),
         uid,
         cwd,
         record_fields
-    )?;
-    Ok(())
+    );
+    crate::audit_sink::append("git", &record)
 }
 
 /// Append the exempt-project audit record to the home log sink (same
@@ -237,31 +205,15 @@ pub fn audit_exempt(repo_root: &str, registry_path: &str) -> std::io::Result<()>
     let cwd = std::env::current_dir()
         .map(|p| pct_encode(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "?".to_string());
-    let home = get_user_home(uid)
-        .ok_or_else(|| std::io::Error::other("no home directory for audit sink"))?;
-    let log_path = Path::new(&home).join(LOG_FILE);
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)?;
-    writeln!(
-        f,
+    let record = format!(
         "v=1|ts={}|event=exempt|exit=0|uid={}|cwd={}|repo={}|registry={}|reason=operator%20exemption",
         timestamp_utc_z(),
         uid,
         cwd,
         pct_encode(repo_root.as_bytes()),
         pct_encode(registry_path.as_bytes())
-    )?;
-    Ok(())
-}
-
-fn get_user_home(uid: u32) -> Option<String> {
-    User::from_uid(Uid::from_raw(uid))
-        .ok()
-        .flatten()
-        .map(|u| u.dir.to_string_lossy().to_string())
+    );
+    crate::audit_sink::append("git", &record)
 }
 
 /// Format the current wall-clock as an ISO-8601-UTC string of the form
@@ -318,10 +270,7 @@ fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        block_msg_sink, civil_from_unix, get_user_home, pct_encode, timestamp_utc_z, BLOCK_SINK_ENV,
-    };
-    use nix::unistd::getuid;
+    use super::{block_msg_sink, civil_from_unix, pct_encode, timestamp_utc_z, BLOCK_SINK_ENV};
 
     #[test]
     fn block_sink_defaults_to_stderr_without_env() {
@@ -358,26 +307,6 @@ mod tests {
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[4..5], "-");
         assert_eq!(&ts[10..11], "T");
-    }
-
-    #[test]
-    fn get_home_for_current_user() {
-        let actual_uid = getuid().as_raw();
-        let home = get_user_home(actual_uid);
-        assert!(home.is_some());
-        assert!(!home.unwrap().is_empty());
-    }
-
-    #[test]
-    fn get_home_for_root() {
-        let home = get_user_home(0);
-        assert!(home.is_some());
-    }
-
-    #[test]
-    fn get_home_for_nonexistent_uid() {
-        let home = get_user_home(u32::MAX);
-        assert!(home.is_none());
     }
 
     #[test]

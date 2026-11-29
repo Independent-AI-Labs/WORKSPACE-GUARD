@@ -3,6 +3,27 @@
 **Status:** ACTIVE  
 **Date:** 2026-07-14  
 **Derived from:** `docs/PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md`
+**Amended by:** [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) (2026-11-28)
+
+## Amendment 2026-11-28: host-exec capability set and delivery
+
+The `host-exec` class is amended by [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md). Where
+this file and SPEC-GIT-WSGIT disagree, SPEC-GIT-WSGIT governs.
+
+- The guard carries **six** capabilities:
+  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep`.
+- `sealed/git` and `git-ssh-wrapper` carry **no** file capability. The
+  `cap_dac_override` loan to `git.original` described below is withdrawn.
+- Real Git runs as the dedicated `wsgit` identity with an empty capability set
+  and a cleared bounding set.
+- `sealed/git` is `root:root` `0700`, or `0710` with a `wsgit` execute-only ACL.
+- Guard execute access is ACL-restricted to the fleet (`other::---`).
+- `NoNewPrivileges=0` is still required on the **guard**, because file-capability
+  delivery is defeated by `no_new_privs`. The guard sets `no_new_privs` in the
+  **child** after the uid switch, where it is required and harmless.
+
+The `sandbox-service` class is not amended by this decision and is not the
+deployment target for the Git identity work.
 
 ## Deployment classes (git only)
 

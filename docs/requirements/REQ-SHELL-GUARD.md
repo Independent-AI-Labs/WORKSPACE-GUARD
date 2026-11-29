@@ -520,8 +520,10 @@ handled by `make deploy-guard`.
 ## 6. Audit Logging, Exit Codes, Error Output (REQ-SHG-500 series)
 
 - **REQ-SHG-500**: Every blocked invocation shall be appended only to the
-  verified root-owned `/var/log/workspace-guard/shell-<real-uid>.log`; no audit
-  log or mirror may exist under a user-writable directory. Directory/file
+  verified root-owned `/var/lib/workspace-guard/audit/shell-<real-uid>.log`; no audit
+  log or mirror may exist under a user-writable directory. The sink shall not
+  live under `/var/log`, which is `root:syslog 0775` on Debian/Ubuntu and
+  therefore group-writable. Directory/file
   ownership, mode, no-follow opening, locking, syncing, and surfaced-failure
   requirements match REQ-GGUARD-090. Records use the canonical versioned byte
   encoding and boundary-preserving argv fields from REQ-GGUARD-091.
@@ -597,7 +599,7 @@ handled by `make deploy-guard`.
   - the tree is published to `/var/lib/workspace-guard/deploy/current`, the
     installers run from there, `/usr/lib/workspace-guard/deployed-release`
     records `rev`, `tree` and `shell_guard_sha256`, and a deploy line is
-    appended to `/var/log/workspace-guard/current`;
+    appended to `/var/lib/workspace-guard/audit/shell-0.log`;
   - on failure the previous published tree is restored and the candidate
     removed.
   `shell-guard-check` shall compare `/usr/bin/bash` against

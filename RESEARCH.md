@@ -231,8 +231,8 @@ WORKSPACE-GUARD's function in an autonomous-agent context:
 | Runtime | `RLIMIT_NOFILE = 256` (no fd exhaustion) | Done |
 | Runtime | Hardcoded PATH | Done |
 | Runtime | `git.original` mode verification before each execve | Done |
-| Audit | Block logging to `~/.workspace-guard.log` | Done |
-| Audit | `/var/log/workspace-guard/` system-wide directory | Deploy |
+| Audit | Block logging to `~/.workspace-guard.log` | Superseded (home sink removed) |
+| Audit | `/var/lib/workspace-guard/audit/` system-wide directory | Done |
 | Sandbox | gVisor/Firecracker for agent workloads | Manual |
 | Monitoring | Falco rule for AF_ALG SEQPACKET sockets | Manual |
 | Monitoring | Auditd for `splice()` + SUID exec correlation | Manual |

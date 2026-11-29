@@ -302,7 +302,8 @@ pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString]) -> bool {
 /// guard and would otherwise be blocked, deadlocking any non-fast-forward
 /// merge. The child is authorized structurally, exactly like the
 /// REQ-GGUARD-064 pull rebase: its parent must be the sealed real Git
-/// (`root:root 0700`, which only the guard can launch) running an approved
+/// (`root:root`, execute-only for the Git identity, which only the guard can
+/// launch) running an approved
 /// porcelain, and its own verb must be Git's internal snapshot (`create`) or
 /// restore (`apply`). No environment variable is consulted, so a caller cannot
 /// forge it, and a caller-issued `git stash` (whose parent is a shell, not a
@@ -336,8 +337,9 @@ pub(crate) fn stash_verb(argv_os: &[OsString]) -> Option<String> {
 }
 
 /// True only when this process's parent is the sealed real Git running one of
-/// `ops`. `sealed/git` is `root:root 0700`, so only the guard (which loans
-/// itself `CAP_DAC_OVERRIDE` for the exec) can launch it; the argv it is
+/// `ops`. `sealed/git` is `root:root` and execute-only for the Git identity,
+/// so only the guard (which drops to that identity for the exec) can launch
+/// it; the argv it is
 /// launched with is the caller's already-validated command. Together those are
 /// unforgeable by an agent: environment variables and argv are
 /// caller-controlled, but the parent's executable is not. The check is a

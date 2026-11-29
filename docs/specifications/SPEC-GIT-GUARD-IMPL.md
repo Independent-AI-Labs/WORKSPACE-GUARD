@@ -4,6 +4,32 @@
 **Status:** DRAFT
 **Type:** Specification
 **Parent:** [SPEC-GIT-GUARD](SPEC-GIT-GUARD.md)
+**Amended by:** [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) (2026-11-28)
+
+---
+
+## Amendment 2026-11-28: real-Git path, mode and capability
+
+The `git.original` path, its `0700` root-only mode, and the `CAP_DAC_OVERRIDE`
+loan referenced in this file are superseded by
+[SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md). Where they disagree, SPEC-GIT-WSGIT governs.
+
+| Item | This file (baseline) | Under SPEC-GIT-WSGIT |
+|------|----------------------|----------------------|
+| Real Git path | `/usr/bin/git.original` | `/usr/lib/workspace-guard/sealed/git` |
+| Real Git mode | `0700` root:root | `0700`, or `0710` with a `wsgit` execute-only ACL |
+| Real Git capability | `CAP_DAC_OVERRIDE` | none, in any set |
+| Real Git uid | invoking user | dedicated `wsgit` |
+| "User cannot exec real Git" | enforced by `0700` | enforced by the ACL: only `wsgit` has execute, and only the guard can switch to it |
+
+The threat-model rows that rely on "Permission denied (0700 root:root)" remain
+valid in substance (a non-`wsgit` uid still cannot execute real Git), but the
+mechanism is the ACL, not the mode word.
+
+New modules: `wsgit.rs` (identity and the child transition), `gitacl.rs` (POSIX
+ACL xattrs), `gitown.rs` (the ownership split). `linux_ffi.rs` gains the no-follow
+xattr, `lchown`, bounding-drop and `umask` syscalls inside the existing reviewed
+unsafe boundary.
 
 ---
 

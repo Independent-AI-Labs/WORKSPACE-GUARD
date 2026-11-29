@@ -741,10 +741,13 @@ This document specifies the requirements for the Rust binary. The installation/d
 
 - **REQ-GGUARD-090**: Every policy denial, including exit-1 blocks and exit-4
   contract rejection/unavailability, shall attempt one authoritative append only
-  to `/var/log/workspace-guard/git-<real-uid>.log`; Git guard audit logs or
-  mirrors shall never be created under a user-writable directory. The fixed
+  to `/var/lib/workspace-guard/audit/git-<real-uid>.log`; Git guard audit logs or
+  mirrors shall never be created under a user-writable directory. The sink shall
+  not live under `/var/log`, which is `root:syslog 0775` on Debian/Ubuntu and
+  therefore group-writable. The fixed
   directory shall be verified through a trusted parent-chain directory fd as
-  `root:root` exact mode `0750`, not group/other-writable. The decimal filename
+  `root:root` exact mode `0750`, not group/other-writable, and every ancestor
+  shall likewise be `root:root`, not group/other-writable, and not a symlink. The decimal filename
   shall derive only from kernel real UID. The opened target shall be a no-follow
   regular file, `root:root`, exact mode `0600`, with no special bits; a newly
   created file shall be secured before use. The guard shall lock the file, append
@@ -1235,6 +1238,168 @@ guard, not in operator discipline.
   when reconcile finds these missing root ownership or the immutable
   flag; re-applying `+i` remains a root-run repair action
   (`install-hooks-recursive`), not a guard duty.
+
+---
+
+## Dedicated Git execution identity (`wsgit`)
+
+Decision: [ADR-0001](../decisions/ADR-0001-git-execution-identity.md).
+Design: [SPEC-GIT-WSGIT](../specifications/SPEC-GIT-WSGIT.md).
+Research: [RESEARCH-GIT-EXEC-IDENTITY-2026-11](../research/RESEARCH-GIT-EXEC-IDENTITY-2026-11.md).
+
+These requirements amend the capability-loan model. REQ-GGUARD-001 gains
+`cap_setuid` and `cap_setgid`; the `sealed/git` file capability required by the
+2026-11-20 interim remediation is removed. REQ-GGUARD-105/106 (capability loan)
+and REQ-GGUARD-175/176 (uniform root ownership of `.git`) are amended by
+REQ-GGUARD-188 and REQ-GGUARD-189 below. All other requirements stay in force.
+
+REQ-GGUARD-210 .. REQ-GGUARD-216 were added by the 2026-11-28 attack surface
+review (ADR-0001 amendment). They amend REQ-GGUARD-190/191/192/193/195/197/198
+as shown and add the no-follow, execute-ACL, gitfile, grant-scope, HOME-override,
+policy-addition and isolation-scope controls.
+
+- **REQ-GGUARD-185**: The deployment shall provision a dedicated system identity
+  `wsgit` (user and group) with no login shell, no writable home, no
+  supplementary groups, and no capability in any set. The guard shall resolve
+  it by name at run time and shall fail closed with exit 3 and a remediation
+  hint when it is absent.
+- **REQ-GGUARD-186**: The guard binary shall carry exactly
+  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep`
+  in the `host-exec` deployment class. `sealed/git` and `git-ssh-wrapper` shall
+  carry no file capability. `sealed/git` shall be `root:root` mode `0700`, or
+  `0710` with a `wsgit` execute-only ACL. The guard binary's execute access shall
+  be restricted per REQ-GGUARD-211. Drift from this state shall be reported as
+  CRITICAL.
+- **REQ-GGUARD-187**: The child exec path shall, in this order: clear the
+  inheritable set, clear the ambient set, drop every capability from the
+  bounding set, set the supplementary group list to the `wsgit` group, set the
+  real/effective/saved gid to `wsgit`, set the real/effective/saved uid to
+  `wsgit`, set `umask(0o002)`, set `no_new_privs`, then `execve` real Git. Every
+  step shall be async-signal-safe. A failure shall write the fixed
+  `CHILD_SETUP_CAP_FAIL` status byte and exit; the parent shall map it to
+  `MissingCap` (exit 3). After exec, real Git shall have empty permitted,
+  effective, inheritable, ambient and bounding sets.
+- **REQ-GGUARD-188**: Ownership of the git dir shall be split. Root shall own
+  the policy paths: `.git` itself, `config`, `config.worktree`, `hooks/` and its
+  contents, `info/` and its contents, `commondir`, `gitdir`, and `.gitmodules`.
+  The `wsgit` identity shall own all other git-dir state, including `objects/`,
+  `refs/`, `logs/`, `index`, `HEAD`, `packed-refs`, and every transient file Git
+  creates. The policy set shall be an allowlist of names; any unnamed entry is
+  mutable. Mutable files shall be `0o664` and mutable directories `0o775` so the
+  agent can read but not write Git state.
+- **REQ-GGUARD-189**: The `.git` directory shall remain root-owned with the
+  sticky bit set (mode `0o1775`) and shall carry a POSIX access ACL granting
+  `wsgit` `rwx` with mask `rwx`. `wsgit` shall thereby be able to create and
+  rename its own entries but shall not be able to unlink or rename root-owned
+  policy files, and shall not be able to remove the sticky bit. The guard shall
+  ensure this ACL on every lock pass, writing only when it differs.
+- **REQ-GGUARD-190**: The worktree shall remain agent-owned and its ownership
+  shall never be changed by the grant. The guard shall ensure a POSIX access ACL
+  on the worktree root and its entries that **preserves each entry's existing
+  owner, group and other permission bits** and adds `wsgit` `rwX` with an
+  explicit `mask::rwx`. A default ACL granting `wsgit` `rwX`, the invoking agent
+  `rwX` and an explicit `mask::rwx` shall be set **only on the worktree root and
+  the git dir**, not on every directory: a default ACL is a permanent grant and
+  every file created later inherits it. The explicit mask is required so a file
+  created with a restrictive mode does not remove `wsgit` access. The walk shall
+  prune `.git`, `.venv`, `node_modules` and `target`.
+- **REQ-GGUARD-191**: POSIX ACLs shall be read and written through the
+  `system.posix_acl_access` and `system.posix_acl_default` extended attributes.
+  The syscalls shall live in the single reviewed unsafe boundary
+  (`linux_ffi`, REQ-GGUARD-121) and shall be the **no-follow** forms
+  (`lsetxattr`, `lgetxattr`). No new crate dependency shall be introduced.
+- **REQ-GGUARD-192**: Repository discovery shall keep working under `wsgit`
+  through the existing command-scope `safe.directory` injection. For a caller
+  whose euid is `wsgit` **and** which carries the guard session marker injected
+  by the parent, the guard shall preserve the incoming `GIT_AUTHOR_*` and
+  `GIT_COMMITTER_*` values, which originate from the guard-injected parent
+  environment. A `wsgit` caller without the marker shall be treated as an
+  ordinary caller. The uid alone shall not be sufficient.
+- **REQ-GGUARD-193**: `git-ssh-wrapper` shall accept an `--origin-user <name>`
+  argument only when its own euid is `wsgit` and the guard session marker is
+  present, and shall reject it for every other caller. The argv allowlist shall
+  reject `--origin-user` arriving through a crafted URL. Provisioning shall
+  **not** grant `wsgit` read access to any private key. Authentication shall use
+  an ssh-agent socket: provisioning shall load each fleet user's key into a
+  persistent per-user ssh-agent with a root-owned socket, and shall grant
+  `wsgit` traverse access on its directory and connect access on the socket by
+  ACL. The wrapper shall not spawn its own agent and shall not read key files.
+  `SSH_AUTH_SOCK` shall be forwarded only for `fetch`, `push` and `ls-remote`
+  and stripped otherwise.
+  `UserKnownHostsFile` shall live in a **persistent** `wsgit`-owned `0o700`
+  directory under `/var/lib/workspace-guard-wsgit`; `/run/workspace-guard-wsgit`
+  shall hold per-boot ephemeral state only. The agent shall reach neither. The
+  argv and host allowlists of REQ-GGUARD-160..163 are unchanged.
+- **REQ-GGUARD-194**: Hooks shall remain root-owned `0o755` and shall execute as
+  `wsgit`. A nested guard invocation from a hook shall apply REQ-GGUARD-192.
+- **REQ-GGUARD-195**: Migration shall be idempotent and shall cover every
+  repository inside the recorded workspace root: provision the identity, set
+  the guard capabilities, remove the Git and wrapper capabilities, restrict
+  guard execute access per REQ-GGUARD-211, create the persistent and per-boot
+  state directories, grant agent-socket access, apply the worktree ACLs per
+  REQ-GGUARD-190, and re-own the git dir per REQ-GGUARD-188/189. The previous
+  delivery mode shall be recorded so rollback is possible. Migration shall never
+  descend into `.venv`, `node_modules` or `target`, and shall never modify a
+  root-deployed artifact. `WORKSPACE_ROOT` shall be resolved physically so a
+  symlinked checkout path cannot widen the walk to `/`.
+- **REQ-GGUARD-196**: Rollback shall restore the `sealed/git` file capability,
+  restore root ownership of mutable git-dir state, remove the `wsgit` ACL
+  entries, and restore the recorded delivery mode. The `wsgit` account may
+  remain provisioned.
+- **REQ-GGUARD-197**: Post-exec reconcile shall verify REQ-GGUARD-186, 188, 189
+  and 190 and shall report drift as fatal (exit 74) with the Git result
+  standing, as in REQ-GGUARD-176. It shall additionally verify that no private
+  key is readable by `wsgit`, that the persistent trust store exists and is
+  `wsgit`-owned `0o700`, and that the guard carries the REQ-GGUARD-211 execute
+  ACL.
+- **REQ-GGUARD-198**: Every failure shall be surfaced. There shall be no
+  reduced-assurance mode. A **pre-exec** ownership or ACL failure shall abort the
+  invocation with exit 3 before real Git runs; it shall not be logged and
+  ignored. A collapsed worktree ACL mask shall fail the Git write visibly, and
+  an operator repair target shall re-apply the ACLs. The repair shall never be
+  an agent capability.
+- **REQ-GGUARD-199**: Adoption shall require feasibility gates G1 through G7
+  and attack-surface gates G9 through G16 from the research document to pass in
+  a disposable QEMU guest. The host shall not change until the operator reviews
+  the evidence. Landlock shall not be a dependency; its ABI may be recorded as
+  information only.
+- **REQ-GGUARD-210**: Ownership and ACL operations on git-dir and worktree
+  entries shall never follow a symlink. The guard shall use no-follow syscalls
+  (`lchown`, `lsetxattr`, `lgetxattr`) or skip the entry. A symlink at `.git`
+  itself shall be refused with exit 3 before any ACL is written.
+- **REQ-GGUARD-211**: The guard binary shall restrict execute access by ACL to
+  the fleet principal and group, with `other::---`. Read and write shall remain
+  root-only. File capabilities are granted to any executor, so a
+  world-executable guard would let every local uid reach the Git identity.
+- **REQ-GGUARD-212**: A `.git` entry that is a regular file (submodule or linked
+  worktree gitfile) shall be locked as a root-owned `0o644` policy file. The
+  directory mode `0o1775` shall never be applied to a regular file. The real
+  gitdir shall be resolved from the gitfile and the ownership split applied
+  there.
+- **REQ-GGUARD-213**: Scope shall select the execution identity, not permission
+  to run. The guard shall grant the Git identity access only to repositories
+  inside the recorded workspace root or clones of provisioned remotes. In those
+  repositories real Git shall run as `wsgit` with the ownership split and
+  worktree ACLs. In any other repository real Git shall run as the **calling
+  uid** with an empty capability set and a cleared bounding set, and the guard
+  shall write no ACL, no ownership change and no lock. The guard shall never
+  grant access to a caller-chosen path it does not already protect.
+- **REQ-GGUARD-214**: The guard shall override `HOME` to the `wsgit` persistent
+  state directory for every non-privileged caller, applied **after** the
+  environment allowlist filter. A caller-supplied `HOME` shall not reach real
+  Git. Privileged root operators shall keep their own `HOME`.
+- **REQ-GGUARD-215**: The dangerous git-config key policy shall additionally
+  block `pager.*`, `uploadpack.packObjectsHook`, `core.worktree`,
+  `core.attributesFile`, `init.templateDir`, `core.bare`, `remote.*.url`,
+  `core.sharedRepository`, `interactive.diffFilter` and `help.htmlPath`. The
+  argv scanner shall block `--template` and `--template=` for `init` and
+  `clone`. These are root-owned policy files; changes shall go through the
+  operator yaml editor, never a hand edit.
+- **REQ-GGUARD-216**: The single shared `wsgit` identity is accepted for a
+  single-operator host. Cross-repository and cross-user confidentiality of Git
+  mutable state shall be documented as **not** a property of this design. The
+  documentation shall name per-user Git identities and per-repo groups as the
+  upgrade path if the host becomes multi-tenant.
 
 ---
 

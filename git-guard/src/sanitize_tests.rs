@@ -366,3 +366,25 @@ fn liveaudit_appends_lines() {
     let content = std::fs::read_to_string(dir.path().join(LIVEAUDIT_NAME)).expect("read");
     assert_eq!(content, "SANITIZED: one\nSANITIZED: two\n");
 }
+
+#[test]
+fn template_dir_is_blocked_for_init_and_clone() {
+    for sub in ["init", "clone"] {
+        for argv in [
+            vec!["git", sub, "--template=/tmp/evil"],
+            vec!["git", sub, "--template", "/tmp/evil"],
+            vec!["git", "-C", "/repo", sub, "--template=/tmp/evil"],
+        ] {
+            assert!(
+                matches!(
+                    template_dir_check(sub, &os(&argv)),
+                    Err(GuardError::Blocked { .. })
+                ),
+                "{argv:?} was not blocked"
+            );
+        }
+        assert!(template_dir_check(sub, &os(&["git", sub, "/tmp/target"])).is_ok());
+    }
+    // Other subcommands are unaffected: --template is not theirs to police.
+    assert!(template_dir_check("config", &os(&["git", "config", "--template=x"])).is_ok());
+}

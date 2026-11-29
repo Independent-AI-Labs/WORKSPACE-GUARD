@@ -1,0 +1,260 @@
+# lib/guard-wsgit.sh - dedicated Git execution identity provisioning
+#
+# Sourced by scripts/install-git-guard. NOT a standalone script.
+# Implements REQ-GGUARD-185/190/193/195 and SPEC-GIT-WSGIT sections 2, 4.4, 6, 8.
+# Depends on parent helpers: log_info, log_warn, log_error, _guard_capture,
+# _guard_attempt, guard_state_dir, GUARD_WSGIT_USER, GUARD_WSGIT_RUNTIME.
+
+guard_wsgit_require_acl_tools() {
+    local tool
+    for tool in /usr/bin/setfacl /usr/bin/getfacl; do
+        if [[ ! -x "$tool" ]]; then
+            log_error "wsgit provisioning requires $tool (acl package)"
+            return 1
+        fi
+    done
+}
+
+guard_provision_wsgit_identity() {
+    if [[ -z "$(_guard_try_line getent group "$GUARD_WSGIT_USER")" ]]; then
+        if ! groupadd --system "$GUARD_WSGIT_USER"; then
+            log_error "groupadd $GUARD_WSGIT_USER failed"
+            return 1
+        fi
+    fi
+    if [[ -z "$(_guard_try_line getent passwd "$GUARD_WSGIT_USER")" ]]; then
+        if ! useradd --system --gid "$GUARD_WSGIT_USER" --home-dir /var/empty \
+            --no-create-home --shell /usr/sbin/nologin "$GUARD_WSGIT_USER"; then
+            log_error "useradd $GUARD_WSGIT_USER failed"
+            return 1
+        fi
+    fi
+    local shell
+    shell="$(getent passwd "$GUARD_WSGIT_USER" | cut -d: -f7)"
+    if [[ "$shell" != "/usr/sbin/nologin" && "$shell" != "/bin/false" ]]; then
+        log_error "$GUARD_WSGIT_USER must have no login shell (got: $shell)"
+        return 1
+    fi
+    log_info "Git execution identity provisioned: $GUARD_WSGIT_USER"
+}
+
+guard_provision_wsgit_runtime() {
+    install -d -m 0700 -o "$GUARD_WSGIT_USER" -g "$GUARD_WSGIT_USER" "$GUARD_WSGIT_RUNTIME"
+    local tmpfiles=/etc/tmpfiles.d/workspace-guard-wsgit.conf
+    printf 'd %s 0700 %s %s -\n' \
+        "$GUARD_WSGIT_RUNTIME" "$GUARD_WSGIT_USER" "$GUARD_WSGIT_USER" > "$tmpfiles"
+    chown root:root "$tmpfiles"
+    chmod 0644 "$tmpfiles"
+    log_info "Git identity runtime dir: $GUARD_WSGIT_RUNTIME (0700 $GUARD_WSGIT_USER)"
+}
+
+# Persistent host-key trust. /run is tmpfs and loses contents at boot, which
+# would reset SSH pinning and re-open a TOFU window (SPEC-GIT-WSGIT 6.2, S14).
+guard_provision_wsgit_state() {
+    install -d -m 0700 -o "$GUARD_WSGIT_USER" -g "$GUARD_WSGIT_USER" "$GUARD_WSGIT_STATE"
+    log_info "Git identity state dir: $GUARD_WSGIT_STATE (0700 $GUARD_WSGIT_USER, persistent)"
+}
+
+# File capabilities are granted to any executor, so a world-executable guard
+# lets every local uid reach the Git identity. Execute is restricted to the
+# fleet login users; read and write stay root-only (REQ-GGUARD-211, S9).
+guard_restrict_guard_exec() {
+    local target=/usr/bin/git spec="" name
+    if [[ ! -f "$target" ]]; then
+        log_error "guard binary missing: $target"
+        return 1
+    fi
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        spec+="u:${name}:--x,"
+    done < <(awk -F: '$3>=1000 && $3<65534 && $7 ~ /\/(bash|sh|zsh|fish)$/{print $1}' /etc/passwd)
+    if [[ -z "$spec" ]]; then
+        log_error "no fleet login user resolved; cannot restrict guard execute access"
+        return 1
+    fi
+    if ! setfacl -m "${spec}g::--x,m::--x,o::---" "$target"; then
+        log_error "setfacl on $target failed"
+        return 1
+    fi
+    log_info "Guard execute access restricted to fleet login users"
+}
+
+# The sealed tree stays root-only. The Git identity gets execute-only access
+# through an ACL so it can exec real Git but cannot read or replace it, and
+# no other unprivileged uid can reach it.
+guard_grant_wsgit_sealed_exec() {
+    local sealed_dir sealed_git
+    sealed_dir="$GUARD_SEALED_DIR"
+    sealed_git="$sealed_dir/git"
+    if [[ ! -d "$sealed_dir" || ! -f "$sealed_git" ]]; then
+        log_error "sealed Git tree missing; cannot grant $GUARD_WSGIT_USER exec access"
+        return 1
+    fi
+    if ! setfacl -m "u:${GUARD_WSGIT_USER}:--x" "$sealed_dir"; then
+        log_error "setfacl on $sealed_dir failed"
+        return 1
+    fi
+    if ! setfacl -m "u:${GUARD_WSGIT_USER}:--x" "$sealed_git"; then
+        log_error "setfacl on $sealed_git failed"
+        return 1
+    fi
+    log_info "Granted $GUARD_WSGIT_USER execute-only access to sealed Git"
+}
+
+# The Git identity holds no capability and no private-key ACL. It authenticates
+# through a provisioned per-user ssh-agent socket: root loads the key once, and
+# wsgit gets connect access to the socket only. Key material never becomes
+# wsgit-readable (REQ-GGUARD-193, SPEC-GIT-WSGIT 6.1, S6).
+guard_provision_wsgit_agents() {
+    local key_root user_dir unit_src unit_dst script_src script_dst
+    key_root="$(guard_state_dir)/ssh-keys"
+    if [[ ! -d "$key_root" ]]; then
+        log_warn "no provisioned SSH keys at $key_root; skipping agent provisioning"
+        return 0
+    fi
+    script_src="${_guard_dir}/scripts/lib/guard-ssh-agent.sh"
+    script_dst=/usr/lib/workspace-guard/guard-ssh-agent
+    if [[ ! -f "$script_src" ]]; then
+        log_error "agent helper missing: $script_src"
+        return 1
+    fi
+    install -m 0755 -o root -g root "$script_src" "$script_dst"
+
+    unit_dst=/etc/systemd/system/workspace-guard-ssh-agent@.service
+    cat > "$unit_dst" <<'UNIT'
+[Unit]
+Description=WORKSPACE-GUARD provisioned ssh-agent for %i
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/workspace-guard/guard-ssh-agent %i
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    chown root:root "$unit_dst"
+    chmod 0644 "$unit_dst"
+    systemctl daemon-reload
+
+    for user_dir in "$key_root"/*; do
+        [[ -d "$user_dir" ]] || continue
+        local name="${user_dir##*/}"
+        if [[ ! -f "$user_dir/id_ed25519" ]]; then
+            continue
+        fi
+        # The public key is not secret; ssh reads it to select the identity.
+        if [[ -f "$user_dir/id_ed25519.pub" ]]; then
+            chmod 0644 "$user_dir/id_ed25519.pub"
+        fi
+        if ! systemctl enable --now "workspace-guard-ssh-agent@${name}.service"; then
+            log_error "cannot start provisioned agent for $name"
+            return 1
+        fi
+    done
+    log_info "Provisioned per-user ssh-agents; $GUARD_WSGIT_USER has connect access only"
+}
+
+# Worktree ACLs: the agent owns the tree, the Git identity reads and writes it.
+# The explicit mask is required so a restrictive create mode does not remove
+# access (research F8). Idempotent. Ownership is never changed.
+#
+# Default ACLs go on the repository root ONLY. A default ACL is a permanent
+# grant: every file created later in that directory inherits wsgit access,
+# including secrets written after Git exits (SPEC-GIT-WSGIT 4.4, S8).
+# Gitignored build/dependency trees and the root-owned .git policy tree are
+# excluded: Git does not need them, and .git is handled by the ownership split.
+guard_migrate_worktree_acls() {
+    local repo="$1"
+    if [[ ! -d "$repo" ]]; then
+        log_error "worktree ACL migration: not a directory: $repo"
+        return 1
+    fi
+    local -a paths=()
+    local entry
+    while IFS= read -r entry; do
+        paths+=("$entry")
+    done < <(find "$repo" \
+        \( -name .git -o -name .venv -o -name node_modules -o -name target \) -prune \
+        -o -print)
+    local spec="u:${GUARD_WSGIT_USER}:rwX,m::rwX"
+    local i total=${#paths[@]}
+    for ((i = 0; i < total; i += 400)); do
+        if ! setfacl -m "$spec" "${paths[@]:i:400}"; then
+            log_error "worktree access ACL failed: $repo"
+            return 1
+        fi
+    done
+    if ! setfacl -d -m "$spec" "$repo"; then
+        log_error "worktree default ACL failed: $repo"
+        return 1
+    fi
+    log_info "Worktree ACLs applied: $repo (${#paths[@]} entries)"
+}
+
+guard_migrate_workspace_worktrees() {
+    local root="${WORKSPACE_ROOT:?WORKSPACE_ROOT must name the workspace root}"
+    local gitdir repo count=0
+    while IFS= read -r gitdir; do
+        repo="$(dirname "$gitdir")"
+        guard_migrate_worktree_acls "$repo" || return 1
+        count=$((count + 1))
+    done < <(find "$root" -maxdepth 4 -name .git -not -path '*/node_modules/*' -print)
+    log_info "Worktree ACL migration covered $count repository/repositories"
+}
+
+guard_wsgit_drift_reasons() {
+    local -a reasons=()
+    local entry shell mode owner acl
+    if ! entry="$(getent passwd "$GUARD_WSGIT_USER")"; then
+        reasons+=("$GUARD_WSGIT_USER identity missing; run sudo make deploy-guard")
+        printf '%s\n' "${reasons[@]}"
+        return 0
+    fi
+    shell="${entry##*:}"
+    if [[ "$shell" != "/usr/sbin/nologin" && "$shell" != "/bin/false" ]]; then
+        reasons+=("$GUARD_WSGIT_USER has a login shell ($shell)")
+    fi
+    if [[ ! -d "$GUARD_WSGIT_RUNTIME" ]]; then
+        reasons+=("$GUARD_WSGIT_RUNTIME missing")
+    else
+        mode="$(stat -c '%a' "$GUARD_WSGIT_RUNTIME")"
+        owner="$(stat -c '%U:%G' "$GUARD_WSGIT_RUNTIME")"
+        if [[ "$mode" != "700" || "$owner" != "$GUARD_WSGIT_USER:$GUARD_WSGIT_USER" ]]; then
+            reasons+=("$GUARD_WSGIT_RUNTIME wrong mode/owner (expected 700 $GUARD_WSGIT_USER:$GUARD_WSGIT_USER, got $mode $owner)")
+        fi
+    fi
+    if [[ ! -d "$GUARD_WSGIT_STATE" ]]; then
+        reasons+=("$GUARD_WSGIT_STATE missing; host-key trust would not survive reboot")
+    else
+        mode="$(stat -c '%a' "$GUARD_WSGIT_STATE")"
+        owner="$(stat -c '%U:%G' "$GUARD_WSGIT_STATE")"
+        if [[ "$mode" != "700" || "$owner" != "$GUARD_WSGIT_USER:$GUARD_WSGIT_USER" ]]; then
+            reasons+=("$GUARD_WSGIT_STATE wrong mode/owner (expected 700 $GUARD_WSGIT_USER:$GUARD_WSGIT_USER, got $mode $owner)")
+        fi
+    fi
+    if [[ -x /usr/bin/getfacl ]]; then
+        acl="$(getfacl -p -c "$GUARD_SEALED_DIR/git" 2>&1)"
+        if [[ "$acl" != *"user:$GUARD_WSGIT_USER:--x"* ]]; then
+            reasons+=("sealed/git does not grant $GUARD_WSGIT_USER execute-only access")
+        fi
+        acl="$(getfacl -p -c /usr/bin/git 2>&1)"
+        if [[ "$acl" != *"other::---"* ]]; then
+            reasons+=("/usr/bin/git is world-executable; any local uid can reach $GUARD_WSGIT_USER")
+        fi
+        local key_root key
+        key_root="$(guard_state_dir)/ssh-keys"
+        if [[ -d "$key_root" ]]; then
+            for key in "$key_root"/*/id_ed25519; do
+                [[ -f "$key" ]] || continue
+                acl="$(getfacl -p -c "$key" 2>&1)"
+                if [[ "$acl" == *"user:$GUARD_WSGIT_USER:"* ]]; then
+                    reasons+=("$key grants $GUARD_WSGIT_USER access; key ACLs are withdrawn")
+                fi
+            done
+        fi
+    fi
+    printf '%s\n' "${reasons[@]}"
+}

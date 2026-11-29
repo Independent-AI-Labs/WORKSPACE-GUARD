@@ -81,12 +81,20 @@ pub(crate) fn collect_sudo_gated_env_warnings(privileged: bool) -> Vec<String> {
 /// Caller-supplied guard-owned names are discarded before the one
 /// canonical guard value is injected (REQ-GGUARD-070).
 pub(crate) fn should_drop_child_env(key: &str, privileged: bool) -> bool {
+    // REQ-GGUARD-192: a caller that already runs as the Git identity is a
+    // nested guard invocation from a hook. Its GIT_AUTHOR_*/GIT_COMMITTER_*
+    // values originate from the guard-injected parent environment, so they
+    // are preserved. The uid is the gate; an agent cannot become wsgit.
+    let keep_nested_identity = !privileged
+        && crate::wsgit::is_wsgit_caller()
+        && crate::SUDO_GATED_IDENTITY_ENV_VARS.contains(&key);
     key == crate::SESSION_ENV
         || crate::BLOCKED_BYPASS_VARS.contains(&key)
         || CHILD_EXEC_CHANNELS.contains(&key)
         || key.starts_with("GIT_CONFIG_KEY_")
         || key.starts_with("GIT_CONFIG_VALUE_")
         || (!privileged
+            && !keep_nested_identity
             && (crate::SUDO_GATED_IDENTITY_ENV_VARS.contains(&key)
                 || crate::SUDO_GATED_EDITOR_ENV_VARS.contains(&key)))
 }

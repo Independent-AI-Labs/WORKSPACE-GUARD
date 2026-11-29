@@ -4,8 +4,11 @@
 # Depends on parent globals: _guard_dir, divert_is_active.
 # host-exec helpers: guard-host-exec.sh (sourced after this file).
 
-GUARD_WORKLOAD_FILE_CAP_STRING='cap_setpcap,cap_chown,cap_dac_override,cap_fowner=ep'
-GUARD_GIT_SSH_WRAPPER_CAP_STRING='cap_dac_override=ep'
+GUARD_WORKLOAD_FILE_CAP_STRING='cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep'
+GUARD_GIT_SSH_WRAPPER_CAP_STRING=''
+GUARD_WSGIT_USER='wsgit'
+GUARD_WSGIT_RUNTIME='/run/workspace-guard-wsgit'
+GUARD_WSGIT_STATE='/var/lib/workspace-guard-wsgit'
 
 _guard_state_dir() {
     printf '%s\n' "${WORKSPACE_GUARD_STATE_DIR:-/usr/lib/workspace-guard}"
@@ -224,15 +227,12 @@ guard_git_ssh_wrapper_cap_actual() {
 }
 
 guard_git_ssh_wrapper_has_required_cap() {
-    local actual norm_actual norm_expected
+    local actual
     if [[ ! -x /usr/sbin/getcap ]]; then
         return 1
     fi
     actual="$(guard_git_ssh_wrapper_cap_actual)"
-    [[ -n "$actual" ]] || return 1
-    norm_actual="$(guard_file_cap_normalize "$actual")" || return 1
-    norm_expected="$(guard_file_cap_normalize "$GUARD_GIT_SSH_WRAPPER_CAP_STRING")" || return 1
-    [[ "$norm_actual" == "$norm_expected" ]]
+    [[ -z "$actual" ]]
 }
 
 # Emit host-exec aux-artifact drift reasons (wrapper, identity). Empty = healthy.
@@ -258,7 +258,7 @@ guard_host_exec_aux_drift_reasons() {
         local _gc
         _gc="$(_guard_capture_line guard_git_ssh_wrapper_cap_actual)"
         if ! guard_git_ssh_wrapper_has_required_cap; then
-            reasons+=("git-ssh-wrapper requires ${GUARD_GIT_SSH_WRAPPER_CAP_STRING} (got: ${_gc:-none})")
+            reasons+=("git-ssh-wrapper must carry no file capability (got: ${_gc:-none})")
         fi
     fi
 
@@ -340,13 +340,13 @@ guard_install_drift_reasons() {
     local gmode gowner
     gmode="$(_guard_capture stat -c '%a' /usr/lib/workspace-guard/sealed/git)"
     gowner="$(_guard_capture stat -c '%U:%G' /usr/lib/workspace-guard/sealed/git)"
-    if [[ "$gmode" != "700" || "$gowner" != "root:root" ]]; then
-        reasons+=("/usr/lib/workspace-guard/sealed/git wrong permissions (expected 0700 root:root, got ${gmode} ${gowner})")
+    if [[ "$gmode" != "710" || "$gowner" != "root:root" ]]; then
+        reasons+=("/usr/lib/workspace-guard/sealed/git wrong permissions (expected 0710 root:root with a wsgit execute-only ACL, got ${gmode} ${gowner})")
     fi
     local sealed_git_caps
     sealed_git_caps="$(_guard_capture getcap /usr/lib/workspace-guard/sealed/git)"
-    if [[ "$sealed_git_caps" != *"cap_dac_override=ep"* ]]; then
-        reasons+=("/usr/lib/workspace-guard/sealed/git missing cap_dac_override=ep (got '${sealed_git_caps:-none}')")
+    if [[ -n "$sealed_git_caps" ]]; then
+        reasons+=("/usr/lib/workspace-guard/sealed/git must carry no file capability (got '${sealed_git_caps}')")
     fi
 
     if [[ ! -x /usr/bin/git ]]; then
@@ -358,8 +358,8 @@ guard_install_drift_reasons() {
         if [[ "$guard_owner" != "root:root" ]]; then
             reasons+=("/usr/bin/git wrong owner (expected root:root, got $guard_owner)")
         fi
-        if [[ "$guard_mode" != "755" ]]; then
-            reasons+=("/usr/bin/git wrong mode (expected 0755, got $guard_mode)")
+        if [[ "$guard_mode" != "710" ]]; then
+            reasons+=("/usr/bin/git wrong mode (expected 0710 with the execute ACL, got $guard_mode)")
         fi
         if [[ -n "$ref_bin" && -f "$ref_bin" ]]; then
             local installed_hash ref_hash

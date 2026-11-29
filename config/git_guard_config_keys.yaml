@@ -89,6 +89,16 @@ dangerous:
   - format.signoff
   - sendemail.smtpserver
   - help.autocorrect
+  - pager.*
+  - uploadpack.packobjectshook
+  - core.worktree
+  - core.attributesfile
+  - init.templatedir
+  - core.bare
+  - remote.*.url
+  - core.sharedrepository
+  - interactive.difffilter
+  - help.htmlpath
 
 sudo_gated:
   - core.editor

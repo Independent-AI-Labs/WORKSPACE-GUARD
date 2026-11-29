@@ -13,7 +13,7 @@ _SCRIPT_DIR="$(cd "$(dirname "$_SELF")" && pwd)"
 # shellcheck source=scripts/podman/lib/host-provision-e2e.sh
 source "$_SCRIPT_DIR/lib/host-provision-e2e.sh" || exit 1
 
-_CI_ROOT="${CI_ROOT:-/projects/WORKSPACE-CI}"
+_CI_ROOT="${CI_ROOT:-/opt/workspace-ci}"
 _GUARD_ROOT="${GUARD_ROOT:-$(hp_e2e_guard_root)}"
 
 if [[ ! -f "$_GUARD_ROOT/scripts/install-git-guard" ]]; then
@@ -68,7 +68,7 @@ fi
 
 _raw="$(getcap /usr/bin/git)"
 _line="${_raw%%$'\n'*}"
-for _cap in cap_chown cap_dac_override cap_fowner cap_setpcap; do
+for _cap in cap_chown cap_dac_override cap_fowner cap_setpcap cap_setuid cap_setgid; do
     if [[ "$_line" != *"$_cap"* ]]; then
         echo "ERROR: /usr/bin/git missing $_cap (got '${_line:-none}')" >&2
         exit 1
@@ -119,20 +119,61 @@ echo "PASS: no pam_cap artifacts in capability.conf"
 
 _orig_mode="$(stat -c '%a' /usr/lib/workspace-guard/sealed/git)"
 _orig_owner="$(stat -c '%U:%G' /usr/lib/workspace-guard/sealed/git)"
-if [[ "$_orig_mode" != "700" || "$_orig_owner" != "root:root" ]]; then
-    echo "ERROR: sealed/git permissions wrong: $_orig_mode $_orig_owner" >&2
+if [[ "$_orig_mode" != "710" || "$_orig_owner" != "root:root" ]]; then
+    echo "ERROR: sealed/git permissions wrong: $_orig_mode $_orig_owner (expected 710 root:root)" >&2
     exit 1
 fi
-echo "PASS: sealed/git is 0700 root:root"
+echo "PASS: sealed/git is 0710 root:root"
 
 _sealed_git_caps="$(getcap /usr/lib/workspace-guard/sealed/git)"
-if [[ "$_sealed_git_caps" != *"cap_dac_override=ep"* ]]; then
-    echo "ERROR: sealed/git missing CAP_DAC_OVERRIDE (got '${_sealed_git_caps:-none}')" >&2
+if [[ -n "$_sealed_git_caps" ]]; then
+    echo "ERROR: sealed/git must carry no file capability (got '$_sealed_git_caps')" >&2
     exit 1
 fi
-echo "PASS: sealed/git carries CAP_DAC_OVERRIDE"
+echo "PASS: sealed/git carries no file capability"
+
+echo "==> Tier 3: dedicated Git execution identity (REQ-GGUARD-185..199)..."
+_wsgit_entry="$(getent passwd wsgit)"
+if [[ -z "$_wsgit_entry" ]]; then
+    echo "ERROR: wsgit identity not provisioned" >&2
+    exit 1
+fi
+_wsgit_shell="${_wsgit_entry##*:}"
+if [[ "$_wsgit_shell" != "/usr/sbin/nologin" && "$_wsgit_shell" != "/bin/false" ]]; then
+    echo "ERROR: wsgit must have no login shell (got '$_wsgit_shell')" >&2
+    exit 1
+fi
+echo "PASS: wsgit identity provisioned with no login shell"
+
+if [[ ! -d /run/workspace-guard-wsgit ]]; then
+    echo "ERROR: /run/workspace-guard-wsgit missing" >&2
+    exit 1
+fi
+_rt_mode="$(stat -c '%a' /run/workspace-guard-wsgit)"
+_rt_owner="$(stat -c '%U:%G' /run/workspace-guard-wsgit)"
+if [[ "$_rt_mode" != "700" || "$_rt_owner" != "wsgit:wsgit" ]]; then
+    echo "ERROR: wsgit runtime dir wrong: $_rt_mode $_rt_owner" >&2
+    exit 1
+fi
+echo "PASS: wsgit runtime dir is 0700 wsgit:wsgit"
+
+_sealed_acl="$(getfacl -p -c /usr/lib/workspace-guard/sealed/git 2>&1)"
+if [[ "$_sealed_acl" != *"user:wsgit:--x"* ]]; then
+    echo "ERROR: sealed/git does not grant wsgit execute-only access" >&2
+    exit 1
+fi
+echo "PASS: sealed/git grants wsgit execute-only access"
+
+_wrapper_caps="$(getcap "$WORKSPACE_GUARD_STATE_DIR/git-ssh-wrapper")"
+if [[ -n "$_wrapper_caps" ]]; then
+    echo "ERROR: git-ssh-wrapper must carry no file capability (got '$_wrapper_caps')" >&2
+    exit 1
+fi
+echo "PASS: git-ssh-wrapper carries no file capability"
 
 echo "==> Tier 3: sanity check tests as $HP_E2E_AGENT_USER (runuser)..."
+# Out-of-scope scratch repos run real Git as the calling uid with no capability
+# and no grant (REQ-GGUARD-213), so /tmp fixtures stay out of the CI contract.
 tmpdir="$(mktemp -d)"
 chmod 755 "$tmpdir"
 cd "$tmpdir"
@@ -275,8 +316,30 @@ cd "$_GUARD_ROOT"
 echo "==> Tier 3: policy-matrix E2E..."
 bash scripts/podman/e2e-policy-matrix.sh
 
+echo "==> Tier 3: Git identity attack-surface gates (SPEC-GIT-WSGIT 13)..."
+bash scripts/podman/e2e-wsgit-surfaces.sh
+
+# Optional caller-supplied probe, run while the guard is still installed.
+# The claim matrix lives outside the repo (60ad9d7) and needs the live guard;
+# after the uninstall below there is nothing left to measure. Its body carries
+# the shell-guard probe text by design, so it is staged into the root-owned
+# trusted tier exactly as guard-root-exec does, rather than scanned as untrusted.
+if [[ -n "${GUARD_E2E_PRE_UNINSTALL_SCRIPT:-}" ]]; then
+    if [[ ! -r "$GUARD_E2E_PRE_UNINSTALL_SCRIPT" ]]; then
+        echo "ERROR: GUARD_E2E_PRE_UNINSTALL_SCRIPT unreadable: $GUARD_E2E_PRE_UNINSTALL_SCRIPT" >&2
+        exit 1
+    fi
+    _probe_stage=/var/lib/workspace-guard/scripts
+    install -d -m 0700 -o root -g root "$_probe_stage"
+    _probe_staged="$_probe_stage/$(basename "$GUARD_E2E_PRE_UNINSTALL_SCRIPT")"
+    install -m 0700 -o root -g root "$GUARD_E2E_PRE_UNINSTALL_SCRIPT" "$_probe_staged"
+    echo "==> Tier 3: caller probe $(basename "$_probe_staged")..."
+    "$_probe_staged"
+    rm -f "$_probe_staged"
+fi
+
 echo "==> Tier 3: uninstalling guard..."
-CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" bash "$_GUARD_ROOT/scripts/install-git-guard" uninstall
+CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" bash "$_GUARD_ROOT/scripts/guard-root-exec" "$_GUARD_ROOT/scripts/install-git-guard" uninstall
 
 hp_e2e_cleanup
 echo "==> Tier 3 complete"

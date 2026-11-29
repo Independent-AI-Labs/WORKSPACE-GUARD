@@ -190,7 +190,7 @@ done
 The installation creates the non-agent-writable audit directory:
 
 ```bash
-install -d -o root -g root -m 0750 /var/log/workspace-guard
+install -d -o root -g root -m 0750 /var/lib/workspace-guard/audit
 ```
 
 Guards append only to verified root-owned per-UID files within this directory

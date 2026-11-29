@@ -94,7 +94,7 @@ _host_exec_lib() {
     [ "$status" -eq 0 ]
 }
 
-@test "guard-host-exec: file cap string is four-cap ep set" {
+@test "guard-host-exec: file cap string is the six-cap wsgit ep set" {
     local ci_root
     ci_root="${CI_ROOT:-/opt/workspace-ci}"
     run bash -c "
@@ -102,5 +102,5 @@ _host_exec_lib() {
         guard_workload_file_cap_string
     "
     [ "$status" -eq 0 ]
-    [ "$output" = "cap_setpcap,cap_chown,cap_dac_override,cap_fowner=ep" ]
+    [ "$output" = "cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep" ]
 }

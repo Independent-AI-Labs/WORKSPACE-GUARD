@@ -100,6 +100,20 @@ Status legend: VERIFIED (reproduced in guest), UNVERIFIED (code review only).
 - Guest `/var/log/workspace-guard` is `drwxrwxrwt root:root` (1777, world-writable), so any user can plant files there.
 - Fix direction: an append-only, root-owned sink (`chattr +a`, journald, or a root writer).
   Fail closed on write errors. Fix the directory mode and the README.
+- **RESOLVED 2026-11-28.** `src/shell_guard/audit_sink.rs` implements the
+  REQ-SHG-500 contract: sink `/var/lib/workspace-guard/audit/shell-<real-uid>.log`,
+  parent-chain verified `root:root` non-group/other-writable, directory exact
+  `0750`, file opened `openat` under the verified directory fd with
+  `O_NOFOLLOW|O_APPEND|O_CREAT`, regular-file and `root:root` exact `0600`
+  verification, `flock` exclusive, `fsync`, lock release and close on drop. `audit()`
+  emits the canonical `v=1` percent-encoded record and surfaces any failure to
+  stderr and `/dev/tty`; the block still holds. `LOG_DIR`/`LOG_FILE_NAME` and
+  the `current` filename are gone. All operations use safe `rustix` wrappers, so
+  the crate's `#![forbid(unsafe_code)]` is preserved.
+- The sink is deliberately not under `/var/log`: that directory is
+  `root:syslog 0775` on Debian/Ubuntu, so it is group-writable and can never
+  satisfy the parent-chain rule. REQ-SHG-500 and SPEC-SHELL-GUARD §10.2 were
+  amended to name the new root accordingly.
 
 ### MEDIUM
 
@@ -129,6 +143,43 @@ Status legend: VERIFIED (reproduced in guest), UNVERIFIED (code review only).
 **HG-14: Stale artifacts. VERIFIED (host).**
 - `target/` is root-owned, and `target/agent/release/` holds Sep-Oct binaries.
 - `scripts/qemu/` is an empty untracked directory.
+
+**HG-15: The Git guard never writes the REQ-GGUARD-090 authoritative audit sink. VERIFIED (code path, 2026-11-28).**
+- REQ-GGUARD-090 (`docs/requirements/REQ-GIT-GUARD.md:742`) requires one
+  authoritative append only to `/var/log/workspace-guard/git-<real-uid>.log`,
+  under a trusted parent-chain directory fd verified `root:root` mode `0750`,
+  to a no-follow regular `root:root` mode `0600` file, locked, synced, verified,
+  and never under a user-writable directory.
+- `git-guard/src/log.rs` writes all five sites (`block` 61, `warn` 114,
+  `audit_sanitize` 165, `audit_allowed` 211, `audit_exempt` 242) to
+  `Path::new(&home).join(LOG_FILE)`.
+- `LOG_FILE` is emitted by `build.rs:448` from `config/shared_paths.yaml:18`,
+  whose value is `.workspace-guard.log`, documented there as "per-user
+  block/warn log filename (joined onto $HOME)".
+- `get_user_home` (`log.rs:260`) resolves through passwd, so the uid is trusted;
+  the **sink location** is still the user's home directory.
+- There is no occurrence of `var/log/workspace-guard` anywhere in
+  `git-guard/src`, and no `git-<uid>` filename construction anywhere in the
+  repository. Only the shell guard (`src/shell_guard/main.rs:22`) and the
+  binary guard (`src/binary_guard/main.rs:318`) reference that directory.
+- Impact: Git guard audit evidence, including the mandatory `sanitize`,
+  `allow` and `exempt` records, lands in an agent-writable file. The agent can
+  delete, truncate, or forge it. There is no lock, no sync, no parent-chain
+  verification and no mode enforcement. This is the same class as HG-08, but
+  for the Git guard, and it defeats the evidence-mandatory fail-closed contract
+  of REQ-GGUARD-045: a "successful" append to a forgeable file is not evidence.
+- Not fixed. Requires the verified root-owned sink, per-uid naming, locking and
+  sync shared with the HG-08 / REQ-SHG-500 remediation.
+- **RESOLVED 2026-11-28.** `git-guard/src/audit_sink.rs` implements the
+  REQ-GGUARD-090 contract at `/var/lib/workspace-guard/audit/git-<real-uid>.log`.
+  All five `log.rs` sites (`block`, `warn`, `audit_sanitize`, `audit_allowed`,
+  `audit_exempt`) now append there; `get_user_home` and the `LOG_FILE` home sink
+  are removed. The only unsafe step is adopting the `openat` descriptor, which
+  lives in the reviewed boundary module `linux_ffi::adopt_fd`, so
+  `check-unsafe-boundary.sh` still passes with no new carrier.
+- REQ-GGUARD-090, REQ-GGUARD-080/084 and SPEC-GIT-GUARD §7.2 were amended to
+  name the new root, because `/var/log` is `root:syslog 0775` on Debian/Ubuntu
+  and cannot satisfy the parent-chain rule.
 
 ## E2E infra findings (root repo; recorded here, no root-repo edits yet)
 
@@ -171,11 +222,15 @@ Selected model:
 9. `--no-index` and `--output` are denied. Path arguments outside the worktree are denied.
 10. No behaviour change to the host until the QEMU acceptance gates pass.
 
-Implementation note: the first remediation uses a file capability on
-`sealed/git` instead of a dedicated uid. This removes Ambient inheritance and
-keeps the full root-owned `.git` lock, with far less worktree churn. It leaves
-`CAP_DAC_OVERRIDE` in the real-Git process itself. The dedicated-uid design is
-still the target for Gate 1 if that residual is unacceptable.
+Implementation note (superseded 2026-11-28): the first remediation used a file
+capability on `sealed/git` instead of a dedicated uid. That removed Ambient
+inheritance but left `CAP_DAC_OVERRIDE` in the real-Git process itself, so the
+ownership-only `.git` lock was still bypassable (F10). The dedicated-uid design
+is now adopted as **B1** in
+[ADR-0001](decisions/ADR-0001-git-execution-identity.md), designed in
+[SPEC-GIT-WSGIT](specifications/SPEC-GIT-WSGIT.md), with requirements
+REQ-GGUARD-185..216. The file-capability model remains the shipping baseline
+until the acceptance gates pass.
 
 ## Remediation plan (Phase II)
 
@@ -385,12 +440,138 @@ Remaining:
 
 ## Open items
 
-- Decide HG-01 Gate 1: keep the file-capability model, or move real Git to a
-  dedicated uid with an empty bounding set.
-- Validate the worktree-access mechanism for `wsgit` in QEMU.
+- HG-01 Gate 1 is decided: B1, dedicated `wsgit` uid (ADR-0001). Adoption is
+  blocked on the attack-surface controls below, not on the architecture choice.
+- Close S1..S4 (escalation class): DONE, proven by G9, G10, G11, G11b.
+- Implement the three operator decisions: DONE. Single-operator isolation
+  documented, agent-socket-only SSH, persistent `/var/lib` host-key trust store.
+- Build the persistent per-user ssh-agent service required by agent-socket-only
+  SSH: DONE. `scripts/lib/guard-ssh-agent.sh` plus the
+  `workspace-guard-ssh-agent@.service` template. An uncapped `wsgit` wrapper
+  cannot read root-owned `0600` keys, so the wrapper-spawned-agent flow in
+  SPEC-GIT-IDENTITY 5.2 no longer works. Agent-socket fetch/push is not yet
+  probed (G12/S7); there is no key-read substitute.
+- Add the ten missing dangerous config keys and block `init --template`:
+  DONE. The operator applied the secure yaml editor on 2026-11-28 (ten patterns
+  into the root-owned immutable key policy, `acl` declared in root-owned
+  `config/system-deps.yaml`). The argv `--template` block is implemented in
+  `sanitize::template_dir_check`. G16 passes in the guest.
+- Diagnose S16: RESOLVED, see the gate results below.
+- Probe S17 (display vars) and S18 (`--origin-user` via crafted URL). STILL OPEN.
+- Probe G14 (nested marker): the negative branch is unit-tested; the positive
+  branch is not separately assertable (no `env::set_var` in tests, and `wsgit`
+  cannot exec the guard, see G13). Recorded as a gap in SPEC-GIT-WSGIT 15.2.
+- Probe G15 reboot persistence. STILL OPEN.
 - Review `block.rs`, `args*.rs`, `sanitize.rs`, `gitdir.rs`, `ci_integrity.rs`,
   `git_ssh.rs`, yaml-edit, binary lock.
-- Verify `git-ssh-wrapper` (`cap_dac_override=ep`) with the same probes.
-- Complete HG-08 to REQ-SHG-500 (per-uid log, locking, sync).
+- HG-08 and HG-15 are resolved in code; the host still runs the old sink until
+  the operator redeploys. REQ-SHG-501 argv-boundary evidence is still outstanding:
+  `report.rs` redacts `NAME=value` to `=...` and truncates overlong text before
+  `audit()` sees it, so the audit record inherits redacted, space-joined display
+  strings rather than reversible per-argument fields.
 - Run `make test-shell` in a guest that has Podman.
 - Operator-only: remove stale HG-14 host artifacts; redeploy the host.
+- Operator-only: declare the `acl` package in the root-owned
+  `config/system-deps.yaml`. The QEMU guest is offline and currently receives
+  the acl tools as a staged test fixture.
+
+## Attack surface review 2026-11-28
+
+The first working `wsgit` implementation was reviewed against its own code. It
+provisions correctly in QEMU (`host-exec guard: HEALTHY`, guard six caps,
+`sealed/git` `0710` root:root with a `wsgit` execute-only ACL and no file
+capability, wrapper uncapped, identity and runtime dir correct) and cargo gates
+pass in both feature modes. Functional Git as the agent still fails on
+agent-private paths.
+
+Eighteen surfaces are registered as S1..S18 in
+[SPEC-GIT-WSGIT](specifications/SPEC-GIT-WSGIT.md) section 13, with requirements
+REQ-GGUARD-210..216 and gates G9..G16.
+
+Escalation class, must close before ship:
+
+| ID | Surface | Evidence |
+|----|---------|----------|
+| S1 | `chown` follows a symlink in a git-dir entry, so a planted `.git/x -> /etc/shadow` chowns the target to `wsgit` | `gitown.rs` symlink branch |
+| S2 | `setxattr` follows a `.git` symlink, writing an ACL on its target | `gitacl.rs` + `linux_ffi.rs` |
+| S3 | `.git` gitfile receives directory mode `0o1775` | `gitown.rs::own_root_dir` has no `is_dir` branch |
+| S4 | The ownership grant runs before `lock_in_scope`, so `git init <path>` ACLs a caller-chosen directory | `gitdir.rs::lock` |
+
+Confinement, policy and regression classes are S5..S18. Two are accepted and
+documented rather than gated: the shared uid (S5) and default-ACL inheritance
+(S8). One is already neutralised by the existing environment allowlist: loader
+injection.
+
+Comparison with the baseline being hardened: the baseline gave every Git run
+`CAP_DAC_OVERRIDE`, i.e. root-equivalent file access, plus the HG-01 hook-planting
+path to root code execution. The new design's ceiling is `wsgit` with no
+capability, and S1/S2 grant less than the baseline already granted
+unconditionally. The design is therefore strictly narrower. Two properties do
+regress and are fixed by the operator decisions: host-key persistence (tmpfs) and
+per-user separation of Git state and SSH trust.
+
+Status: documentation updated end-to-end (research, ADR, spec, requirements,
+this audit). Code controls for S1..S4 and the three operator decisions are
+implemented and proven in a disposable QEMU guest.
+
+## Attack surface gate results 2026-11-28
+
+`make test-vm-guard`, 12 vCPU / 12g guest, exit 0, `1 passed in 200.39s`,
+"Tier 3 complete" and "QEMU guest E2E complete". Cargo gates green in both
+feature modes. Probe: `scripts/podman/e2e-wsgit-surfaces.sh`.
+
+| Gate | Result |
+|------|--------|
+| G9 (S1, S2) | PASS: symlink canary owner, mode and ACL unchanged |
+| G10 (S3) | PASS: gitfile `0644 root:root`, real gitdir split `1775 root:root` |
+| G11 (S4) | PASS: out-of-scope repo untouched, no `wsgit` ACL |
+| G11b (S4) | PASS: caller-chosen `init` target outside the workspace not granted |
+| G13 (S9) | PASS: non-fleet uid cannot execute the guard |
+| S15 | PASS: caller-set `HOME` overridden for the Git identity |
+| S14 | PASS: trust store `0700 wsgit:wsgit`. Full restart cycle not simulated |
+| G15 (S14) | PASS: trust store on ext2/ext3 under `/var/lib`, wsgit-writable |
+| S13 | CODE-VERIFIED: `gitdir::lock` returns `GuardUnavailable` on any ownership drift and real Git is not run; `exit_class` maps that to 3 (unit-tested). No guest probe forces a grant failure |
+| S6 | PASS: no provisioned private key grants `wsgit` access |
+| G12 (S6, S7) | PASS: socket forwarded, ssh invoked, key unreadable. Probed against the allowed destination; no allowlist entry added or weakened. See SPEC-GIT-WSGIT 15.3 |
+| S18 | PASS: wrapper requires uid **and** session marker; unit test + G12 guest probe |
+| S7 restriction | PASS: unit test, socket forwarded only for fetch/push/ls-remote |
+| S12 | PASS: `init --template` blocked in both spellings (guest probe) |
+| S17 | PASS: unit test, display vars only reach GUI subcommands |
+| Loader injection | PASS: unit test, LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT/PATH/XDG_CONFIG_HOME never reach real Git |
+| G14 (S10) | PARTIAL: unit test negative branch only; see below |
+| G15 restart | NOT PROBED: full restart cycle not simulated |
+| G16 (S11) | PASS: all ten config keys refused by name |
+
+S16 is resolved: `fatal: cannot exec 'maintenance': Operation not permitted` no
+longer occurs. It was a consequence of `wsgit` running in out-of-scope scratch
+directories, which the scope-selects-identity correction removed.
+
+Three real defects were found while building these gates and are fixed:
+`extract_worktree_verb` misread a leading `-C` operand as the verb;
+`guard_write_workspace_root` never wrote the canonical marker the binary reads,
+so the ownership split was inactive everywhere; and a `.git` gitfile was never
+owned because `rev-parse --absolute-git-dir` resolves it to its target. See
+[SPEC-GIT-WSGIT](specifications/SPEC-GIT-WSGIT.md) section 15.1.
+
+A fourth, more serious defect was found by reading the env path against its own
+spec: **the child environment was a drop-list, not the documented allowlist.**
+`ALLOWED_VARS` was compiled from `config/git_guard_environment.yaml` but
+referenced only from `#[cfg(test)]` code. Production filtered solely by
+`should_drop_child_env`, so `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PATH`
+and `XDG_CONFIG_HOME` all reached real Git. SPEC-GIT-WSGIT 3.3 and 13.5 claimed
+loader injection was "already neutralised"; that claim was false.
+
+This was also a regression introduced by the wsgit migration itself: the old
+`sealed/git` carried a file capability, so the kernel set `AT_SECURE` and the
+loader ignored `LD_PRELOAD`. Removing that capability removed the incidental
+protection. The allowlist is now enforced in production
+(`git-guard/src/exec_env.rs`), with a regression test that passes an explicit
+caller environment.
+
+Two further registered controls were documented but unimplemented and are now
+implemented: S7 (`SSH_AUTH_SOCK` was forwarded for every subcommand, not just
+fetch/push/ls-remote) and S12 (`init`/`clone --template` was not blocked at all).
+S17 (display vars) is now stripped for non-interactive subcommands.
+
+`git worktree add` still cannot complete: it forks `reset --hard`, blocked for
+every user by design. That control was not weakened to make the probe pass.

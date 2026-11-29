@@ -62,8 +62,8 @@ fn git_dir_env_vars_stay_out_of_allowed_vars() {
 }
 
 #[test]
-fn raise_child_dac_override_returns_without_panic() {
-    let _ = raise_child_dac_override();
+fn clear_child_inheritable_returns_without_panic() {
+    let _ = clear_child_inheritable();
 }
 
 #[cfg(feature = "capability-mode")]
@@ -74,7 +74,7 @@ fn capability_loan_is_cleared_in_forked_child() {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork should succeed");
     if pid == 0 {
-        let cleared = raise_ambient_caps().and_then(|_| raise_child_dac_override());
+        let cleared = raise_ambient_caps().and_then(|_| clear_child_inheritable());
         let inheritable = caps::read(None, caps::CapSet::Inheritable).unwrap_or_default();
         let ambient = caps::read(None, caps::CapSet::Ambient).unwrap_or_default();
         let code = if cleared.is_ok() && inheritable.is_empty() && ambient.is_empty() {
@@ -124,7 +124,7 @@ fn fork_child_clears_and_exits() {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork should succeed");
     if pid == 0 {
-        let _ = raise_child_dac_override();
+        let _ = clear_child_inheritable();
         // SAFETY: libc::_exit is the only async-signal-safe exit path; using
         // std::process::exit here would run Drop handlers and could deadlock
         // on malloc locks held across fork. nix has no _exit wrapper.

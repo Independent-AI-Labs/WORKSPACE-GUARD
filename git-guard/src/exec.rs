@@ -1,6 +1,5 @@
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use nix::fcntl::OFlag;
@@ -9,8 +8,8 @@ use nix::sys::signal::{kill, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
+use crate::child_env::collect_sudo_gated_env_warnings;
 pub(crate) use crate::child_env::is_nested_session;
-use crate::child_env::{collect_sudo_gated_env_warnings, should_drop_child_env};
 use crate::child_status::{
     read_child_status, ChildStatus, CHILD_SETUP_CAP_FAIL, CHILD_SETUP_EXEC_FAIL, CHILD_SETUP_EXIT,
 };
@@ -22,6 +21,8 @@ use crate::{
     NOFILE_LIMIT,
 };
 
+#[cfg(test)]
+use crate::child_env::should_drop_child_env;
 #[cfg(test)]
 use crate::ALLOWED_VARS;
 
@@ -39,24 +40,22 @@ pub fn raise_ambient_caps() -> Result<(), GuardError> {
 }
 
 /// Called in the child process after fork, just before execve(sealed/git).
-/// The real Git binary carries only `CAP_DAC_OVERRIDE` as a file capability,
-/// so the exec boundary grants it without placing the capability in Ambient.
-/// A non-privileged child of real Git (pager, editor, external diff, hook)
-/// therefore receives no capability.
+/// Real Git carries no file capability and runs as the dedicated `wsgit`
+/// identity (REQ-GGUARD-187). Clearing inheritable and ambient state is the
+/// first step of that transition; `wsgit::drop_to_wsgit` performs the rest.
 #[cfg(feature = "capability-mode")]
-fn raise_child_dac_override() -> Result<(), GuardError> {
+pub(crate) fn clear_child_inheritable() -> Result<(), GuardError> {
     caps::clear(None, caps::CapSet::Inheritable).map_err(|_| GuardError::MissingCap)?;
     caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)
 }
 
 #[cfg(not(feature = "capability-mode"))]
-#[allow(dead_code)]
 pub fn raise_ambient_caps() -> Result<(), GuardError> {
     Ok(())
 }
 
 #[cfg(not(feature = "capability-mode"))]
-fn raise_child_dac_override() -> Result<(), GuardError> {
+pub(crate) fn clear_child_inheritable() -> Result<(), GuardError> {
     Ok(())
 }
 
@@ -67,7 +66,7 @@ fn raise_child_dac_override() -> Result<(), GuardError> {
 /// pass no git dir, so reconcile stays inert there.
 #[cfg(feature = "capability-mode")]
 fn post_exec_reconcile(git_dir: Option<&Path>, mutating: bool, git_code: i32) {
-    if !mutating {
+    if !mutating || crate::wsgit::is_wsgit_caller() {
         return;
     }
     let gd = match git_dir {
@@ -166,39 +165,44 @@ pub fn execve_real_git(
         None => argv_c.push(fixed_argv0),
     }
 
-    let mut env_map: HashMap<OsString, OsString> = std::env::vars_os()
-        .filter(|(key, _)| !should_drop_child_env(&key.to_string_lossy(), privileged))
-        .collect();
-
-    let hardened = crate::agent_identity::hardened_git_env_pairs(privileged);
-    for (key, value) in hardened {
-        env_map.insert(OsString::from(key), OsString::from(value));
-    }
-
-    if privileged {
-        for &var in crate::SUDO_GATED_IDENTITY_ENV_VARS
-            .iter()
-            .chain(crate::SUDO_GATED_EDITOR_ENV_VARS.iter())
-        {
-            if let Some(val) = std::env::var_os(var) {
-                env_map.insert(OsString::from(var), val);
-            }
+    // REQ-GGUARD-187: real Git runs as the dedicated unprivileged identity
+    // where the guard owns a root-owned policy tree to protect. A privileged
+    // operator caller keeps its own uid so root-run maintenance still writes
+    // root-owned policy paths directly.
+    //
+    // REQ-GGUARD-213 (S4): an out-of-scope repo has no policy tree to protect.
+    // Real Git runs there as the calling uid with an empty capability set and
+    // no ACL grant, so the guard never writes access to a caller-chosen path.
+    #[cfg(feature = "capability-mode")]
+    let wsgit_target = if privileged || crate::wsgit::is_wsgit_caller() {
+        None
+    } else {
+        let scope_root = crate::exec_scope::init_clone_target(argv_os, state)
+            .or_else(|| git_dir.and_then(|g| g.parent()).map(|p| p.to_path_buf()));
+        let in_scope = scope_root
+            .map(|p| crate::gitdir::lock_in_scope(&p))
+            .unwrap_or(false);
+        if in_scope {
+            Some(crate::wsgit::require_wsgit_ids()?)
+        } else {
+            None
         }
-    }
+    };
+    #[cfg(not(feature = "capability-mode"))]
+    let wsgit_target: Option<(nix::unistd::Uid, nix::unistd::Gid)> = None;
 
-    // One canonical guard-owned session value, after the caller's copy (if
-    // any) was dropped above, so nested guard calls are distinguishable.
-    env_map.insert(OsString::from(crate::SESSION_ENV), OsString::from("1"));
-
-    let envp: Vec<CString> = env_map
-        .into_iter()
-        .filter_map(|(key, value)| {
-            let mut entry = key.into_vec();
-            entry.push(b'=');
-            entry.extend_from_slice(&value.into_vec());
-            CString::new(entry).ok()
-        })
-        .collect();
+    // REQ-GGUARD-193 (S7): the provisioned agent socket is forwarded only for
+    // the subcommands that talk to a remote. Every other subcommand gets no
+    // SSH_AUTH_SOCK, so a hook or pager payload cannot reuse the agent for
+    // lateral movement.
+    let sub = state.and_then(|s| s.subcommand.as_deref());
+    let ssh_forward = matches!(sub, Some("fetch") | Some("push") | Some("ls-remote"));
+    let envp = crate::exec_env::build_envp(
+        privileged,
+        wsgit_target.is_some(),
+        ssh_forward,
+        crate::exec_env::needs_display(sub),
+    );
 
     #[cfg(feature = "capability-mode")]
     let mutating = state
@@ -210,6 +214,7 @@ pub fn execve_real_git(
     // succeeds and the kernel closes the CLOEXEC write end. The child writes
     // no diagnostic text and picks no public exit code; the parent owns all
     // visible diagnostics and maps the typed status to a GuardError.
+
     let (status_read, status_write) = nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|_| {
         GuardError::GuardUnavailable("failed to create the child status pipe".to_string())
     })?;
@@ -221,7 +226,11 @@ pub fn execve_real_git(
         Err(_) => Err(GuardError::GitOriginalMissing),
         Ok(None) => {
             drop(status_read);
-            if raise_child_dac_override().is_err() {
+            let setup = match wsgit_target {
+                Some((uid, gid)) => crate::wsgit::drop_to_wsgit(uid, gid),
+                None => clear_child_inheritable(),
+            };
+            if setup.is_err() {
                 let _ = nix::unistd::write(&status_write, &[CHILD_SETUP_CAP_FAIL]);
                 crate::linux_ffi::exit_now(CHILD_SETUP_EXIT);
             }
@@ -249,8 +258,13 @@ pub fn execve_real_git(
             // relock is skipped entirely instead of spawning a rev-parse.
             #[cfg(feature = "capability-mode")]
             let relock = |git_dir: Option<&Path>| {
+                if crate::wsgit::is_wsgit_caller() {
+                    return;
+                }
                 if let Some(gd) = git_dir {
-                    crate::gitdir::lock(gd);
+                    if let Err(e) = crate::gitdir::lock(gd) {
+                        eprintln!("guard: post-exec relock drift: {e}");
+                    }
                 }
             };
             let t = crate::trace_start("sealed/git exec+wait");

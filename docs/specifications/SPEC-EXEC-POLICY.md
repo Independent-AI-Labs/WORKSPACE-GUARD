@@ -159,7 +159,8 @@ The installed profile `workspace-exec-policy` is loaded in enforcing mode
 
 - **Filesystem.** Grants broad read/map/lock/write access and denies writes
   to guard-owned policy and audit state (`/etc/workspace-guard/**`,
-  `/var/log/workspace-guard/**`, `/etc/apparmor.d/**`,
+  `/var/log/workspace-guard/**`, `/var/lib/workspace-guard/audit/**`,
+  `/etc/apparmor.d/**`,
   `/etc/systemd/system/**`). A deployment review may tighten the grants to a
   path allow-list.
 - **Effects.** Denies mount and unmount of every path; permits signals only

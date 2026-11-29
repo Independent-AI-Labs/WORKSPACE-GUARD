@@ -5,6 +5,34 @@
 **Type:** Specification
 **Requirements:** [REQ-GIT-GUARD](../requirements/REQ-GIT-GUARD.md)
 **Implementation Details:** [SPEC-GIT-GUARD-IMPL](SPEC-GIT-GUARD-IMPL.md)
+**Amended by:** [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) (2026-11-28)
+
+---
+
+## Amendment 2026-11-28: capability delivery and the real-Git child
+
+[SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) supersedes the capability-loan model described
+in section 2.1 and the `0700` real-Git mode referenced throughout this document.
+Where this document and SPEC-GIT-WSGIT disagree, SPEC-GIT-WSGIT governs.
+
+| Property | This document (baseline) | Under SPEC-GIT-WSGIT |
+|----------|--------------------------|----------------------|
+| Guard file caps | `cap_setpcap,cap_chown,cap_dac_override,cap_fowner=ep` | adds `cap_setuid,cap_setgid` (six) |
+| Guard execute access | world-executable `0755` | ACL-restricted to the fleet, `other::---`, mode word `0710` |
+| Real Git path | `/usr/bin/git.original` | `/usr/lib/workspace-guard/sealed/git` |
+| Real Git mode | `0700` root:root | `0700`, or `0710` with a `wsgit` execute-only ACL |
+| Real Git capability | `CAP_DAC_OVERRIDE` loaned / file-cap | **none**, in any set |
+| Real Git uid | invoking user | dedicated `wsgit` |
+| Child bounding set | not cleared | cleared before the uid switch |
+
+The structural authorization of nested Git children (section 2 and the
+`parent_is_sealed_git_running` probe) is unchanged in mechanism: the parent's
+executable is still the sealed real Git, which only the guard can launch. The
+reason it is unforgeable changes from "root-only `0700`" to "execute-only for the
+Git identity, which only the guard can switch to".
+
+The command gate, argv policy, config-key policy, audit sink and CI-contract
+checks are unchanged.
 
 ---
 
@@ -1122,8 +1150,10 @@ and embedded/extra record newlines are invalid. Records are never truncated.
 ### 7.2 Log Location
 
 The only Git audit location is
-`/var/log/workspace-guard/git-<real-uid>.log`. No authoritative or convenience
-mirror is written beneath HOME or any user-writable directory. `/var/log` and
+`/var/lib/workspace-guard/audit/git-<real-uid>.log`. No authoritative or convenience
+mirror is written beneath HOME or any user-writable directory. The sink is not
+placed under `/var/log`, which is `root:syslog 0775` on Debian/Ubuntu and so is
+group-writable. Every ancestor and
 the fixed audit directory are opened/verified by trusted directory descriptors;
 the latter is `root:root` exact `0750` and non-writable by group/other. The
 decimal filename comes from kernel real UID. The target is opened no-follow and

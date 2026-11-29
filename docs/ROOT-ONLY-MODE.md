@@ -113,7 +113,7 @@ When built with `root-only`, the guard:
    ```
 3. Applies the full 17-rule policy engine (same as capability mode)
 4. Writes audit logs only to root-owned per-UID files under
-   `/var/log/workspace-guard/` (same as capability mode)
+   `/var/lib/workspace-guard/audit/` (same as capability mode)
 5. Enforces WORKSPACE-CI contracts (same as capability mode)
 
 ## When to Use Root-Only Mode

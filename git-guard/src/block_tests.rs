@@ -455,3 +455,26 @@ fn bypass_env_pre_commit_allow_no_config_blocked() {
     clear_blocked_bypass_env_vars();
     assert!(matches!(result, Err(GuardError::Blocked { .. })));
 }
+
+#[test]
+fn worktree_verb_skips_leading_global_flag_operands() {
+    // `git -C <path> worktree add <target>`: the first non-flag token is the
+    // -C operand, not the verb. Returning it misclassified an allowed `add`.
+    assert_eq!(
+        extract_worktree_verb(&argv(&["git", "-C", "/repo", "worktree", "add", "/target"])),
+        "add"
+    );
+    assert_eq!(
+        extract_worktree_verb(&argv(&["git", "worktree", "add", "/target"])),
+        "add"
+    );
+    assert_eq!(
+        extract_worktree_verb(&argv(&["git", "worktree", "list"])),
+        "list"
+    );
+    assert_eq!(
+        extract_worktree_verb(&argv(&["git", "-C", "/repo", "worktree", "remove", "/x"])),
+        "remove"
+    );
+    assert_eq!(extract_worktree_verb(&argv(&["git", "worktree"])), "");
+}

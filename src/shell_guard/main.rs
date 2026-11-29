@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod shell_config {
     include!(concat!(env!("OUT_DIR"), "/shell_guard_config.rs"));
 }
+mod audit_sink;
 mod fd;
 mod fsflags;
 mod inline;
@@ -19,8 +20,6 @@ mod report;
 mod shells;
 include!("../../sealed_paths.rs");
 const MAX_TEXT: usize = 1 << 20;
-const LOG_DIR: &str = "/var/log/workspace-guard";
-const LOG_FILE_NAME: &str = "current";
 const REMOVED_EXACT: &[&str] = &[
     "BASH_ENV",
     "ENV",
@@ -272,21 +271,23 @@ fn timestamp() -> String {
 
 fn audit(reason: &str, cmd: &str) {
     let uid = getuid().as_raw();
-    let path = Path::new(LOG_DIR).join(LOG_FILE_NAME);
     let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| audit_sink::pct_encode(p.as_os_str().as_bytes()))
         .unwrap_or_else(|_| "?".to_string());
-    let opened = fs::OpenOptions::new()
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path);
-    match opened {
-        Ok(mut f) => {
-            if let Err(e) = writeln!(f, "{}|{}|{}|{}|uid={}", timestamp(), cwd, cmd, reason, uid) {
-                eprintln!("shell guard: audit write failed: {}", e);
-            }
+    let record = format!(
+        "v=1|ts={}|event=block|exit=1|uid={}|cwd={}|cmd={}|reason={}",
+        timestamp(),
+        uid,
+        cwd,
+        audit_sink::pct_encode(cmd.as_bytes()),
+        audit_sink::pct_encode(reason.as_bytes())
+    );
+    if let Err(e) = audit_sink::append("shell", &record) {
+        let fatal = format!("shell guard: audit sink failed: {}", e);
+        eprintln!("{}", fatal);
+        if let Ok(tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = writeln!(&tty, "{}", fatal);
         }
-        Err(e) => eprintln!("shell guard: audit open failed: {}", e),
     }
 }
 

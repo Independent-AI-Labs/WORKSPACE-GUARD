@@ -25,10 +25,28 @@ if [[ -f "$sealed_git" ]]; then
     else
         original_mode="unknown"; original_owner="unknown"
     fi
-    if [[ "${original_mode:-}" == "700" && "${original_owner:-}" == "root:root" ]]; then
-        ok "$sealed_git is 0700 root:root"
+    if [[ "${original_mode:-}" == "710" && "${original_owner:-}" == "root:root" ]]; then
+        ok "$sealed_git is 0710 root:root"
     else
-        bad "$sealed_git expected 0700 root:root, got ${original_mode:-unknown} ${original_owner:-unknown}"
+        bad "$sealed_git expected 0710 root:root, got ${original_mode:-unknown} ${original_owner:-unknown}"
+    fi
+    if [[ -x /usr/sbin/getcap ]]; then
+        sealed_caps="$(/usr/sbin/getcap "$sealed_git")"
+        if [[ -z "$sealed_caps" ]]; then
+            ok "$sealed_git carries no file capability"
+        else
+            bad "$sealed_git must carry no file capability (got $sealed_caps)"
+        fi
+    fi
+    if [[ -x /usr/bin/getfacl ]]; then
+        sealed_acl="$(/usr/bin/getfacl -p -c "$sealed_git" 2>&1)"
+        if [[ "$sealed_acl" == *"user:wsgit:--x"* ]]; then
+            ok "$sealed_git grants wsgit execute-only access"
+        else
+            bad "$sealed_git does not grant wsgit execute-only access"
+        fi
+    else
+        note "getfacl missing; sealed ACL not verified"
     fi
 else
     bad "$sealed_git missing"
@@ -41,9 +59,9 @@ if [[ -x /usr/bin/git ]]; then
     else
         git_mode="unknown"; git_owner="unknown"
     fi
-    [[ "${git_mode:-}" == "755" && "${git_owner:-}" == "root:root" ]] \
-        && ok "/usr/bin/git is 0755 root:root" \
-        || bad "/usr/bin/git expected 0755 root:root, got ${git_mode:-unknown} ${git_owner:-unknown}"
+    [[ "${git_mode:-}" == "710" && "${git_owner:-}" == "root:root" ]] \
+        && ok "/usr/bin/git is 0710 root:root (execute ACL)" \
+        || bad "/usr/bin/git expected 0710 root:root, got ${git_mode:-unknown} ${git_owner:-unknown}"
 else
     bad "/usr/bin/git missing or not executable"
 fi
@@ -53,7 +71,7 @@ if [[ -x /usr/sbin/getcap ]]; then
     actual_caps="${actual_caps#*/usr/bin/git }"
     actual_caps="${actual_caps%=ep}"
     actual_caps="$(printf '%s\n' "$actual_caps" | tr ',' '\n' | sed '/^$/d' | LC_ALL=C sort | paste -sd, -)"
-    expected_caps="cap_chown,cap_dac_override,cap_fowner,cap_setpcap"
+    expected_caps="cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setpcap,cap_setuid"
     if [[ "$actual_caps" == "$expected_caps" ]]; then
         ok "/usr/bin/git has required host-exec capabilities"
     else
@@ -143,6 +161,40 @@ if [[ -e "$registry" ]]; then
     fi
 else
     note "exempt registry $registry absent (no CI-contract exemptions provisioned)"
+fi
+
+wsgit_entry="$(getent passwd wsgit)" || wsgit_entry=""
+if [[ -n "$wsgit_entry" ]]; then
+    wsgit_shell="${wsgit_entry##*:}"
+    if [[ "$wsgit_shell" == "/usr/sbin/nologin" || "$wsgit_shell" == "/bin/false" ]]; then
+        ok "wsgit identity provisioned with no login shell"
+    else
+        bad "wsgit has a login shell ($wsgit_shell)"
+    fi
+else
+    bad "wsgit identity missing; run sudo make deploy-guard"
+fi
+
+wsgit_runtime="/run/workspace-guard-wsgit"
+if [[ -d "$wsgit_runtime" ]]; then
+    rt_stat="$(stat -c '%a %U:%G' "$wsgit_runtime")"
+    if [[ "$rt_stat" == "700 wsgit:wsgit" ]]; then
+        ok "$wsgit_runtime is 0700 wsgit:wsgit"
+    else
+        bad "$wsgit_runtime expected 700 wsgit:wsgit, got $rt_stat"
+    fi
+else
+    bad "$wsgit_runtime missing"
+fi
+
+wrapper="/usr/lib/workspace-guard/git-ssh-wrapper"
+if [[ -f "$wrapper" && -x /usr/sbin/getcap ]]; then
+    wrapper_caps="$(/usr/sbin/getcap "$wrapper")"
+    if [[ -z "$wrapper_caps" ]]; then
+        ok "git-ssh-wrapper carries no file capability"
+    else
+        bad "git-ssh-wrapper must carry no file capability (got $wrapper_caps)"
+    fi
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

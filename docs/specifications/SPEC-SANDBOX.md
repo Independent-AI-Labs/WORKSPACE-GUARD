@@ -407,7 +407,7 @@ Fields: ISO 8601 timestamp, profile, hostname, launcher PID, joined command,
 workload exit code. Satisfies REQ-SBX-140.
 
 Program I logs blocks only to its guard-specific root-owned per-UID file under
-`/var/log/workspace-guard/`; no audit mirror exists in a user-writable directory.
+`/var/lib/workspace-guard/audit/`; no audit mirror exists in a user-writable directory.
 
 ---
 

@@ -8,9 +8,12 @@
 //! validity, alignment, lifetime, accepted values, return/error
 //! interpretation, and post-fork restrictions.
 
+#[cfg(feature = "capability-mode")]
+use std::ffi::{CStr, CString};
 use std::io;
 #[cfg(feature = "capability-mode")]
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 /// Linux `FS_IOC_GETFLAGS` reads the inode flags word as an `int` (`fs.h`).
 /// Only the capability build reconciles inode flags.
@@ -67,6 +70,125 @@ pub fn fork() -> io::Result<Option<i32>> {
     }
 }
 
+/// Highest capability number probed when emptying the bounding set. The
+/// kernel rejects values above its own `CAP_LAST_CAP` with `EINVAL`, which is
+/// not an error for this purpose; `EPERM` means `CAP_SETPCAP` is missing and
+/// is fatal.
+#[cfg(feature = "capability-mode")]
+const BOUNDING_PROBE_LIMIT: libc::c_int = 64;
+
+/// Remove every capability from the calling thread's bounding set.
+///
+/// Requires `CAP_SETPCAP` in the effective set, so it must run before the uid
+/// switch. Async-signal-safe: a bounded loop of `prctl` calls, no allocation.
+#[cfg(feature = "capability-mode")]
+pub fn drop_bounding_set() -> io::Result<()> {
+    for cap in 0..BOUNDING_PROBE_LIMIT {
+        // SAFETY: PR_CAPBSET_DROP takes an integer capability number as its
+        // second argument and no pointer. `cap` is a bounded non-negative
+        // c_int. The kernel returns EINVAL for numbers above CAP_LAST_CAP
+        // (ignored) and EPERM when CAP_SETPCAP is absent (propagated). No
+        // memory is read or written through a pointer.
+        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINVAL) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Set the calling process umask. Async-signal-safe.
+#[cfg(feature = "capability-mode")]
+pub fn set_umask(mask: u32) {
+    // SAFETY: umask(2) takes a mode_t value and returns the previous mask.
+    // No pointer argument, no memory access, no allocation.
+    unsafe {
+        libc::umask(mask as libc::mode_t);
+    }
+}
+
+/// Read an extended attribute into `buf`, returning the value length.
+///
+/// No-follow: `lgetxattr` operates on the link itself. The guard holds
+/// `CAP_FOWNER`, so a following read would let a caller-planted symlink aim the
+/// operation at an arbitrary target (REQ-GGUARD-210, surface S2).
+#[cfg(feature = "capability-mode")]
+pub fn get_xattr(path: &std::path::Path, name: &CStr, buf: &mut [u8]) -> io::Result<usize> {
+    let c = cpath(path)?;
+    // SAFETY: `c` is a live NUL-terminated path valid for the call. `name` is
+    // a live NUL-terminated attribute name. `buf` is a valid mutable slice;
+    // its pointer and length are passed together and the kernel writes at
+    // most `buf.len()` bytes. The return is the value length, or -1 with
+    // errno set. lgetxattr does not follow a final symlink.
+    let rc = unsafe {
+        libc::lgetxattr(
+            c.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc as usize)
+}
+
+/// Write an extended attribute, replacing any existing value.
+///
+/// No-follow: `lsetxattr` operates on the link itself. A following write would
+/// let a caller-planted symlink grant an ACL on an arbitrary target
+/// (REQ-GGUARD-210, surface S2).
+#[cfg(feature = "capability-mode")]
+pub fn set_xattr(path: &std::path::Path, name: &CStr, value: &[u8]) -> io::Result<()> {
+    let c = cpath(path)?;
+    // SAFETY: `c` and `name` are live NUL-terminated strings valid for the
+    // call. `value` is a valid slice; its pointer and length are passed
+    // together and the kernel reads exactly that many bytes. Flags are 0
+    // (create or replace). lsetxattr does not follow a final symlink.
+    let rc = unsafe {
+        libc::lsetxattr(
+            c.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast::<libc::c_void>(),
+            value.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Change ownership without following a final symlink.
+///
+/// `chown(2)` follows, which turns a caller-planted symlink into an arbitrary
+/// ownership grant when the caller holds `CAP_CHOWN` (REQ-GGUARD-210, S1).
+#[cfg(feature = "capability-mode")]
+pub fn lchown(path: &std::path::Path, uid: u32, gid: u32) -> io::Result<()> {
+    let c = cpath(path)?;
+    // SAFETY: `c` is a live NUL-terminated path valid for the call. `uid` and
+    // `gid` are plain integers; -1 is not passed, so neither id is left
+    // unchanged by accident. lchown does not follow a final symlink and
+    // returns 0 or -1 with errno set.
+    let rc = unsafe { libc::lchown(c.as_ptr(), uid, gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "capability-mode")]
+fn cpath(path: &std::path::Path) -> io::Result<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul byte in path"))
+}
+
 /// Terminate the calling process immediately, without running destructors,
 /// `atexit` handlers, or buffered I/O. Only valid in a freshly forked child.
 pub fn exit_now(code: i32) -> ! {
@@ -75,4 +197,17 @@ pub fn exit_now(code: i32) -> ! {
     // after fork, so this is the only correct child exit path. nix exposes no
     // _exit wrapper.
     unsafe { libc::_exit(code) }
+}
+
+/// Adopt a freshly opened descriptor into an owned handle (REQ-GGUARD-090).
+///
+/// `nix::fcntl::openat` returns a bare `RawFd`; the audit sink needs an owned
+/// handle so the descriptor is closed exactly once on every path, including
+/// early-return verification failures. nix exposes no safe constructor.
+pub fn adopt_fd(fd: RawFd) -> OwnedFd {
+    // SAFETY: `fd` is a brand-new descriptor returned by a successful
+    // `openat` in the caller, owned by that call and not aliased anywhere
+    // else. Ownership is transferred exactly once; `OwnedFd` closes it on
+    // drop. The caller must not close or adopt it again.
+    unsafe { OwnedFd::from_raw_fd(fd) }
 }

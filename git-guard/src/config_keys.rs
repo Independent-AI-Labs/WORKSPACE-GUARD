@@ -259,7 +259,12 @@ mod tests {
         assert!(is_config_key_blocked("User.Name", false));
         assert!(is_config_key_blocked("core.hookspath", true));
         assert!(is_config_key_blocked("core.hookspath", false));
-        assert!(!is_config_key_blocked("core.bare", false));
-        assert!(!is_config_key_blocked("core.bare", true));
+        // S11 (REQ-GGUARD-215): core.bare moved into the unconditional
+        // dangerous list, so it is blocked for root too. It is no longer an
+        // example of an allowed key.
+        assert!(is_config_key_blocked("core.bare", false));
+        assert!(is_config_key_blocked("core.bare", true));
+        assert!(!is_config_key_blocked("core.autocrlf", false));
+        assert!(!is_config_key_blocked("core.autocrlf", true));
     }
 }

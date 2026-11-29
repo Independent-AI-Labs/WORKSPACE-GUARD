@@ -407,6 +407,27 @@ fn remote_read_shape(argv_os: &[OsString]) -> bool {
     }
 }
 
+/// REQ-GGUARD-215 (S12): `git init --template=<dir>` and `git clone
+/// --template=<dir>` copy the template's `hooks/` into the new repository.
+/// A caller-chosen template therefore plants attacker hooks that later run
+/// with the repository owner's authority. Blocked for every user; the
+/// companion `init.templateDir` config key is blocked by the key policy.
+pub fn template_dir_check(subcommand: &str, argv_os: &[OsString]) -> Result<(), GuardError> {
+    if subcommand != "init" && subcommand != "clone" {
+        return Ok(());
+    }
+    for arg in argv_os.iter().skip(1) {
+        let s = arg.to_string_lossy();
+        if s == "--template" || s.starts_with("--template=") {
+            return Err(GuardError::Blocked {
+                reason: format!("git {}: --template plants caller-chosen hooks", subcommand),
+                hint: "Drop --template; the template directory's hooks would be copied into the new repository".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "sanitize_tests.rs"]
 mod tests;

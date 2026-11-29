@@ -13,6 +13,7 @@ use nix::unistd::geteuid;
 
 mod agent_identity;
 mod args;
+mod audit_sink;
 mod block;
 mod block_diff;
 mod child;
@@ -22,12 +23,18 @@ mod ci_integrity;
 mod commit;
 mod config_keys;
 mod exec;
+mod exec_env;
+mod exec_scope;
 mod exempt;
 mod exit_class;
 mod fetch;
 mod git_binary;
 #[cfg(feature = "capability-mode")]
+mod gitacl;
+#[cfg(feature = "capability-mode")]
 mod gitdir;
+#[cfg(feature = "capability-mode")]
+mod gitown;
 #[cfg(feature = "capability-mode")]
 mod reconcile;
 mod remote;
@@ -35,6 +42,7 @@ mod sanitize;
 #[cfg(feature = "capability-mode")]
 mod sealed_repo;
 mod vendored;
+mod wsgit;
 mod wsroot;
 
 #[cfg(not(feature = "capability-mode"))]
@@ -167,15 +175,17 @@ fn check_privileges() -> Result<(), GuardError> {
         "[workspace-guard] running in root-only mode (soft barrier). \
          See docs/ROOT-ONLY-MODE.md for threat model and limitations."
     );
-    Ok(())
+    exec::raise_ambient_caps()
 }
 
 #[cfg(not(feature = "root-only"))]
-const REQUIRED_WORKLOAD_CAPS: [caps::Capability; 4] = [
+const REQUIRED_WORKLOAD_CAPS: [caps::Capability; 6] = [
     caps::Capability::CAP_SETPCAP,
     caps::Capability::CAP_CHOWN,
     caps::Capability::CAP_DAC_OVERRIDE,
     caps::Capability::CAP_FOWNER,
+    caps::Capability::CAP_SETUID,
+    caps::Capability::CAP_SETGID,
 ];
 
 #[cfg(not(feature = "root-only"))]
@@ -274,6 +284,13 @@ fn deployment_class_hint(class: DeploymentClass) -> &'static str {
 
 #[cfg(not(feature = "root-only"))]
 fn check_privileges() -> Result<(), GuardError> {
+    // REQ-GGUARD-187/194: a nested invocation already runs as the Git
+    // identity with an empty bounding set, so file capabilities grant it
+    // nothing. It needs no privilege: the parent guard owns the lock and
+    // reconcile, and this invocation only enforces policy and execs Git.
+    if wsgit::is_wsgit_caller() {
+        return Ok(());
+    }
     let class = read_deployment_class();
     let mut missing = Vec::new();
     for cap in REQUIRED_WORKLOAD_CAPS.iter().copied() {
@@ -282,7 +299,7 @@ fn check_privileges() -> Result<(), GuardError> {
         }
     }
     if !missing.is_empty() {
-        let caps_list = "cap_setpcap,cap_chown,cap_dac_override,cap_fowner";
+        let caps_list = "cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid";
         let hint = deployment_class_hint(class);
         return Err(GuardError::MissingCapabilities(format!(
             "FATAL: missing workload capabilities ({caps_list}); missing: [{}]. {hint}",
@@ -418,7 +435,12 @@ fn run(argv_os: &[OsString]) -> Result<(), GuardError> {
             let t = trace_start("resolve_git_dir+lock");
             let gd = gitdir::resolve_git_dir(args::repo_location_args(&state));
             if let Some(ref g) = gd {
-                gitdir::lock(g);
+                // A nested wsgit invocation holds no capability; the parent
+                // guard owns the lock and reconcile (REQ-GGUARD-194).
+                if !wsgit::is_wsgit_caller() {
+                    let wt = gitdir::resolve_worktree(args::repo_location_args(&state));
+                    gitdir::lock_at(g, wt.as_deref())?;
+                }
                 let t = trace_start("check_sealed_repo");
                 sealed_repo::check_sealed_repo(sub, g)?;
                 trace_end(t, "check_sealed_repo");

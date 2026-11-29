@@ -97,6 +97,13 @@ guard_write_workspace_root() {
     local root="${1:?workspace root}" base
     base="$(guard_state_dir)"
     mkdir -p "$base"
+    mkdir -p "$(dirname "$GUARD_WORKSPACE_ROOT_FILE")"
+    # The guard binary reads the canonical path, not the state-dir override.
+    # Writing only the override left is_workspace_path() false everywhere, so
+    # the ownership split never applied (REQ-GGUARD-213).
+    printf '%s\n' "$root" > "$GUARD_WORKSPACE_ROOT_FILE"
+    chmod 0644 "$GUARD_WORKSPACE_ROOT_FILE"
+    chown root:root "$GUARD_WORKSPACE_ROOT_FILE"
     printf '%s\n' "$root" > "$base/workspace-root"
     chmod 0644 "$base/workspace-root"
     chown root:root "$base/workspace-root"
@@ -105,8 +112,28 @@ guard_write_workspace_root() {
 guard_remove_git_install_artifacts() {
     local base
     base="$(guard_state_dir)"
-    rm -f "$GUARD_DEPLOYMENT_CLASS_FILE"
+    rm -f "$GUARD_DEPLOYMENT_CLASS_FILE" "$GUARD_WORKSPACE_ROOT_FILE"
     rm -f "$base/deployment-class" "$base/git-ssh-wrapper" "$base/delivery.mode" "$base/workspace-root"
+}
+
+guard_strip_file_caps() {
+    local target="${1:?target}" present
+    if [[ ! -e "$target" ]]; then
+        return 0
+    fi
+    present="$(_guard_capture /usr/sbin/getcap "$target")"
+    if [[ -z "$present" ]]; then
+        return 0
+    fi
+    local err rc=0
+    err="$(mktemp)"
+    /usr/sbin/setcap -r "$target" 2>"$err" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        log_error "Failed to remove capabilities from $target: $(cat "$err")"
+        rm -f "$err"
+        return 1
+    fi
+    rm -f "$err"
 }
 
 guard_install_git_ssh_wrapper() {
@@ -132,20 +159,8 @@ guard_install_git_ssh_wrapper() {
     fi
     mkdir -p /usr/lib/workspace-guard
     install -m 0755 -o root -g root "$src" "$dest"
-    local _sc_err _sc_rc=0
-    _sc_err="$(mktemp)"
-    "$_setcap_path" cap_dac_override=ep "$dest" 2>"$_sc_err" || _sc_rc=$?
-    if [[ $_sc_rc -ne 0 ]]; then
-        if [[ -s "$_sc_err" ]]; then
-            log_error "Failed to set cap_dac_override on $dest: $(head -1 "$_sc_err")"
-        else
-            log_error "Failed to set cap_dac_override on $dest"
-        fi
-        rm -f "$_sc_err"
-        return 1
-    fi
-    rm -f "$_sc_err"
-    log_info "Installed git SSH wrapper: $dest (cap_dac_override=ep)"
+    guard_strip_file_caps "$dest" || return 1
+    log_info "Installed git SSH wrapper: $dest (no file capability; runs as $GUARD_WSGIT_USER)"
 }
 
 guard_install_agent_git_identity() {
@@ -227,7 +242,10 @@ agent_git_works_runuser() {
     local user="${1:?user}"
     local _out _rc=0
     _out="$(/usr/sbin/runuser -u "$user" -- git --version 2>&1)" || _rc=$?
-    [[ $_rc -eq 0 ]] && ! grep -q 'missing workload capabilities' <<<"$_out"
+    if [[ $_rc -ne 0 ]] || grep -q 'missing workload capabilities' <<<"$_out"; then
+        log_error "git --version as $user failed (rc=$_rc): $_out"
+        return 1
+    fi
 }
 
 # Catches stock git: root-locked .git without safe.directory=* is dubious ownership.
@@ -235,9 +253,11 @@ agent_git_ownership_works_runuser() {
     local user="${1:?user}" repo="${2:?repo}"
     local _out _rc=0
     _out="$(/usr/sbin/runuser -u "$user" -- git -C "$repo" rev-parse --show-toplevel 2>&1)" || _rc=$?
-    [[ $_rc -eq 0 ]] \
-        && ! grep -qi 'dubious ownership' <<<"$_out" \
-        && ! grep -q 'missing workload capabilities' <<<"$_out"
+    if [[ $_rc -ne 0 ]] || grep -qi 'dubious ownership' <<<"$_out" \
+        || grep -q 'missing workload capabilities' <<<"$_out"; then
+        log_error "git rev-parse as $user in $repo failed (rc=$_rc): $_out"
+        return 1
+    fi
 }
 
 guard_verify_user_run_runuser() {
@@ -272,7 +292,7 @@ install_guard_git_core_frontend() {
     fi
     chown root:root "$distrib"
     chmod 0700 "$distrib"
-    _guard_attempt "$setcap_path" -r "$distrib"
+    guard_strip_file_caps "$distrib" || return 1
     ln -sfn /usr/bin/git "$core"
     chown -h root:root "$core"
     if [[ "$(readlink "$core")" != "/usr/bin/git" ]]; then
@@ -301,7 +321,7 @@ install_guard_host_exec() {
     if [[ -n "$(command -v chattr)" && -f /usr/bin/git ]]; then
         _guard_attempt chattr -i /usr/bin/git
     fi
-    _guard_attempt "$_setcap_path" -r /usr/bin/git
+    guard_strip_file_caps /usr/bin/git || return 1
 
     local _setcap_err
     _setcap_err="$(mktemp)"
@@ -325,12 +345,11 @@ install_guard_host_exec() {
         if [[ -n "$(command -v chattr)" ]]; then
             _guard_attempt chattr -i "$_sealed_git"
         fi
-        if ! "$_setcap_path" cap_dac_override=ep "$_sealed_git"; then
-            log_error "Failed to set CAP_DAC_OVERRIDE on $_sealed_git"
-            return 1
-        fi
-        if ! "$_getcap_path" "$_sealed_git" | grep -q 'cap_dac_override=ep'; then
-            log_error "CAP_DAC_OVERRIDE missing on $_sealed_git"
+        guard_strip_file_caps "$_sealed_git" || return 1
+        local _sg_caps
+        _sg_caps="$(_guard_capture "$_getcap_path" "$_sealed_git")"
+        if [[ -n "$_sg_caps" ]]; then
+            log_error "$_sealed_git must carry no file capability (got: $_sg_caps)"
             return 1
         fi
     fi
@@ -339,9 +358,17 @@ install_guard_host_exec() {
 
     guard_write_deployment_class "$GUARD_HOST_EXEC_CLASS"
     guard_write_workspace_root "${WORKSPACE_ROOT:?WORKSPACE_ROOT must name the workspace root}"
+    guard_wsgit_require_acl_tools || return 1
+    guard_provision_wsgit_identity || return 1
+    guard_provision_wsgit_runtime || return 1
+    guard_provision_wsgit_state || return 1
     guard_install_git_ssh_wrapper || return 1
     guard_install_agent_git_identity || return 1
-    log_info "Deployment class: host-exec (file capabilities on /usr/bin/git)"
+    guard_grant_wsgit_sealed_exec || return 1
+    guard_provision_wsgit_agents || return 1
+    guard_migrate_workspace_worktrees || return 1
+    guard_restrict_guard_exec || return 1
+    log_info "Deployment class: host-exec (file capabilities on /usr/bin/git; Git runs as $GUARD_WSGIT_USER)"
 
     local verify_user
     verify_user="$(_guard_capture_line guard_verify_login_user)"

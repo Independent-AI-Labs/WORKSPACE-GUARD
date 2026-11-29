@@ -39,6 +39,7 @@ profile workspace-exec-policy {
 
   deny /etc/workspace-guard/** w,
   deny /var/log/workspace-guard/** w,
+  deny /var/lib/workspace-guard/audit/** w,
   deny /etc/apparmor.d/** w,
   deny /etc/systemd/system/** w,
 

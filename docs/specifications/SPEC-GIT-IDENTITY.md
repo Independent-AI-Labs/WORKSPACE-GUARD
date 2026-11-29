@@ -5,6 +5,50 @@
 **Type:** Specification
 **Parent:** [SPEC-GIT-GUARD](SPEC-GIT-GUARD.md)
 **Related:** [SPEC-HOME-LOCK](SPEC-HOME-LOCK.md), [SPEC-GIT-GUARD-INSTALL](SPEC-GIT-GUARD-INSTALL.md)
+**Amended by:** [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) section 6 (2026-11-28)
+
+---
+
+## Amendment 2026-11-28: the wrapper loses its capability
+
+[SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md) removes `cap_dac_override=ep` from
+`git-ssh-wrapper` and runs real Git as the unprivileged `wsgit` identity. Two
+rows of the design summary below are superseded:
+
+| Concern | Was | Now |
+|---------|-----|-----|
+| Git → SSH transport | wrapper with file-cap `cap_dac_override` | wrapper with **no** file capability, euid `wsgit` |
+| Key access | wrapper reads root `0600` keys via `CAP_DAC_OVERRIDE` | wrapper **cannot** read key material at all |
+
+The second row is the consequence that must be designed for, not glossed over.
+The wrapper-spawned `ssh-agent` flow in section 5.2 loads the key with
+`ssh-add -` on stdin. That requires reading the root-owned `0600` key. An
+uncapped `wsgit` wrapper cannot do it.
+
+The operator decision is **agent socket only**: no private-key ACL is granted to
+`wsgit`. Therefore the key must already be loaded into an agent that `wsgit` can
+reach, and the wrapper must forward that socket instead of spawning its own.
+
+Required mechanism (implementation pending):
+
+1. Provisioning loads each fleet user's key into a **persistent per-user
+   ssh-agent** whose socket is root-owned and ACL-granted to `wsgit` for connect
+   access only. The key material never becomes `wsgit`-readable.
+2. The guard forwards `SSH_AUTH_SOCK` pointing at that socket, and only for
+   `fetch`, `push` and `ls-remote`.
+3. The wrapper stops spawning its own agent and stops reading key files. It
+   passes `-o IdentityAgent=<sock>` with the forwarded socket.
+4. `UserKnownHostsFile` moves to the persistent `wsgit`-owned `0o700` directory
+   under `/var/lib/workspace-guard-wsgit`, not tmpfs `/run`.
+
+Open question for the operator: a persistent per-user agent is a new long-lived
+root-provisioned service. It is smaller than a key ACL but it is not free. If it
+is unacceptable, the alternative is a per-invocation key loan by the guard
+(which still holds `CAP_DAC_OVERRIDE`), with the key copied into `wsgit`-owned
+tmpfs for the duration of the call and shredded after. That reintroduces a
+window in which key material is `wsgit`-readable.
+
+The argv allowlist, host allowlist and anti-fabrication rules are unchanged.
 
 ---
 

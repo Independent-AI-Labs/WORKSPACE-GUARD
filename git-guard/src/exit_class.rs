@@ -37,7 +37,7 @@ impl std::fmt::Display for GuardError {
             GuardError::MissingCap => write!(
                 f,
                 "FATAL: missing workload capabilities (needs \
-                 cap_setpcap,cap_chown,cap_dac_override,cap_fowner); \
+                 cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid); \
                  run sudo make deploy-guard"
             ),
             GuardError::MissingCapabilities(msg) => write!(f, "{msg}"),
@@ -49,7 +49,8 @@ impl std::fmt::Display for GuardError {
             GuardError::GitOriginalBadPerms => write!(
                 f,
                 "FATAL: /usr/lib/workspace-guard/sealed/git has unsafe ownership or mode \
-                 (need root:root 0700); run sudo make deploy-guard"
+                 (need root:root 0700, or 0710 with a wsgit execute-only ACL); \
+                 run sudo make deploy-guard"
             ),
             GuardError::InvalidInvocation(msg) => write!(f, "FATAL: {msg}"),
             GuardError::Blocked { .. } => write!(f, "BLOCKED"),

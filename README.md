@@ -53,7 +53,7 @@ Enforcement rests on three ideas:
    YAML directly while files stay root-owned; `/opt` mutations are forbidden.
 
 Blocks are audited only to root-owned per-UID files under
-`/var/log/workspace-guard/` and reported on `/dev/tty`. Full policy
+`/var/lib/workspace-guard/audit/` and reported on `/dev/tty`. Full policy
 detail is in `docs/specifications/`; operator workflow in
 [docs/OPERATOR.md](docs/OPERATOR.md).
 

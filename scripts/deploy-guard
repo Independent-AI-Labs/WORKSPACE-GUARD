@@ -45,7 +45,7 @@ readonly CAND_CI=$CAND_PARENT/WORKSPACE-CI
 readonly TOOLS=$CAND_PARENT/tools
 readonly RECORD=/usr/lib/workspace-guard/deployed-release
 readonly IDENTITY_INSTALLED=/usr/lib/workspace-guard/agent-git-identity
-readonly AUDIT_LOG=/var/log/workspace-guard/current
+readonly AUDIT_LOG=/var/lib/workspace-guard/audit/shell-0.log
 readonly LOCK=/run/lock/workspace-guard-deploy.lock
 readonly LOCK_STATE=${WORKSPACE_BINARY_GUARD_STATE_DIR:-/usr/lib/workspace-binary-guard}/lock-state.yaml
 

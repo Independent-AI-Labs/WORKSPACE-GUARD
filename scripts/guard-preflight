@@ -17,7 +17,7 @@
 #   CI_DIR                    deployed CI root (default /opt/workspace-ci)
 # Test hooks:
 #   GUARD_PREFLIGHT_HOST_ROOT prefix for host existence checks
-#   GUARD_AUDIT_LOG           audit sink (default /var/log/workspace-guard/current)
+#   GUARD_AUDIT_LOG           audit sink (default /var/lib/workspace-guard/audit/shell-0.log)
 #
 # Exit: 0 pass (or audited override), 1 refused, 2 usage, 3 audit failure.
 set -euo pipefail
@@ -33,7 +33,7 @@ release_root=$1
 [[ -d $release_root ]] || die "release root is not a directory: $release_root" 2
 ci_root=${CI_DIR:-/opt/workspace-ci}
 host_root=${GUARD_PREFLIGHT_HOST_ROOT:-}
-audit_log=${GUARD_AUDIT_LOG:-/var/log/workspace-guard/current}
+audit_log=${GUARD_AUDIT_LOG:-/var/lib/workspace-guard/audit/shell-0.log}
 manifest="$release_root/res/provided-host-paths.txt"
 
 if [[ ! -d $ci_root ]]; then

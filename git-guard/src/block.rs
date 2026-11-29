@@ -102,6 +102,7 @@ pub fn check_subcommand_rules(
     let operator_root = crate::is_config_privileged();
     let config_privileged = operator_root;
     crate::block_diff::check(subcommand, argv_os)?;
+    crate::sanitize::template_dir_check(subcommand, argv_os)?;
     if subcommand == "config" {
         // Only block git config when setting a dangerous key.
         // Legitimate git config (user.name, user.email, etc.) is allowed.
@@ -475,9 +476,17 @@ fn path_exists_on_disk(s: &str, cwd: Option<&str>) -> bool {
 /// First positional after `worktree` (the verb), skipping global git
 /// options. `git worktree` with no verb is `list`, which is read-only.
 fn extract_worktree_verb(argv_os: &[OsString]) -> String {
+    // The verb is the first non-flag token AFTER `worktree`. Scanning from the
+    // front returns the operand of a leading global flag instead: for
+    // `git -C <path> worktree add <target>` the first non-flag token is <path>,
+    // which misclassified a allowed `add` as an unknown verb.
+    let mut seen_worktree = false;
     for arg in argv_os.iter().skip(1) {
         let s = arg.to_string_lossy();
-        if s == "worktree" {
+        if !seen_worktree {
+            if s == "worktree" {
+                seen_worktree = true;
+            }
             continue;
         }
         if !s.starts_with('-') {

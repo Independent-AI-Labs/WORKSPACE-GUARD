@@ -1,0 +1,207 @@
+//! Child environment construction for the real-Git exec (REQ-GGUARD-070).
+//!
+//! The caller environment is an ALLOWLIST, not a drop-list. Guard-injected
+//! pairs are added after the filter and are not subject to it.
+
+use std::collections::HashMap;
+use std::ffi::{CString, OsString};
+use std::os::unix::ffi::OsStringExt;
+
+use crate::child_env::should_drop_child_env;
+use crate::ALLOWED_VARS;
+
+/// Subcommands that legitimately open a GUI or a browser and therefore need
+/// the caller's display. Everything else gets no DISPLAY/WAYLAND_DISPLAY
+/// (REQ-GGUARD-216, S17): a display socket is a lateral-movement channel into
+/// the caller's session (keystroke injection and screen capture), and a
+/// non-interactive Git command has no use for one.
+const DISPLAY_SUBCOMMANDS: &[&str] = &[
+    "mergetool",
+    "difftool",
+    "gui",
+    "citool",
+    "gitk",
+    "web--browse",
+    "instaweb",
+    "help",
+];
+
+pub(crate) fn needs_display(subcommand: Option<&str>) -> bool {
+    subcommand.is_some_and(|s| DISPLAY_SUBCOMMANDS.contains(&s))
+}
+
+/// Build the `execve` environment for `sealed/git`.
+///
+/// `wsgit_drop` is true when real Git will run as the dedicated Git identity.
+/// A caller-set `HOME` must then be overridden, not merely stripped
+/// (REQ-GGUARD-214, S15): it is on the allowlist and caller-controlled, so it
+/// would both attempt a cross-uid read and let the caller choose which global
+/// state Git consults. A privileged root operator keeps its own `HOME`.
+pub(crate) fn build_envp(
+    privileged: bool,
+    wsgit_drop: bool,
+    ssh_forward: bool,
+    display: bool,
+) -> Vec<CString> {
+    envp_from(
+        std::env::vars_os(),
+        privileged,
+        wsgit_drop,
+        ssh_forward,
+        display,
+    )
+}
+
+/// Same construction over an explicit caller environment, so the allowlist is
+/// testable without mutating process env (which is unsafe in Rust 2024 tests).
+fn envp_from<I>(
+    caller: I,
+    privileged: bool,
+    wsgit_drop: bool,
+    ssh_forward: bool,
+    display: bool,
+) -> Vec<CString>
+where
+    I: Iterator<Item = (OsString, OsString)>,
+{
+    // Filtering only by should_drop_child_env let LD_PRELOAD, LD_LIBRARY_PATH,
+    // PATH and XDG_CONFIG_HOME through to real Git. Removing the file
+    // capability from sealed/git also removed the AT_SECURE side effect that
+    // used to make the loader ignore LD_PRELOAD, so the allowlist is now the
+    // only loader-injection control (SPEC-GIT-WSGIT 3.3).
+    let mut env_map: HashMap<OsString, OsString> = caller
+        .filter(|(key, _)| {
+            let name = key.to_string_lossy();
+            if name == "SSH_AUTH_SOCK" && !ssh_forward {
+                return false;
+            }
+            if !display && (name == "DISPLAY" || name == "WAYLAND_DISPLAY") {
+                return false;
+            }
+            ALLOWED_VARS.contains(&name.as_ref()) && !should_drop_child_env(&name, privileged)
+        })
+        .collect();
+
+    for (key, value) in crate::agent_identity::hardened_git_env_pairs(privileged) {
+        env_map.insert(OsString::from(key), OsString::from(value));
+    }
+
+    if privileged {
+        for &var in crate::SUDO_GATED_IDENTITY_ENV_VARS
+            .iter()
+            .chain(crate::SUDO_GATED_EDITOR_ENV_VARS.iter())
+        {
+            if let Some(val) = std::env::var_os(var) {
+                env_map.insert(OsString::from(var), val);
+            }
+        }
+    }
+
+    // One canonical guard-owned session value, after the caller's copy (if
+    // any) was dropped above, so nested guard calls are distinguishable.
+    env_map.insert(OsString::from(crate::SESSION_ENV), OsString::from("1"));
+
+    #[cfg(feature = "capability-mode")]
+    if !privileged && wsgit_drop {
+        env_map.insert(
+            OsString::from("HOME"),
+            OsString::from(crate::wsgit::WSGIT_STATE_DIR),
+        );
+    }
+    #[cfg(not(feature = "capability-mode"))]
+    let _ = wsgit_drop;
+
+    env_map
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let mut entry = key.into_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(&value.into_vec());
+            CString::new(entry).ok()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(envp: &[CString]) -> Vec<String> {
+        envp.iter()
+            .map(|e| {
+                let s = e.to_string_lossy();
+                s.split('=').next().unwrap_or("").to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loader_and_path_injection_never_reach_real_git() {
+        let caller = [
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("LD_LIBRARY_PATH", "/tmp"),
+            ("LD_AUDIT", "/tmp/evil.so"),
+            ("PATH", "/tmp/evil-bin"),
+            ("XDG_CONFIG_HOME", "/tmp/evil-config"),
+            ("HOME", "/tmp/evil-home"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let got = names(&envp_from(caller, false, false, true, true));
+        for bad in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "PATH",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(!got.contains(&bad.to_string()), "{bad} reached real Git");
+        }
+        assert!(got.contains(&"HOME".to_string()));
+    }
+
+    #[test]
+    fn agent_socket_forwarded_only_for_remote_subcommands() {
+        let caller = || {
+            [(
+                "SSH_AUTH_SOCK",
+                "/run/workspace-guard-agents/agent/agent.sock",
+            )]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        // fetch/push/ls-remote talk to a remote and need the agent.
+        assert!(names(&envp_from(caller(), false, true, true, true))
+            .contains(&"SSH_AUTH_SOCK".to_string()));
+        // Every other subcommand gets no socket, so a hook or pager payload
+        // cannot reuse the agent for lateral movement (S7).
+        assert!(!names(&envp_from(caller(), false, true, false, true))
+            .contains(&"SSH_AUTH_SOCK".to_string()));
+    }
+
+    #[test]
+    fn display_vars_only_reach_gui_subcommands() {
+        let caller = || {
+            [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        for var in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            assert!(
+                !names(&envp_from(caller(), false, true, false, false)).contains(&var.to_string()),
+                "{var} reached a non-interactive subcommand"
+            );
+            assert!(
+                names(&envp_from(caller(), false, true, false, true)).contains(&var.to_string()),
+                "{var} was stripped from a GUI subcommand"
+            );
+        }
+        for sub in ["mergetool", "difftool", "gui", "citool", "gitk", "help"] {
+            assert!(needs_display(Some(sub)), "{sub} needs a display");
+        }
+        for sub in ["status", "commit", "fetch", "push", "log", "diff"] {
+            assert!(!needs_display(Some(sub)), "{sub} must not get a display");
+        }
+        assert!(!needs_display(None));
+    }
+}

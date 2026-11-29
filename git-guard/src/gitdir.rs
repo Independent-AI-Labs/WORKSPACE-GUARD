@@ -104,30 +104,83 @@ const GITDIR_PRUNE_DIR_NAMES: [&str; 2] = ["objects", "lfs"];
 /// repo whose git dir is `git_dir` (already resolved by the caller, so
 /// both the pre-exec and post-exec passes share one `rev-parse`
 /// resolution).
-pub fn lock(git_dir: &Path) {
+///
+/// The grant is scope-limited (REQ-GGUARD-213, S4): the guard holds
+/// `CAP_FOWNER`, so granting access to a caller-chosen path outside the
+/// guarded workspace would make it a confused deputy. An out-of-scope repo is
+/// refused, never granted. A pre-exec grant failure is fatal (REQ-GGUARD-198,
+/// S13): real Git must not run against a half-migrated tree.
+pub fn lock(git_dir: &Path) -> Result<(), crate::GuardError> {
+    lock_at(git_dir, None)
+}
+
+/// `caller_worktree` is the worktree the invocation actually ran in. It differs
+/// from `git_dir.parent()` when `.git` is a gitfile pointing elsewhere.
+pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), crate::GuardError> {
     // Skip only for a real root operator (root can chown anything back, so
     // the lock would just impede them). is_sudo()/AT_SECURE is the wrong
     // gate here: file-capability host-exec sets AT_SECURE for every agent
     // git invocation, which disabled the lock in exactly the deployment it
     // protects (observed: .git/index left agent-owned and agent-writable).
     if nix::unistd::geteuid().as_raw() == 0 {
-        return;
+        return Ok(());
     }
     let toplevel = match git_dir.parent() {
         Some(p) => p.to_path_buf(),
-        None => return,
+        None => return Ok(()),
     };
 
-    // Scope: the lock protects repositories the guard is responsible for
-    // (see lock_in_scope). Any other repo is left alone.
+    // Scope: the guard grants the Git identity access only where it owns a
+    // root-owned policy tree to protect. An out-of-scope repo is left alone
+    // and real Git runs there as the calling uid with no capability, so no
+    // grant is ever written to a caller-chosen path (REQ-GGUARD-213, S4).
     if !lock_in_scope(&toplevel) {
-        return;
+        return Ok(());
     }
 
-    // 1. Recursive tree paths (e.g. .git/ minus its object stores)
+    // The ownership split is what lets the dedicated Git identity run real
+    // Git at all. Without a provisioned wsgit identity the tree stays
+    // root-owned and the exec path refuses to run real Git.
+    let wsgit = crate::wsgit::wsgit_ids();
+    if let Some((uid, _)) = wsgit {
+        let agent = fs::metadata(&toplevel)
+            .map(|m| Uid::from_raw(m.st_uid()))
+            .unwrap_or_else(|_| Uid::from_raw(0));
+        // `rev-parse --absolute-git-dir` always resolves a `.git` gitfile to
+        // its target directory, so the gitfile itself would never be owned.
+        // Pass the gitfile when the worktree has one: it is a root-owned
+        // policy file (REQ-GGUARD-211, S3), and apply() follows its pointer
+        // to the real git dir afterwards.
+        let gitfile = caller_worktree.unwrap_or(&toplevel).join(".git");
+        let own_target = if fs::symlink_metadata(&gitfile)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            gitfile.as_path()
+        } else {
+            git_dir
+        };
+        let drift = crate::gitown::apply(own_target, uid, agent);
+        if !drift.is_empty() {
+            for d in &drift {
+                eprintln!("guard: git-dir ownership drift: {d}");
+            }
+            return Err(crate::GuardError::GuardUnavailable(format!(
+                "the Git ownership split could not be applied to {}; \
+                 real Git was not run. Run sudo make deploy-guard.",
+                git_dir.display()
+            )));
+        }
+    }
+
+    // 1. Recursive tree paths. The git dir uses the ownership split
+    // (REQ-GGUARD-188/189/190): root owns policy paths, wsgit owns mutable
+    // state.
     for entry in crate::LOCKED_RECURSIVE_TREE_PATHS {
         if *entry == ".git" {
-            lock_tree(git_dir, git_dir);
+            if wsgit.is_none() {
+                lock_tree(git_dir, git_dir);
+            }
         } else {
             let path = toplevel.join(entry);
             if path.exists() {
@@ -150,15 +203,16 @@ pub fn lock(git_dir: &Path) {
     // root-gated workspace-yaml-edit binary (SPEC-YAML-EDIT); there is
     // no unseal skip list.
     lock_worktree_globs(&toplevel);
+    Ok(())
 }
 
 /// True when the ownership lock applies to the repo at `toplevel`: repos
 /// inside the recorded workspace root, and clones of provisioned remotes
 /// outside the workspace (H4). Any other repo (scratch clones, test
-/// sandboxes under /tmp, upstream checkouts) is out of scope: locking it
-/// would break ordinary agent workflows without protecting anything the
-/// guard enforces on.
-fn lock_in_scope(toplevel: &Path) -> bool {
+/// sandboxes under /tmp, upstream checkouts) is out of scope: it has no
+/// root-owned policy tree to protect, so real Git runs there as the calling
+/// uid with no capability and no grant (REQ-GGUARD-213, S4).
+pub(crate) fn lock_in_scope(toplevel: &Path) -> bool {
     let s = toplevel.to_string_lossy().to_string();
     crate::wsroot::is_workspace_path(&s) || crate::remote::repo_targets_provisioned_host(&s)
 }
@@ -298,12 +352,28 @@ fn lock_tree(path: &Path, git_dir: &Path) {
     }
 }
 
+/// Root-ownership lock for a policy subtree, used by the ownership split
+/// (REQ-GGUARD-188). Hook files keep their executable mode.
+pub(crate) fn lock_root_tree(path: &Path, git_dir: &Path) {
+    lock_tree(path, git_dir);
+}
+
 /// Resolve the absolute git dir for this invocation. Called ONCE per
 /// guard invocation from main.rs; both lock passes reuse the result.
 /// `location` is the leading global location options from the parse
 /// (REQ-GGUARD-011), so the lock follows the same repository the real Git
 /// child will operate on.
 pub fn resolve_git_dir(location: &[OsString]) -> Option<PathBuf> {
+    rev_parse_path(location, "--absolute-git-dir")
+}
+
+/// The caller's worktree top level. For a `.git` gitfile this is the directory
+/// holding the gitfile, not the parent of the git dir it points at.
+pub fn resolve_worktree(location: &[OsString]) -> Option<PathBuf> {
+    rev_parse_path(location, "--show-toplevel")
+}
+
+fn rev_parse_path(location: &[OsString], flag: &str) -> Option<PathBuf> {
     let mut cmd = Command::new(GIT_ORIGINAL_PATH);
     crate::agent_identity::apply_agent_hardened_git_env(&mut cmd, false);
     // Preserve repo-location env overrides; env_clear would drop them and
@@ -313,11 +383,7 @@ pub fn resolve_git_dir(location: &[OsString]) -> Option<PathBuf> {
             cmd.env(var, v);
         }
     }
-    let out = cmd
-        .args(location)
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
-        .ok()?;
+    let out = cmd.args(location).args(["rev-parse", flag]).output().ok()?;
     if !out.status.success() {
         return None;
     }

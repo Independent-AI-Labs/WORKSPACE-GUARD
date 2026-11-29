@@ -96,7 +96,7 @@ The core insight: if the _real_ binary is mode 0700 root:root and the _guard_ bi
 ### 5. Audit Logging
 
 - **REQ-GGUARD-080**: Every blocked operation shall be logged only to the
-  authoritative root-owned `/var/log/workspace-guard/git-<real-uid>.log`; no
+  authoritative root-owned `/var/lib/workspace-guard/audit/git-<real-uid>.log`; no
   audit log or mirror may be written under a user-writable directory.
 - **REQ-GGUARD-081**: Audit records shall use the versioned canonical byte
   encoding from detailed REQ-GGUARD-091 and include timestamp, event/exit class,
@@ -109,7 +109,7 @@ The core insight: if the _real_ binary is mode 0700 root:root and the _guard_ bi
   stderr and on `/dev/tty` only when it is a distinct controlling terminal;
   terminal sameness shall use terminal/session identity rather than inode or
   pathname identity, and delivery failure shall not alter the original outcome.
-- **REQ-GGUARD-084**: `/var/log/workspace-guard/` shall be `root:root` mode
+- **REQ-GGUARD-084**: `/var/lib/workspace-guard/audit/` shall be `root:root` mode
   `0750`; per-UID Git audit files shall be `root:root` mode `0600`.
 - **REQ-GGUARD-085**: Audit and diagnostic evidence shall remain complete and
   reversibly encoded without redaction, masking, omission, hashing, or
@@ -230,4 +230,6 @@ The following are explicitly out of scope:
 | REQ-GGUARD-124-125 | Resource and descriptor limits                   |
 | REQ-GGUARD-140-144 | Deployment (`bootstrap_rust_guard.sh`, installer) |
 | REQ-GGUARD-160-162 | Framework architecture                           |
+| REQ-GGUARD-185-199 | Dedicated Git execution identity (`SPEC-GIT-WSGIT`, ADR-0001) |
+| REQ-GGUARD-210-216 | Git identity attack-surface controls (`SPEC-GIT-WSGIT` §13) |
 | REQ-GGUARD-200-205 | Exclusive execution posture (`SPEC-EXEC-POLICY`) |

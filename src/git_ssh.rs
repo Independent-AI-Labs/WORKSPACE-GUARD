@@ -1,30 +1,35 @@
 #![deny(unsafe_code)]
-//! Git SSH wrapper: exec ssh authenticated by a root-provisioned per-user
-//! ed25519 key, without ever writing key material to agent-readable disk.
-//! Installed as /usr/lib/workspace-guard/git-ssh-wrapper with cap_dac_override.
+//! Git SSH wrapper: exec ssh authenticated through a provisioned ssh-agent
+//! socket, without ever writing key material to agent-readable disk.
+//! Installed as /usr/lib/workspace-guard/git-ssh-wrapper with NO file
+//! capability (REQ-GGUARD-193). Inside the guarded child tree it runs as the
+//! dedicated `wsgit` identity, which holds no capability and cannot read any
+//! private key.
 //!
 //! Two controls (H3):
-//!   1. Key isolation: the wrapper reads the root-owned key via its file
-//!      capability and pipes it straight into an ssh-agent it owns
-//!      (`ssh-add -` on stdin). ssh then authenticates through the agent
-//!      socket (`-o IdentityAgent=`), so no `-i` staging copy exists for
-//!      the agent to read and reuse with a plain ssh client.
+//!   1. Key isolation: the wrapper never reads private key material. As the
+//!      Git identity it forwards the provisioned per-user agent socket
+//!      (`-o IdentityAgent=`), so no key file is opened and no `-i` staging
+//!      copy exists. A non-`wsgit` caller keeps the prior load-into-agent
+//!      path for its own uid.
 //!   2. Argv allowlist: the wrapper refuses any invocation that is not
 //!      exactly git's transport form
 //!      `ssh [-p port] [-o SendEnv=GIT_PROTOCOL] [-4|-6] user@host <cmd>`
 //!      with user/host inside config/git_ssh_allowlist.yaml and <cmd> a
 //!      quoted `git-upload-pack`/`git-receive-pack` with a safe path
-//!      charset. No port forwards, no interactive sessions, no other
-//!      hosts.
+//!      charset. No port forwards, no interactive sessions, no other hosts.
 //!
-//! Residual: the agent can point its own ssh at the wrapper-managed agent
-//! socket and authenticate as itself to any host that accepts the
-//! provisioned key, but it can never extract the private key (ssh-agent
-//! does not export key material). Server-side receive hooks (H4) are the
-//! enforcement layer for where pushes may land.
+//! The `--origin-user` flag names whose provisioned credentials to use. It is
+//! honored ONLY when the wrapper's own uid is `wsgit`; an agent cannot become
+//! `wsgit`, so the flag cannot select another user's key.
+//!
+//! Host-key trust lives in the persistent `wsgit`-owned state directory
+//! `/var/lib/workspace-guard-wsgit`, not tmpfs `/run`, so pinning survives
+//! reboot (REQ-GGUARD-193, surface S14).
 
 use std::ffi::{CString, OsString};
 use std::io::Write;
+use std::os::linux::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -32,14 +37,23 @@ use std::process::{self, Command, Stdio};
 
 use nix::unistd::{chown, execv, getuid, Uid, User};
 
+#[path = "git_ssh_args.rs"]
+mod ssh_args;
+
 const SSH_BIN: &str = "/usr/bin/ssh";
 const SSH_AGENT_BIN: &str = "/usr/bin/ssh-agent";
 const SSH_ADD_BIN: &str = "/usr/bin/ssh-add";
 const KEY_ROOT: &str = "/usr/lib/workspace-guard/ssh-keys";
 const STAGE_DIR_NAME: &str = "workspace-guard";
 const AGENT_SOCK_NAME: &str = "agent.sock";
-
-include!(concat!(env!("OUT_DIR"), "/git_ssh_config.rs"));
+const KNOWN_HOSTS_NAME: &str = "known_hosts";
+const WSGIT_USER: &str = "wsgit";
+const WSGIT_RUNTIME: &str = "/run/workspace-guard-wsgit";
+const WSGIT_STATE_DIR: &str = "/var/lib/workspace-guard-wsgit";
+const ORIGIN_USER_FLAG: &str = "--origin-user";
+/// Guard-owned session marker. Must match `SESSION_ENV` in the guard binary
+/// (git-guard/src/main.rs); the two are separate crate roots.
+const SESSION_ENV: &str = "WORKSPACE_GUARD_SESSION";
 
 #[derive(Debug, PartialEq)]
 enum AgentState {
@@ -53,6 +67,47 @@ fn valid_username(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn wsgit_uid() -> Option<Uid> {
+    User::from_name(WSGIT_USER).ok().flatten().map(|u| u.uid)
+}
+
+/// REQ-GGUARD-216 (S18): the Git identity is recognised by uid **and** the
+/// guard-owned session marker, never by uid alone. The marker is injected by
+/// the guard after the caller's copy is dropped, so a caller cannot forge it.
+/// Mirrors `wsgit::is_wsgit_caller()` in the guard binary.
+fn is_wsgit() -> bool {
+    let uid_matches = match wsgit_uid() {
+        Some(uid) => getuid() == uid,
+        None => false,
+    };
+    uid_matches && std::env::var_os(SESSION_ENV).is_some_and(|v| v == "1")
+}
+
+/// Remove the origin-user flag from the incoming argv and return its value.
+/// The flag is rejected for every caller that is not the Git identity.
+fn take_origin_user(args: &mut Vec<OsString>) -> Result<Option<String>, String> {
+    let pos = args
+        .iter()
+        .position(|a| a.to_string_lossy() == ORIGIN_USER_FLAG);
+    let Some(i) = pos else {
+        return Ok(None);
+    };
+    if !is_wsgit() {
+        return Err(format!(
+            "{ORIGIN_USER_FLAG} is only valid inside the guarded Git identity"
+        ));
+    }
+    let name = args
+        .get(i + 1)
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| format!("missing value after {ORIGIN_USER_FLAG}"))?;
+    if !valid_username(&name) {
+        return Err(format!("bad origin user: {name}"));
+    }
+    args.drain(i..i + 2);
+    Ok(Some(name))
 }
 
 fn provisioned_key_path(username: &str) -> Option<PathBuf> {
@@ -93,17 +148,74 @@ fn fs_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 fn runtime_base(uid: Uid) -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
+    runtime_base_from(std::env::var_os("XDG_RUNTIME_DIR"), uid)
+}
+
+/// Explicit-parameter form so the preference is testable without mutating
+/// process env.
+fn runtime_base_from(xdg: Option<OsString>, uid: Uid) -> PathBuf {
+    xdg.map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", uid.as_raw())))
 }
 
+/// The Git identity uses a provisioned, private runtime directory. It is
+/// created by systemd-tmpfiles as `wsgit:wsgit 0700`; the wrapper never
+/// creates it, so a missing directory is a provisioning failure, not a
+/// world-writable substitute.
 fn runtime_dir(uid: Uid) -> Result<PathBuf, std::io::Error> {
+    if is_wsgit() {
+        let dir = PathBuf::from(WSGIT_RUNTIME);
+        let meta = std::fs::metadata(&dir)?;
+        if !meta.is_dir()
+            || meta.st_uid() != uid.as_raw()
+            || meta.permissions().mode() & 0o777 != 0o700
+        {
+            return Err(std::io::Error::other(
+                "wsgit runtime dir must be wsgit-owned 0700; run sudo make deploy-guard",
+            ));
+        }
+        return Ok(dir);
+    }
     let dir = runtime_base(uid).join(STAGE_DIR_NAME);
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     let _ = chown(&dir, Some(uid), None);
     Ok(dir)
+}
+
+/// The persistent Git-identity state directory holds host-key trust. It is
+/// provisioned `wsgit:wsgit 0700` and survives reboot, unlike tmpfs `/run`.
+/// The wrapper never creates it: a missing directory is a provisioning
+/// failure, not a world-writable substitute.
+fn state_dir(uid: Uid) -> Result<PathBuf, std::io::Error> {
+    let dir = PathBuf::from(WSGIT_STATE_DIR);
+    let meta = std::fs::metadata(&dir)?;
+    if !meta.is_dir() || meta.st_uid() != uid.as_raw() || meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(std::io::Error::other(
+            "wsgit state dir must be wsgit-owned 0700; run sudo make deploy-guard",
+        ));
+    }
+    Ok(dir)
+}
+
+/// The Git identity forwards the provisioned per-user agent socket. It never
+/// reads key material and never spawns its own agent: an uncapped `wsgit`
+/// process cannot read a root-owned `0600` key (REQ-GGUARD-193, S6).
+fn forwarded_agent_socket() -> Result<PathBuf, String> {
+    let sock = std::env::var_os("SSH_AUTH_SOCK")
+        .ok_or("SSH_AUTH_SOCK is not set; the provisioned agent socket was not forwarded")?;
+    let path = PathBuf::from(sock);
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("provisioned agent socket unreachable: {e}"))?;
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_socket() {
+        return Err("SSH_AUTH_SOCK does not name a socket".into());
+    }
+    if ssh_add_probe(&path) == AgentState::Dead {
+        return Err("provisioned agent socket is not responsive".into());
+    }
+    Ok(path)
 }
 
 fn ssh_add_probe(sock: &Path) -> AgentState {
@@ -177,108 +289,21 @@ fn ensure_agent_with_key(uid: Uid, key: &Path) -> Result<PathBuf, String> {
     Ok(sock)
 }
 
-fn is_safe_repo_path(inner: &str) -> bool {
-    !inner.is_empty()
-        && inner.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || c == '.'
-                || c == '_'
-                || c == '/'
-                || c == '-'
-                || c == '~'
-                || c == '+'
-        })
-}
-
-fn valid_git_command(cmd: &str) -> bool {
-    for prefix in ["git-upload-pack '", "git-receive-pack '"] {
-        if let Some(rest) = cmd.strip_prefix(prefix) {
-            if let Some(inner) = rest.strip_suffix('\'') {
-                return is_safe_repo_path(inner);
-            }
-        }
-    }
-    false
-}
-
-fn valid_host_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-}
-
-fn validate_ssh_args(args: &[OsString]) -> Result<(), String> {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let s = args[i].to_string_lossy().to_string();
-        match s.as_str() {
-            "-p" => {
-                let port = args
-                    .get(i + 1)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .ok_or("missing port after -p")?;
-                if port.is_empty() || port.len() > 5 || !port.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(format!("bad -p port: {port}"));
-                }
-                i += 2;
-            }
-            "-o" => {
-                let opt = args
-                    .get(i + 1)
-                    .map(|o| o.to_string_lossy().to_string())
-                    .ok_or("missing value after -o")?;
-                if opt != "SendEnv=GIT_PROTOCOL" {
-                    return Err(format!("-o option not allowed: {opt}"));
-                }
-                i += 2;
-            }
-            "-4" | "-6" => i += 1,
-            _ if s.starts_with('-') => return Err(format!("ssh option not allowed: {s}")),
-            _ => {
-                positionals.push(s);
-                i += 1;
-            }
-        }
-    }
-    if positionals.len() != 2 {
-        return Err(format!(
-            "expected user@host and command, got {} positional(s)",
-            positionals.len()
-        ));
-    }
-    let dest = &positionals[0];
-    let (user, host) = dest
-        .split_once('@')
-        .ok_or_else(|| format!("destination not user@host: {dest}"))?;
-    if !valid_host_token(user) || !valid_host_token(host) {
-        return Err(format!("bad destination charset: {dest}"));
-    }
-    if !GIT_SSH_ALLOWED_USERS.contains(&user) {
-        return Err(format!("ssh user not allowed: {user}"));
-    }
-    if !GIT_SSH_ALLOWED_HOSTS.contains(&host) {
-        return Err(format!("ssh host not allowed: {host}"));
-    }
-    let cmd = &positionals[1];
-    if !valid_git_command(cmd) {
-        return Err(format!("remote command not allowed: {cmd}"));
-    }
-    Ok(())
-}
-
 fn cstring_arg(arg: &OsString) -> CString {
     CString::new(arg.as_bytes()).unwrap_or_else(|_| CString::new("ssh").unwrap())
 }
 
-/// Build the ssh argv. IdentityFile is required even though the key
-/// comes from the agent: with IdentitiesOnly=yes and no configured
-/// identity file, ssh offers zero keys and the server rejects with
-/// publickey-denied (observed 2026-07-22: pushes failed despite the
-/// agent holding the provisioned key). Pointing IdentityFile at the
-/// provisioned .pub makes ssh offer exactly that key from our agent;
-/// the private half stays root-only.
-fn build_ssh_argv(sock: &Path, pubkey: &Path, incoming: &[OsString]) -> Vec<CString> {
+/// Build the ssh argv. IdentityFile is required even though the key comes
+/// from the agent: with IdentitiesOnly=yes and no configured identity file,
+/// ssh offers zero keys and the server rejects with publickey-denied.
+/// UserKnownHostsFile is pinned into the private runtime directory so ssh
+/// never writes into the agent's root-owned `~/.ssh`.
+fn build_ssh_argv(
+    sock: &Path,
+    pubkey: &Path,
+    known_hosts: &Path,
+    incoming: &[OsString],
+) -> Vec<CString> {
     let mut argv: Vec<CString> = vec![
         CString::new("ssh").expect("argv0"),
         CString::new("-F").expect("-F"),
@@ -291,6 +316,12 @@ fn build_ssh_argv(sock: &Path, pubkey: &Path, incoming: &[OsString]) -> Vec<CStr
         CString::new(format!("IdentityAgent={}", sock.to_string_lossy())).expect("IdentityAgent"),
         CString::new("-o").expect("-o flag"),
         CString::new("StrictHostKeyChecking=accept-new").expect("StrictHostKeyChecking"),
+        CString::new("-o").expect("-o flag"),
+        CString::new(format!(
+            "UserKnownHostsFile={}",
+            known_hosts.to_string_lossy()
+        ))
+        .expect("UserKnownHostsFile"),
     ];
     for arg in incoming {
         argv.push(cstring_arg(arg));
@@ -299,40 +330,89 @@ fn build_ssh_argv(sock: &Path, pubkey: &Path, incoming: &[OsString]) -> Vec<CStr
 }
 
 fn main() {
-    let user = match User::from_uid(getuid()) {
+    let mut incoming: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let origin = match take_origin_user(&mut incoming) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("git-ssh-wrapper: refused: {e}");
+            process::exit(2);
+        }
+    };
+    if let Err(e) = ssh_args::validate_ssh_args(&incoming) {
+        eprintln!("git-ssh-wrapper: refused: {e}");
+        process::exit(2);
+    }
+
+    let caller = match User::from_uid(getuid()) {
         Ok(Some(u)) => u,
         _ => {
             eprintln!("git-ssh-wrapper: cannot resolve user");
             process::exit(2);
         }
     };
-    let username = &user.name;
-    let source_key = match provisioned_key_path(username) {
+    let username = match origin {
+        Some(name) => name,
+        None => {
+            if is_wsgit() {
+                eprintln!("git-ssh-wrapper: {ORIGIN_USER_FLAG} is required for the Git identity");
+                process::exit(2);
+            }
+            caller.name.clone()
+        }
+    };
+    let source_key = match provisioned_key_path(&username) {
         Some(k) => k,
         None => {
-            eprintln!("git-ssh-wrapper: no provisioned key for user {}", username);
+            eprintln!("git-ssh-wrapper: no provisioned key for user {username}");
             process::exit(2);
         }
     };
 
-    let incoming: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if let Err(e) = validate_ssh_args(&incoming) {
-        eprintln!("git-ssh-wrapper: refused: {e}");
-        process::exit(2);
-    }
-
-    let sock = match ensure_agent_with_key(user.uid, &source_key) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("git-ssh-wrapper: {e}");
-            process::exit(2);
+    // The Git identity holds no capability and no key ACL: it forwards the
+    // provisioned agent socket and never opens key material (REQ-GGUARD-193).
+    // Host-key trust lives in the persistent state dir so pinning survives
+    // reboot. A non-wsgit caller keeps the prior load-into-agent path.
+    let wsgit = is_wsgit();
+    let sock = if wsgit {
+        match forwarded_agent_socket() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("git-ssh-wrapper: {e}");
+                process::exit(2);
+            }
+        }
+    } else {
+        match ensure_agent_with_key(caller.uid, &source_key) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("git-ssh-wrapper: {e}");
+                process::exit(2);
+            }
         }
     };
+    let trust_dir = if wsgit {
+        match state_dir(caller.uid) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("git-ssh-wrapper: cannot prepare state dir: {e}");
+                process::exit(2);
+            }
+        }
+    } else {
+        match runtime_dir(caller.uid) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("git-ssh-wrapper: cannot prepare runtime dir: {e}");
+                process::exit(2);
+            }
+        }
+    };
+    let known_hosts = trust_dir.join(KNOWN_HOSTS_NAME);
 
     let ssh = CString::new(SSH_BIN).expect("ssh path");
     let mut pubkey = source_key.clone().into_os_string();
     pubkey.push(".pub");
-    let argv = build_ssh_argv(&sock, Path::new(&pubkey), &incoming);
+    let argv = build_ssh_argv(&sock, Path::new(&pubkey), &known_hosts, &incoming);
 
     if execv(&ssh, &argv).is_err() {
         eprintln!("git-ssh-wrapper: execv {} failed", SSH_BIN);
@@ -341,157 +421,5 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn valid_username_accepts_agent() {
-        assert!(valid_username("agent"));
-        assert!(valid_username("builder-1"));
-    }
-
-    #[test]
-    fn valid_username_rejects_empty_and_slash() {
-        assert!(!valid_username(""));
-        assert!(!valid_username("../root"));
-        assert!(!valid_username("a/b"));
-    }
-
-    #[test]
-    fn provisioned_key_path_rejects_bad_username() {
-        assert!(provisioned_key_path("").is_none());
-        assert!(provisioned_key_path("bad/name").is_none());
-    }
-
-    #[test]
-    fn runtime_base_prefers_xdg_runtime_dir() {
-        std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
-        assert_eq!(
-            runtime_base(Uid::from_raw(1000)),
-            PathBuf::from("/run/user/1000")
-        );
-        std::env::remove_var("XDG_RUNTIME_DIR");
-    }
-
-    #[test]
-    fn validate_accepts_git_upload_pack() {
-        let args = os(&[
-            "git@github.com",
-            "git-upload-pack '/Independent-AI-Labs/WORKSPACE-GUARD.git'",
-        ]);
-        assert!(validate_ssh_args(&args).is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_git_protocol_and_port() {
-        let args = os(&[
-            "-p",
-            "22",
-            "-o",
-            "SendEnv=GIT_PROTOCOL",
-            "-4",
-            "git@github.com",
-            "git-receive-pack '/org/repo.git'",
-        ]);
-        assert!(validate_ssh_args(&args).is_ok());
-    }
-
-    #[test]
-    fn validate_rejects_unknown_host() {
-        let args = os(&["git@evil.example.com", "git-upload-pack '/org/repo.git'"]);
-        let err = validate_ssh_args(&args).unwrap_err();
-        assert!(err.contains("host not allowed"), "unexpected: {err}");
-    }
-
-    #[test]
-    fn validate_rejects_unknown_user() {
-        let args = os(&["root@github.com", "git-upload-pack '/org/repo.git'"]);
-        let err = validate_ssh_args(&args).unwrap_err();
-        assert!(err.contains("user not allowed"), "unexpected: {err}");
-    }
-
-    #[test]
-    fn validate_rejects_interactive_session() {
-        let args = os(&["git@github.com"]);
-        assert!(validate_ssh_args(&args).is_err());
-    }
-
-    #[test]
-    fn validate_rejects_port_forward() {
-        let args = os(&[
-            "-L",
-            "8080:localhost:80",
-            "git@github.com",
-            "git-upload-pack '/org/repo.git'",
-        ]);
-        assert!(validate_ssh_args(&args).is_err());
-    }
-
-    #[test]
-    fn validate_rejects_option_injection() {
-        let args = os(&[
-            "-o",
-            "ProxyCommand=/tmp/x",
-            "git@github.com",
-            "git-upload-pack '/org/repo.git'",
-        ]);
-        assert!(validate_ssh_args(&args).is_err());
-    }
-
-    #[test]
-    fn validate_rejects_shell_injection_in_command() {
-        let args = os(&[
-            "git@github.com",
-            "git-upload-pack '/org/repo.git'; rm -rf /; '",
-        ]);
-        assert!(validate_ssh_args(&args).is_err());
-        let args2 = os(&["git@github.com", "git-upload-pack '/org/repo.git' extra"]);
-        assert!(validate_ssh_args(&args2).is_err());
-    }
-
-    #[test]
-    fn argv_pins_identity_file_when_identities_only() {
-        let args = os(&["git@github.com", "git-upload-pack '/org/repo.git'"]);
-        let argv = build_ssh_argv(
-            Path::new("/run/user/1000/workspace-guard/agent.sock"),
-            Path::new("/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519.pub"),
-            &args,
-        );
-        let joined: Vec<String> = argv
-            .iter()
-            .map(|c| c.to_string_lossy().into_owned())
-            .collect();
-        assert!(joined.iter().any(|a| a == "IdentitiesOnly=yes"));
-        assert!(
-            joined
-                .iter()
-                .any(|a| a == "IdentityFile=/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519.pub"),
-            "IdentityFile missing: {joined:?}"
-        );
-        assert!(
-            joined
-                .iter()
-                .any(|a| a == "IdentityAgent=/run/user/1000/workspace-guard/agent.sock"),
-            "IdentityAgent missing: {joined:?}"
-        );
-        assert_eq!(
-            joined.last().map(String::as_str),
-            Some("git-upload-pack '/org/repo.git'")
-        );
-    }
-
-    #[test]
-    fn validate_rejects_bad_port() {
-        let args = os(&[
-            "-p",
-            "22;id",
-            "git@github.com",
-            "git-upload-pack '/org/repo.git'",
-        ]);
-        assert!(validate_ssh_args(&args).is_err());
-    }
-}
+#[path = "git_ssh_tests.rs"]
+mod tests;

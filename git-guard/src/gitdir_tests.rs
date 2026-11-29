@@ -8,8 +8,15 @@ fn needs_lock_flags_non_root_owned() {
 }
 
 #[test]
-fn lock_does_not_panic_on_nonexistent_git_dir() {
-    lock(Path::new("/nonexistent-gitdir-1234"));
+fn lock_leaves_out_of_scope_git_dir_alone() {
+    // REQ-GGUARD-213 (S4): an out-of-scope repo gets no grant and no lock.
+    // Real Git runs there as the calling uid with no capability, so the guard
+    // never writes access to a caller-chosen path.
+    let result = lock(Path::new("/nonexistent-gitdir-1234"));
+    assert!(
+        result.is_ok(),
+        "out-of-scope repo must not be granted: {result:?}"
+    );
 }
 
 #[test]

@@ -62,11 +62,12 @@ teardown_file() {
 
 setup() {
     guard_setup
-    AUDIT_LOG=/var/log/workspace-guard/current
+    AUDIT_DIR=/var/lib/workspace-guard/audit
+    AUDIT_LOG="$AUDIT_DIR/shell-$(id -u).log"
 }
 
 reset_audit_log() {
-    install -d -m 0755 -o root -g root /var/log/workspace-guard
+    install -d -m 0750 -o root -g root "$AUDIT_DIR"
     if [ ! -e "$AUDIT_LOG" ]; then
         install -m 0600 -o root -g root /dev/null "$AUDIT_LOG"
     fi
@@ -962,7 +963,7 @@ line2" ]
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"|blocked rule: suppress-pipe|uid="* ]]
+    [[ "$output" == *"|reason=blocked%20rule:%20suppress-pipe"* ]]
 }
 
 @test "shell-guard: audit line records the working directory" {
@@ -972,7 +973,7 @@ line2" ]
     run shg -c 'somecmd | tail'
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
-    [[ "$output" == *"|$TEST_TMPDIR|"* ]]
+    [[ "$output" == *"|cwd=$TEST_TMPDIR|"* ]]
 }
 
 @test "shell-guard: audit redacts NAME=value tokens" {
@@ -1007,7 +1008,7 @@ line2" ]
     run shg "$TEST_TMPDIR/trusted-audit/t.sh"
     [ "$status" -eq 1 ]
     run cat "$AUDIT_LOG"
-    [[ "$output" == *"blocked rule: suppress-pipe"* ]]
+    [[ "$output" == *"reason=blocked%20rule:%20suppress-pipe"* ]]
 }
 
 @test "shell-guard: non-root invocation audits to the root-owned sink" {
@@ -1019,7 +1020,16 @@ line2" ]
     run su -s /bin/sh shg-bats-user -c "$PUBLIC_SHG -c 'somecmd | tail'"
     [ "$status" -eq 1 ]
     [[ "$output" == *"BLOCKED"* ]]
-    run cat "$AUDIT_LOG"
+    # REQ-SHG-500: the filename derives from the invoking real UID, so the
+    # evidence lands in that user's own root-owned file, not root's.
+    local other_uid other_log
+    other_uid="$(id -u shg-bats-user)"
+    other_log="$AUDIT_DIR/shell-$other_uid.log"
+    [ "$other_uid" != "$(id -u)" ]
+    run cat "$other_log"
     [ "$status" -eq 0 ]
-    [[ "$output" == *"blocked rule: suppress-pipe"* ]]
+    [[ "$output" == *"reason=blocked%20rule:%20suppress-pipe"* ]]
+    [[ "$output" == *"|uid=$other_uid|"* ]]
+    [ "$(stat -c '%U:%G' "$other_log")" = "root:root" ]
+    [ "$(stat -c '%a' "$other_log")" = "600" ]
 }

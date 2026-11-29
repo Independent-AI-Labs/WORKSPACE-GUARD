@@ -64,7 +64,7 @@ Pipeline:
    (`res/provided-host-paths.txt`). Deploy the consumer first
    (`sudo make deploy-ci`). To install anyway:
    `sudo make deploy-guard GUARD_PREFLIGHT_OVERRIDE="<reason, 20+ chars>"`;
-   the override is written to `/var/log/workspace-guard/current` first.
+   the override is written to `/var/lib/workspace-guard/audit/shell-0.log` first.
 5. The tree is published to `/var/lib/workspace-guard/deploy/current`; the
    installers run from there. The run writes `deployed-release` and an audit
    line, then runs `shell-guard-check` and `check-guard-host-exec-readonly`.

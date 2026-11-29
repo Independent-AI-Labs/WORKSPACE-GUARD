@@ -651,8 +651,10 @@ performs no redaction.
 
 ### 10.2 Log Location and Timing
 
-`/var/log/workspace-guard/shell-<real-uid>.log`, opened only within the verified
+`/var/lib/workspace-guard/audit/shell-<real-uid>.log`, opened only within the verified
 root-owned non-agent-writable audit directory. No HOME log or mirror is created.
+The sink is not placed under `/var/log`, which is `root:syslog 0775` on
+Debian/Ubuntu and so is group-writable.
 The decimal UID comes directly from kernel `getuid()`. Directory-fd opening,
 no-follow regular-file verification, `root:root` exact `0600`, locking, atomic
 record append, sync, and failure diagnostics follow SPEC-GIT-GUARD §7.2. The file
