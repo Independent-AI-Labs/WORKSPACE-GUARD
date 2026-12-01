@@ -1,28 +1,14 @@
 #!/usr/bin/env bash
-# install-lock-runtime: root-only contain-via-guard installer.
-#
-# Implements docs/specifications/SPEC-BINARY-LOCK.md section 4.2:
-# seals the original binary into the shared sealed tree
-# (/usr/lib/workspace-guard/sealed/<basename>, 0700 root:root, chattr +i),
-# stages the generic guard binary, dpkg-diverts the original to the sealed
-# package slot (/usr/lib/workspace-guard/sealed/pkg/<basename>), then
-# atomic-mv replaces <path> with the pre-staged guard so <path> is never
-# empty for more than one rename operation. Records state for
-# uninstall-lock-runtime.
-#
-# Idempotent: re-running on an already-locked host detects completed
-# paths and skips them. State lives under /usr/lib/workspace-binary-guard/.
-#
-# Usage:
-#   scripts/install-lock-runtime            # apply lock
-#   scripts/install-lock-runtime --dry-run # report without changing
-#   scripts/install-lock-runtime -h|--help
-#
-# Exit codes:
-#   0  all lock-surface binaries contained (or already contained)
-#   1  one or more binaries failed containment (rolled back per binary)
-#   2  not root, missing res/binary-lock.yaml, or bad arguments
-#   3  chattr binary present but immutable flag could not be applied
+# install-lock-runtime: root-only contain-via-guard installer (SPEC-BINARY-LOCK 4.2).
+# Seals the original into /usr/lib/workspace-guard/sealed/<basename> (0700
+# root:root, chattr +i), stages the guard, dpkg-diverts the original to
+# sealed/pkg/<basename>, then atomic-mv fills <path> so it is never empty for
+# more than one rename. Records state for uninstall-lock-runtime under
+# /usr/lib/workspace-binary-guard/. Idempotent: completed paths are skipped.
+# Usage: scripts/install-lock-runtime [--dry-run|-n] [-h|--help]
+# Exit: 0 all contained (or already), 1 containment failure (rolled back per
+#       binary), 2 not root / missing res/binary-lock.yaml / bad args,
+#       3 chattr present but immutable flag could not be applied.
 
 set -euo pipefail
 
@@ -49,10 +35,9 @@ register_temp() {
     _TEMP_FILES+=("$1")
 }
 cleanup_temps() {
-    local f rc
+    local f
     for f in "${_TEMP_FILES[@]+"${_TEMP_FILES[@]}"}"; do
         rm -f "$f" 2>"$DEVNULL"
-        rc=$?
     done
 }
 trap cleanup_temps EXIT
@@ -325,13 +310,22 @@ while IFS= read -r path; do
 
     real="$(sealed_path "$path")"
     legacy_real="${path}.real"
-    legacy_distrib="${path}.distrib"
 
     # Idempotency: sealed copy (0700) AND $path is guard AND diverted.
     # All probes read the pre-collected batch arrays (no per-binary spawns).
     already=0
     if [[ -f "$real" ]]; then
         real_mode="${REAL_MODE["$real"]:-?}"
+        # 0710 is the shell/git guard execute-ACL form (REQ-GGUARD-211), not the
+        # binary lock's 0700. Such a path belongs to another layer. Re-locking it
+        # would replace a working guard with a deny-non-root binary guard and
+        # brick every non-root shell or git invocation. Skip without touching the
+        # divert target or the lock state, so rollback never restores over it.
+        if [[ "$real_mode" == "710" && -n "${SURFACE_IS_GUARD["$path"]:-}" ]]; then
+            echo "  HELD BY ANOTHER GUARD (skip): $path"
+            SKIPPED=$((SKIPPED+1))
+            continue
+        fi
         if [[ "$real_mode" == "700" && -n "${SURFACE_IS_GUARD["$path"]:-}" ]]; then
             if [[ -n "${SURFACE_DIVERTED["$path"]:-}" ]]; then
                 echo "  ALREADY CONTAINED (skip)"
@@ -447,10 +441,9 @@ while IFS= read -r path; do
     fi
 
     # 3h. dpkg-divert so apt upgrades leave <path> alone. --rename moves
-# 3h. dpkg-divert so apt upgrades leave <path> alone. --rename moves
-#     the original to the sealed package slot (required for package-owned
-#     files). After this, <path> is briefly empty. The diverted copy
-#     is sealed in 3i'.
+    #     the original to the sealed package slot (required for package-owned
+    #     files). After this, <path> is briefly empty. The diverted copy
+    #     is sealed in 3i'.
     div_flag=false
     if command -v dpkg-divert; then
         if dpkg-divert --list "$path" 2>"$DEVNULL" | grep -q .; then

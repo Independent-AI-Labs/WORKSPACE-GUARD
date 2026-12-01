@@ -20,6 +20,12 @@ pub enum PolicyKind {
     /// binaries agents must run themselves, e.g. podman.
     #[allow(dead_code)]
     ArgValidateAllUsers,
+    /// Constrains one identity rather than one privilege level. Root and every
+    /// ordinary uid pass; the Git identity (`wsgit`) passes only with the guard
+    /// session marker and the installed SSH wrapper as its parent executable.
+    /// Used for `ssh` and `ssh-add`, which the wrapper must exec as `wsgit`
+    /// (REQ-GGUARD-218, SPEC-GIT-WSGIT S19).
+    GitIdentityOnly,
     #[allow(dead_code)]
     PassThrough,
 }

@@ -202,6 +202,7 @@ fn policy_variant(s: &str) -> &'static str {
         "deny-all-non-root" => "PolicyKind::DenyAllNonRoot",
         "arg-validate" => "PolicyKind::ArgValidate",
         "arg-validate-all" => "PolicyKind::ArgValidateAllUsers",
+        "git-identity-only" => "PolicyKind::GitIdentityOnly",
         "pass-through" => "PolicyKind::PassThrough",
         other => panic!(
             "build.rs: unknown policy string {:?} in res/binary-lock.yaml",

@@ -17,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process;
 
-use nix::unistd::{execve, getuid};
+use nix::unistd::{execve, getppid, getuid, User};
 
 mod policy_types;
 
@@ -31,6 +31,83 @@ include!("../../sealed_paths.rs");
 const EXIT_BLOCKED: i32 = 126;
 const EXIT_NO_POLICY: i32 = 127;
 const EXIT_INTERNAL: i32 = 70;
+
+/// Installed SSH wrapper. The Git identity may reach ssh only through it.
+const GIT_SSH_WRAPPER: &str = "/usr/lib/workspace-guard/git-ssh-wrapper";
+/// Guard-owned session marker, injected after the caller's copy is dropped.
+/// Must match `SESSION_ENV` in the git guard and the SSH wrapper.
+const SESSION_ENV: &str = "WORKSPACE_GUARD_SESSION";
+const WSGIT_USER: &str = "wsgit";
+
+/// REQ-GGUARD-218 (SPEC-GIT-WSGIT S19): only the Git identity is constrained.
+/// Root and every ordinary uid pass, because the provisioned agent runs as
+/// `wsgit` and OpenSSH admits only its own uid or root as a peer, so no other
+/// uid can connect to the socket and none holds a signing oracle to bypass.
+///
+/// Without this, a `wsgit` process could run `ssh -o IdentityAgent=<sock>`
+/// directly and bypass the wrapper's argv and host allowlist.
+fn check_git_identity() -> Option<String> {
+    let wsgit = match User::from_name(WSGIT_USER) {
+        Ok(Some(u)) => Some(u.uid),
+        _ => None,
+    };
+    let marker = env::var_os(SESSION_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
+    // The guard process is a descendant of the wrapper, so Yama permits reading
+    // its executable link. A rogue wsgit process is not the wrapper.
+    let parent = std::fs::read_link(format!("/proc/{}/exe", getppid().as_raw())).ok();
+    git_identity_decision(getuid(), wsgit, marker, parent.as_deref())
+}
+
+/// Explicit-parameter form so every branch is testable without mutating the
+/// process environment or becoming another uid.
+fn git_identity_decision(
+    uid: nix::unistd::Uid,
+    wsgit: Option<nix::unistd::Uid>,
+    marker: bool,
+    parent_exe: Option<&Path>,
+) -> Option<String> {
+    if uid.is_root() {
+        return None;
+    }
+    let Some(wsgit_uid) = wsgit else {
+        return Some("git-identity-only: cannot resolve the wsgit account; failing closed".into());
+    };
+    if uid != wsgit_uid {
+        return None;
+    }
+    if !marker {
+        return Some("git-identity-only: wsgit without the guard session marker".into());
+    }
+    let Some(exe) = parent_exe else {
+        return Some("git-identity-only: cannot read the parent executable".into());
+    };
+    if exe != Path::new(GIT_SSH_WRAPPER) {
+        return Some(format!(
+            "git-identity-only: wsgit parent is not the installed wrapper: {}",
+            exe.display()
+        ));
+    }
+    // The installer seals the wrapper root-owned and immutable. This crate is
+    // deny(unsafe_code) and has no ioctl boundary, so immutability is enforced
+    // at install time; here the ownership, type and mode are re-verified.
+    match std::fs::symlink_metadata(GIT_SSH_WRAPPER) {
+        Ok(m) => {
+            use std::os::linux::fs::MetadataExt;
+            if !m.file_type().is_file() || m.st_uid() != 0 || m.st_mode() & 0o022 != 0 {
+                return Some(
+                    "git-identity-only: the installed wrapper is not a root-owned locked regular file"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => {
+            return Some(format!(
+                "git-identity-only: cannot stat the installed wrapper: {e}"
+            ))
+        }
+    }
+    None
+}
 
 fn main() {
     let argv: Vec<OsString> = env::args_os().collect();
@@ -131,6 +208,17 @@ fn decide(
             if let Some(reason) =
                 check_arg_validate(policy, invoked_name, argv_rest, is_root, false)
             {
+                return Decision::Reject(reason);
+            }
+            let real = real_binary_path(invoked_name);
+            let env = build_sanitized_env(policy, is_root);
+            Decision::Allow {
+                real_path: real,
+                sanitized_env: env,
+            }
+        }
+        PolicyKind::GitIdentityOnly => {
+            if let Some(reason) = check_git_identity() {
                 return Decision::Reject(reason);
             }
             let real = real_binary_path(invoked_name);

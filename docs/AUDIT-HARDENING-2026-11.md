@@ -468,17 +468,23 @@ Remaining:
 - Implement the three operator decisions: DONE. Single-operator isolation
   documented, agent-socket-only SSH, persistent `/var/lib` host-key trust store.
 - Build the persistent per-user ssh-agent service required by agent-socket-only
-  SSH: DONE. `scripts/lib/guard-ssh-agent.sh` plus the
-  `workspace-guard-ssh-agent@.service` template. An uncapped `wsgit` wrapper
-  cannot read root-owned `0600` keys, so the wrapper-spawned-agent flow in
-  SPEC-GIT-IDENTITY 5.2 no longer works. Agent-socket fetch/push is not yet
-  probed (G12/S7); there is no key-read substitute.
+  SSH: **BUILT BUT WRONG, corrected 2026-12-01.**
+  `scripts/lib/guard-ssh-agent.sh` plus the
+  `workspace-guard-ssh-agent@.service` template exist and run. They run the
+  agent as **root**, which OpenSSH's peer-uid check refuses for `wsgit`, so no
+  agent fetch or push ever succeeded. The agent must run as `wsgit`
+  (REQ-GGUARD-217). An uncapped `wsgit` wrapper cannot read root-owned `0600`
+  keys, so the wrapper-spawned-agent flow in SPEC-GIT-IDENTITY 5.2 no longer
+  works. There is no key-read substitute. See the peer-uid section below.
 - Add the ten missing dangerous config keys and block `init --template`:
   DONE. The operator applied the secure yaml editor on 2026-11-28 (ten patterns
   into the root-owned immutable key policy, `acl` declared in root-owned
   `config/system-deps.yaml`). The argv `--template` block is implemented in
   `sanitize::template_dir_check`. G16 passes in the guest.
-- Diagnose S16: RESOLVED, see the gate results below.
+- Diagnose S16: **STILL OPEN.** Previously recorded as RESOLVED, which
+  contradicted SPEC-GIT-WSGIT 13.6. It now reproduces on the host as
+  `fatal: cannot exec 'maintenance': Permission denied` during a successful
+  agent commit, with EACCES rather than the guest's EPERM. See 13.6.
 - Probe S17 (display vars) and S18 (`--origin-user` via crafted URL). STILL OPEN.
 - Probe G14 (nested marker): the negative branch is unit-tested; the positive
   branch is not separately assertable (no `env::set_var` in tests, and `wsgit`
@@ -506,9 +512,11 @@ capability, wrapper uncapped, identity and runtime dir correct) and cargo gates
 pass in both feature modes. Functional Git as the agent still fails on
 agent-private paths.
 
-Eighteen surfaces are registered as S1..S18 in
+Twenty surfaces are registered as S1..S20 in
 [SPEC-GIT-WSGIT](specifications/SPEC-GIT-WSGIT.md) section 13, with requirements
-REQ-GGUARD-210..216 and gates G9..G16.
+REQ-GGUARD-210..218 and gates G9..G16. S1..S18 came from the 2026-11-28 review;
+S19 (wrapper allowlist bypass via uncontained ssh) and S20 (key material in a
+`wsgit`-owned agent address space) were added 2026-12-01.
 
 Escalation class, must close before ship:
 
@@ -519,7 +527,7 @@ Escalation class, must close before ship:
 | S3 | `.git` gitfile receives directory mode `0o1775` | `gitown.rs::own_root_dir` has no `is_dir` branch |
 | S4 | The ownership grant runs before `lock_in_scope`, so `git init <path>` ACLs a caller-chosen directory | `gitdir.rs::lock` |
 
-Confinement, policy and regression classes are S5..S18. Two are accepted and
+Confinement, policy and regression classes are S5..S20. Two are accepted and
 documented rather than gated: the shared uid (S5) and default-ACL inheritance
 (S8). One is already neutralised by the existing environment allowlist: loader
 injection.
@@ -554,8 +562,10 @@ feature modes. Probe: `scripts/podman/e2e-wsgit-surfaces.sh`.
 | G15 (S14) | PASS: trust store on ext2/ext3 under `/var/lib`, wsgit-writable |
 | S13 | CODE-VERIFIED: `gitdir::lock` returns `GuardUnavailable` on any ownership drift and real Git is not run; `exit_class` maps that to 3 (unit-tested). No guest probe forces a grant failure |
 | S6 | PASS: no provisioned private key grants `wsgit` access |
-| G12 (S6, S7) | PASS: socket forwarded, ssh invoked, key unreadable. Probed against the allowed destination; no allowlist entry added or weakened. See SPEC-GIT-WSGIT 15.3 |
-| S18 | PASS: wrapper requires uid **and** session marker; unit test + G12 guest probe |
+| G12 (S6, S7) | **FAIL, re-opened 2026-12-01.** The key is unreadable, but no agent fetch or push ever succeeded. The earlier PASS rested on a DNS-failure assertion that could not distinguish "ssh ran" from "ssh never ran". Four defects sat behind it; see SPEC-GIT-WSGIT 15.3 |
+| S18 | PARTIAL: wrapper requires uid **and** session marker, unit-tested. The guest probe cited previously never reached the transport, so it is not evidence for this row |
+| S19 | OPEN: `/usr/bin/ssh` uncontained, so a `wsgit` process could bypass the wrapper allowlist. Dormant only because the agent refused `wsgit`. REQ-GGUARD-218 |
+| S20 | OPEN: key material will reside in a `wsgit`-owned agent address space. Bounded by Yama; see SPEC-GIT-WSGIT 6.1 residual |
 | S7 restriction | PASS: unit test, socket forwarded only for fetch/push/ls-remote |
 | S12 | PASS: `init --template` blocked in both spellings (guest probe) |
 | S17 | PASS: unit test, display vars only reach GUI subcommands |
@@ -564,9 +574,17 @@ feature modes. Probe: `scripts/podman/e2e-wsgit-surfaces.sh`.
 | G15 restart | NOT PROBED: full restart cycle not simulated |
 | G16 (S11) | PASS: all ten config keys refused by name |
 
-S16 is resolved: `fatal: cannot exec 'maintenance': Operation not permitted` no
-longer occurs. It was a consequence of `wsgit` running in out-of-scope scratch
-directories, which the scope-selects-identity correction removed.
+S16 was recorded as resolved on the grounds that
+`fatal: cannot exec 'maintenance': Operation not permitted` no longer occurred
+in the guest after the scope-selects-identity correction. **That closure was
+premature and is withdrawn.** On 2026-12-01 the same class of failure reproduced
+on the host during a successful agent commit, as
+`fatal: cannot exec 'maintenance': Permission denied` (EACCES, not EPERM). The
+commit succeeded, so Git treats the maintenance fork as non-fatal. The likely
+mechanism is the confined child exec'ing a capability-bearing binary through the
+exec-path frontend with an empty bounding set, the same cause as the
+`GIT_SSH_COMMAND` defect. The errno difference between host and guest is
+unexplained. S16 stays open until a probe settles both.
 
 Three real defects were found while building these gates and are fixed:
 `extract_worktree_verb` misread a leading `-C` operand as the verb;
@@ -1191,3 +1209,129 @@ than a caller claim. The existing root:root, `0755` and immutability checks stil
 gate execution, and `symlink_metadata` still rejects a symlink, so anchoring
 can only select the verified file or refuse. Regression:
 `a_worktree_relative_hook_path_resolves_to_the_verified_file`.
+
+## ssh-agent refuses the Git identity by peer uid 2026-12-01
+
+The first agent commit through the broker succeeded (`3b66fdb`). The push then
+failed with a private-key read, which S6 forbids:
+
+```
+$ git push origin main
+Load key "/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519": Permission denied
+git@github.com: Permission denied (publickey).
+```
+
+The cause is in the provisioned agent's own log, not in the wrapper:
+
+```
+$ journalctl -u workspace-guard-ssh-agent@agent.service
+guard-ssh-agent: agent key loaded; wsgit has connect access
+uid mismatch: peer euid 997 != uid 0
+uid mismatch: peer euid 997 != uid 0
+```
+
+OpenSSH `ssh-agent` checks the connecting peer's credentials with `getpeereid`
+and refuses any euid that is neither its own nor root. The service runs the
+agent as **root**, so `wsgit` (997) is refused by the agent itself. The ACL
+connect grant (`user:wsgit:-w-`) is necessary but not sufficient: it passes the
+kernel permission check and then fails the application-level uid check. With no
+agent key available, ssh falls back to reading `IdentityFile` as a private key,
+which `0600 root:root` correctly denies.
+
+This is a defect in the credential model of SPEC-GIT-WSGIT 6.1 step 3, not in
+the wrapper. "Root-owned agent, `wsgit` connects by ACL" cannot work with stock
+OpenSSH. Every earlier layer masked it: the shell exec failure, the unreachable
+socket, and the public-half `IdentityFile` each failed before the peer check was
+reached.
+
+The arrangement that satisfies the peer check is to run the per-user agent as
+the Git identity and have root load the key into it, since root is exempt from
+the check. That keeps the private key file `0600 root:root` and unreadable by
+`wsgit`, but it moves key material into a `wsgit`-owned process address space.
+`operator-probe-agent-uid.sh` confirms the root exemption empirically before any
+change is made.
+
+## Operator decision 2026-12-01: contain ssh, do not defer
+
+The operator rejected sequencing the containment as a later follow-up and
+directed that it land in the same piece of work. Recorded so the reasoning is
+not lost: shipping the agent fix alone would leave a known-open bypass live and
+call it progress. Rule 13 requires every gap to be surfaced and closed, not
+carried forward as an accepted partial delivery.
+
+### What containment has to overcome
+
+Three findings, all verified on the host:
+
+1. **The binary lock is not installed here at all.**
+   `/usr/lib/workspace-binary-guard/` does not exist, `lock-state.yaml` is
+   absent, and `/usr/bin/sudo` and `/usr/bin/pkexec` are stock setuid binaries.
+   Every bootstrap run prints `binary lock not installed on this host`.
+   Containing `ssh` therefore means enabling the whole containment layer,
+   including `sudo`, `pkexec` and `mount`. That is host-wide and must be
+   verified immediately after install.
+
+2. **The policy engine cannot express the requirement.** Of the five kinds in
+   `src/binary_guard/main.rs:87`, only `arg-validate-all-users` and
+   `pass-through` admit non-root, and both are deny-list or no-op. There is no
+   allow-list and no uid- or parent-specific allow. The wrapper itself passes
+   `-o IdentityAgent=`, so any pattern blocking that breaks the wrapper. The
+   `regex` crate has no lookaround, so "any host except github.com" is not
+   expressible either. A new kind is required.
+
+3. **Enabling the lock would brick SSH by itself.**
+   `res/binary-lock.yaml:5189` gives `git-ssh-wrapper`
+   `policy: deny-all-non-root` with a real path. Installing the lock places a
+   deny-all-non-root guard at the wrapper's own path, which executes as `wsgit`.
+   That entry must be corrected before any install.
+
+Also: `ssh` has no explicit rule in `config/binary_guard_policy_rules.yaml`
+(only sudo, pkexec, passwd, newuidmap, newgidmap, git, `*`, podman), and
+`BINARY_LOCK_EXTRA_PATHS` skips names without one
+(`scripts/lib/binary-lock-yaml.sh:142`).
+
+### The corrected policy shape
+
+An earlier draft denied every non-root caller except `wsgit`-from-the-wrapper.
+That was wrong, and the operator's question about future outbound ssh exposed
+it. Denying the fleet user buys nothing: after the agent runs as `wsgit`,
+OpenSSH admits only its own uid or root, so `agent` (1000) **cannot connect to
+the socket at all** and holds no signing oracle. Surface S19 is exclusively a
+`wsgit` problem.
+
+The policy therefore constrains only the Git identity:
+
+| Caller | Decision |
+|--------|----------|
+| root | allow |
+| `wsgit` with session marker and the installed wrapper as parent executable | allow |
+| `wsgit` failing either condition | refuse |
+| any other uid | allow |
+
+Inbound ssh is unaffected in every case: containment applies to the `ssh`
+client, not to `sshd`.
+
+### Residual accepted
+
+Key material resides in a `wsgit`-owned address space (S20). At the
+`ptrace_scope=2` required by REQ-EXEC-121 this is equivalent to the root-owned
+arrangement, because `wsgit` holds no `CAP_SYS_PTRACE`. The live host is at
+`1`, which is already a registered drift. At `1`, ptrace is permitted only for
+a caller's own descendants, `/proc/pid/mem` and `process_vm_readv` use the same
+`PTRACE_MODE_ATTACH` check, and cores pipe to root-owned apport. The agent is
+systemd-spawned, so no `wsgit` process is its ancestor.
+
+### Documentation corrected in this pass
+
+- SPEC-GIT-WSGIT 6.1 rewritten: agent runs as `wsgit`, provisioned socket rather
+  than the caller's, `GIT_SSH` rather than `GIT_SSH_COMMAND`, `IdentityFile` as
+  the key pair, new step 7 for containment, S19 and S20 added, G12 re-opened.
+- SPEC-GIT-WSGIT 15.3 rewritten: the original DNS-failure assertion could not
+  distinguish "ssh ran" from "ssh never ran", so the PASS was wrong.
+- SPEC-GIT-WSGIT 13.6: S16 now reproduces on the host as EACCES during a
+  successful agent commit, with the errno difference from the guest recorded.
+- SPEC-GIT-IDENTITY amendment corrected, including the root-owned-agent error.
+- REQ-GGUARD-193 amended; REQ-GGUARD-217 and 218 added.
+- SPEC-BINARY-LOCK 3.1: the policy table listed four kinds and described
+  `arg-validate` incorrectly; it now lists six with the real exit codes, and
+  documents `git-identity-only`.

@@ -137,9 +137,10 @@ guard_grant_wsgit_sealed_exec() {
 }
 
 # The Git identity holds no capability and no private-key ACL. It authenticates
-# through a provisioned per-user ssh-agent socket: root loads the key once, and
-# wsgit gets connect access to the socket only. Key material never becomes
-# wsgit-readable (REQ-GGUARD-193, SPEC-GIT-WSGIT 6.1, S6).
+# through a provisioned per-user ssh-agent that runs as wsgit, because OpenSSH
+# admits only its own uid or root as a peer. Root creates the directory, sets the
+# ACL and loads the key; only the agent process drops to wsgit. The key file
+# stays 0600 root:root (REQ-GGUARD-193/217, SPEC-GIT-WSGIT 6.1, S6, S20).
 guard_provision_wsgit_agents() {
     local key_root user_dir unit_src unit_dst script_src script_dst
     key_root="$(guard_state_dir)/ssh-keys"
@@ -166,6 +167,7 @@ Type=simple
 ExecStart=/usr/lib/workspace-guard/guard-ssh-agent %i
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

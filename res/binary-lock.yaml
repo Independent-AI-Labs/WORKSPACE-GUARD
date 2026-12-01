@@ -248,7 +248,7 @@ binaries:
   - name: "bash"
     tags: ["suid", "sudo"]
     path: "/usr/bin/bash"
-    contained: false
+    contained: true
     policy: deny-non-root
     allow_subcommands: []
     allow_self_username: false
@@ -597,8 +597,8 @@ binaries:
 
   - name: "dash"
     tags: ["suid", "sudo"]
-    path: null
-    contained: false
+    path: "/usr/bin/dash"
+    contained: true
     policy: deny-non-root
     allow_subcommands: []
     allow_self_username: false
@@ -1108,7 +1108,7 @@ binaries:
   - name: "git"
     tags: ["suid", "sudo"]
     path: "/usr/bin/git"
-    contained: false
+    contained: true
     policy: deny-all-non-root
     allow_subcommands: []
     allow_self_username: false
@@ -2497,9 +2497,9 @@ binaries:
 
   - name: "ssh"
     tags: ["suid", "sudo"]
-    path: null
+    path: "/usr/bin/ssh"
     contained: false
-    policy: deny-non-root
+    policy: git-identity-only
     allow_subcommands: []
     allow_self_username: false
     env_sanitise: ["LD_PRELOAD", "LD_LIBRARY_PATH"]
@@ -4160,7 +4160,7 @@ binaries:
 
   - name: "podman"
     tags: ["sudo"]
-    path: "/opt/workspace-ci/.boot-linux/bin/podman"
+    path: null
     contained: false
     policy: arg-validate-all
     allow_subcommands: []
@@ -5186,11 +5186,11 @@ binaries:
     env_sanitise: ["LD_PRELOAD", "LD_LIBRARY_PATH"]
     reject_patterns: []
 
-  - name: "git-ssh-wrapper"
-    tags: ["caps"]
-    path: "/usr/lib/workspace-guard/git-ssh-wrapper"
+  - name: "ssh-add"
+    tags: ["extra"]
+    path: "/usr/bin/ssh-add"
     contained: false
-    policy: deny-all-non-root
+    policy: git-identity-only
     allow_subcommands: []
     allow_self_username: false
     env_sanitise: ["LD_PRELOAD", "LD_LIBRARY_PATH"]

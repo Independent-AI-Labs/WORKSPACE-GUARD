@@ -200,3 +200,17 @@ rules:
     env_sanitise:
       - LD_PRELOAD
       - LD_LIBRARY_PATH
+  - name: ssh
+    tags:
+      - suid
+      - sudo
+    policy: git-identity-only
+    env_sanitise:
+      - LD_PRELOAD
+      - LD_LIBRARY_PATH
+  - name: ssh-add
+    tags: []
+    policy: git-identity-only
+    env_sanitise:
+      - LD_PRELOAD
+      - LD_LIBRARY_PATH

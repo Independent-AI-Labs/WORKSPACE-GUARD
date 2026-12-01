@@ -61,12 +61,14 @@ FETCH_TIMEOUT=30
 DRY_RUN=0
 VERIFY_MODE=0
 
+usage_text() {
+    printf 'Usage: %s [--dry-run] [--verify]\n' "$0"
+    printf '  --dry-run   Print planned actions, do not write baselines\n'
+    printf '  --verify    Re-fetch sources and emit SHA-256 manifest\n'
+}
+
 usage() {
-    cat <<EOF
-Usage: $0 [--dry-run] [--verify]
-  --dry-run   Print planned actions, do not write baselines
-  --verify    Re-fetch sources and emit SHA-256 manifest
-EOF
+    usage_text
     exit 1
 }
 
@@ -74,12 +76,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)  DRY_RUN=1; shift ;;
         --verify)   VERIFY_MODE=1; shift ;;
-        -h|--help)  cat <<EOF
-Usage: $0 [--dry-run] [--verify]
-  --dry-run   Print planned actions, do not write baselines
-  --verify    Re-fetch sources and emit SHA-256 manifest
-EOF
-                    exit 0 ;;
+        -h|--help)  usage_text; exit 0 ;;
         *)          echo "Unknown arg: $1" >&2; usage ;;
     esac
 done
@@ -220,8 +217,14 @@ batch_stat() {
 batch_sha256() {
     local -n _hash="$1"
     shift
-    local line h p _out _rc
-    _out="$(sha256sum -- "$@" 2>"$DEVNULL")"; _rc=$?
+    local line h p _out _rc=0
+    # The assignment must not trip set -e before _rc is captured: guard binaries
+    # are 0710 root:root with execute-only access, so an unprivileged caller
+    # cannot read them. Report the shortfall rather than aborting or hiding it.
+    _out="$(sha256sum -- "$@" 2>"$DEVNULL")" || _rc=$?
+    if [[ $_rc -ne 0 ]]; then
+        echo "WARNING: sha256sum returned rc=$_rc; unreadable paths get '?' (run as root for a complete baseline)" >&2
+    fi
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         h="${line%% *}"; p="${line#* }"; p="${p# }"

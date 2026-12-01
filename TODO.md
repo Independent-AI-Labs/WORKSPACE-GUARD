@@ -1825,3 +1825,67 @@ start. There is no state in which the session runs unenforced.
 - [ ] After each owner proof, remove the corresponding rule from
   `config/shell_guard_policy.yaml` (secure editor) and its matrix cases, then
   re-run the gates (REQ-EXEC-152, REQ-SHG-901). Keep all `content` rules.
+
+## REQ-GGUARD-217/218: Agent uid model and ssh containment
+
+Operator direction 2026-12-01: land together, not sequenced. Documentation is
+corrected first; see SPEC-GIT-WSGIT 6.1 and 15.3, SPEC-GIT-IDENTITY amendment,
+SPEC-BINARY-LOCK 3.1, ADR-0001's 2026-12-01 amendment, and
+AUDIT-HARDENING-2026-11.
+
+### Documentation (this pass)
+
+- [x] SPEC-GIT-WSGIT 6.1 rewritten: agent runs as `wsgit`, provisioned socket,
+  `GIT_SSH` not `GIT_SSH_COMMAND`, `IdentityFile` as the key pair, step 7
+  containment, S19/S20 added, G12 re-opened, 15.3 rewritten.
+- [x] SPEC-GIT-WSGIT 13.6: S16 host reproduction recorded, closure withdrawn.
+- [x] SPEC-GIT-IDENTITY amendment and sections 2 and 5.2 corrected.
+- [x] REQ-GGUARD-193 amended; REQ-GGUARD-217 and 218 added.
+- [x] SPEC-BINARY-LOCK 3.1: six policy kinds with real exit codes;
+  `git-identity-only` documented; ssh/ssh-add rows and the extras route.
+- [x] ADR-0001: decision 2 corrected, loader-injection claim corrected,
+  2026-12-01 amendment added.
+- [x] OPERATOR.md: SSH credential chain and the lock prerequisite.
+- [x] Audit gate table: G12 FAIL, S18 PARTIAL, S19/S20 OPEN, S16 withdrawn.
+
+### Probe
+
+- [ ] Confirm root is exempt from the agent peer-uid check
+  (`operator-probe-agent-uid.sh`). Everything below rests on it.
+
+### Agent as wsgit (REQ-GGUARD-217)
+
+- [ ] Split `scripts/lib/guard-ssh-agent.sh`: root creates the dir, sets the ACL
+  and loads the key; the agent runs as `wsgit`.
+- [ ] Unit: `User=wsgit`, `NoNewPrivileges=yes` (the binary is setgid `_ssh`),
+  agent systemd-spawned so no `wsgit` process is its ancestor.
+- [ ] Regressions for the split and the unit settings.
+- [ ] Re-evidence G12 items 4 and 5 in `scripts/podman/e2e-wsgit-surfaces.sh`.
+
+### Containment (REQ-GGUARD-218)
+
+- [ ] Correct the `git-ssh-wrapper` lock entry: it carries `deny-all-non-root`
+  with a real path and would brick the transport on install.
+- [ ] New `git-identity-only` policy kind in `policy_types.rs` and `main.rs`:
+  root allowed; `wsgit` allowed only with the session marker and the installed
+  wrapper as parent executable, verified root-owned and immutable; every other
+  uid allowed.
+- [ ] `build.rs` emission, YAML schema, `config_consistency` policy-name
+  validation, generator support.
+- [ ] Explicit `ssh` and `ssh-add` catalog rules via the secure editor.
+- [ ] Regenerate `res/binary-lock.yaml` with
+  `BINARY_LOCK_EXTRA_PATHS="ssh=/usr/bin/ssh ssh-add=/usr/bin/ssh-add"`.
+- [ ] Unit tests per uid and per parent; shell regressions.
+- [ ] Install the lock (operator, host-wide). Verify operator `sudo`, `pkexec`
+  and `mount` immediately afterwards.
+- [ ] Prove S19 closed: a `wsgit` ssh invocation whose parent is not the wrapper
+  is refused.
+
+### Verification and landing
+
+- [ ] Real agent `git push` end to end on this networked host (G12 item 6).
+- [ ] `make lint && make check && make test && make test-shell`, deployed
+  banned-words, file-length and module-size gates.
+- [ ] Commit, push, `sudo make deploy-guard`, CI commit, `sudo make deploy-ci`,
+  then remove the temporary `/usr/bin/cargo` wrapper.
+- [ ] Explain the S16 errno difference between host (EACCES) and guest (EPERM).

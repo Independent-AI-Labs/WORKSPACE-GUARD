@@ -1258,6 +1258,13 @@ review (ADR-0001 amendment). They amend REQ-GGUARD-190/191/192/193/195/197/198
 as shown and add the no-follow, execute-ACL, gitfile, grant-scope, HOME-override,
 policy-addition and isolation-scope controls.
 
+REQ-GGUARD-217 and REQ-GGUARD-218 were added 2026-12-01 after the first agent
+push reached the provisioned agent and was refused there. They amend
+REQ-GGUARD-193: the per-user agent runs as `wsgit` rather than root, because
+OpenSSH admits only its own uid or root as a peer, and `/usr/bin/ssh` is
+contained so the wrapper's allowlist is backed by an enforced control rather
+than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
+
 - **REQ-GGUARD-185**: The deployment shall provision a dedicated system identity
   `wsgit` (user and group) with no login shell, no writable home, no
   supplementary groups, and no capability in any set. The guard shall resolve
@@ -1321,15 +1328,20 @@ policy-addition and isolation-scope controls.
   reject `--origin-user` arriving through a crafted URL. Provisioning shall
   **not** grant `wsgit` read access to any private key. Authentication shall use
   an ssh-agent socket: provisioning shall load each fleet user's key into a
-  persistent per-user ssh-agent with a root-owned socket, and shall grant
-  `wsgit` traverse access on its directory and connect access on the socket by
-  ACL. The wrapper shall not spawn its own agent and shall not read key files.
+  persistent per-user ssh-agent **running as `wsgit`**, per REQ-GGUARD-217, and
+  shall grant `wsgit` traverse access on its root-owned directory and connect
+  access on the socket by ACL. The wrapper shall not spawn its own agent and
+  shall not read key files. It shall resolve the provisioned socket for the
+  origin user and shall not use the caller's `SSH_AUTH_SOCK`, which lives in a
+  `0700` per-user runtime directory `wsgit` cannot traverse.
   `SSH_AUTH_SOCK` shall be forwarded only for `fetch`, `push` and `ls-remote`
-  and stripped otherwise.
+  and stripped otherwise. `IdentityFile` shall name the provisioned key pair,
+  not the public half.
   `UserKnownHostsFile` shall live in a **persistent** `wsgit`-owned `0o700`
   directory under `/var/lib/workspace-guard-wsgit`; `/run/workspace-guard-wsgit`
   shall hold per-boot ephemeral state only. The agent shall reach neither. The
-  argv and host allowlists of REQ-GGUARD-160..163 are unchanged.
+  argv and host allowlists of REQ-GGUARD-160..163 are unchanged, and shall be
+  backed by REQ-GGUARD-218 rather than relied on alone.
 - **REQ-GGUARD-194**: Hooks shall remain root-owned `0o755` and shall execute as
   `wsgit`. A nested guard invocation from a hook shall apply REQ-GGUARD-192.
 - **REQ-GGUARD-195**: Migration shall be idempotent and shall cover every
@@ -1400,6 +1412,28 @@ policy-addition and isolation-scope controls.
   mutable state shall be documented as **not** a property of this design. The
   documentation shall name per-user Git identities and per-repo groups as the
   upgrade path if the host becomes multi-tenant.
+- **REQ-GGUARD-217**: The provisioned per-user ssh-agent shall run as the `wsgit`
+  identity. OpenSSH `ssh-agent` admits a connecting peer only when the peer euid
+  equals the agent's own uid or is root, so a root-owned agent refuses `wsgit`
+  and no ACL can override that check. Root shall still create the socket
+  directory, set the ACL and load the key, because root is exempt. The private
+  key file shall remain `0600 root:root` with no `wsgit` ACL. The unit shall set
+  `NoNewPrivileges=yes`, because `/usr/bin/ssh-agent` is setgid `_ssh`. The
+  resulting residence of key material in a `wsgit`-owned address space shall be
+  documented as attack surface S20 and bounded by the Yama `ptrace_scope`
+  required by REQ-EXEC-121. The agent shall be spawned by systemd, never by a
+  `wsgit` process, so that no `wsgit` process is its ancestor.
+- **REQ-GGUARD-218**: `/usr/bin/ssh` shall be contained by the binary guard under
+  a policy that constrains only the Git identity. Root shall be allowed. A caller
+  whose euid is `wsgit` shall be allowed only when the guard session marker is
+  present **and** its parent executable resolves to the installed
+  `git-ssh-wrapper`, verified as a root-owned immutable regular file. Every other
+  uid shall be allowed, because no uid other than `wsgit` and root can connect to
+  the agent socket, so none holds a signing oracle to bypass. A `wsgit`
+  invocation failing either condition shall be refused. `ssh-add` shall carry
+  the same policy, since the wrapper uses it to probe the agent. The
+  `git-ssh-wrapper` entry in the binary lock shall never carry a deny-non-root
+  policy, because the wrapper itself executes as `wsgit`.
 
 ---
 

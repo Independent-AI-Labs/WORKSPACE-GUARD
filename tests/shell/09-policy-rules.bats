@@ -73,7 +73,7 @@ RULES="$GUARD_ROOT/config/binary_guard_policy_rules.yaml"
     local p
     while IFS= read -r p; do
         case "$p" in
-            deny-non-root|deny-all-non-root|arg-validate|arg-validate-all|pass-through) ;;
+            deny-non-root|deny-all-non-root|arg-validate|arg-validate-all|git-identity-only|pass-through) ;;
             *) echo "unknown policy: $p" >&2; return 1 ;;
         esac
     done < <(awk '/^    policy:/ && !/^#/{gsub(/.*policy: */,""); gsub(/[[:space:]].*/,""); print}' "$RULES")

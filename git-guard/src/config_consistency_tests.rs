@@ -56,6 +56,7 @@ const VALID_POLICIES: &[&str] = &[
     "deny-all-non-root",
     "arg-validate",
     "arg-validate-all",
+    "git-identity-only",
     "pass-through",
 ];
 

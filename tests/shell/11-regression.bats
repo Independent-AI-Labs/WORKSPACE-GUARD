@@ -161,3 +161,81 @@ teardown() { guard_teardown; }
     ! rg -qF 'forwarded_agent_socket' "$GUARD_ROOT/src/git_ssh.rs" 2>"$DEVNULL" \
         || { echo "wrapper still reads the caller agent socket" >&2; return 1; }
 }
+
+# --- Regression 10: the wrapper must never be locked with a deny policy ---
+
+@test "regression: the ssh wrapper is never contained with a deny policy" {
+    # The wrapper executes as wsgit. Installing the lock with deny-all-non-root
+    # at its path bricks the transport, and the parent-executable check in the
+    # binary guard compares against that exact installed path. The wrapper is
+    # capless, so the live scan drops it from the lock entirely; that is the
+    # desired state. If it ever reappears with a path, it must not be denied.
+    local f="$GUARD_ROOT/res/binary-lock.yaml"
+    [ -f "$f" ]
+    local fields path policy
+    fields="$(awk '/^  - name: "git-ssh-wrapper"$/{f=1;next} f&&/^  - name:/{f=0} f&&/^    (path|policy):/{print}' "$f")"
+    if [ -z "$fields" ]; then
+        return 0
+    fi
+    path="$(printf '%s\n' "$fields" | awk '/^    path:/{sub(/^    path: */,"");print}')"
+    policy="$(printf '%s\n' "$fields" | awk '/^    policy:/{sub(/^    policy: */,"");print}')"
+    [ -n "$policy" ]
+    if [ "$path" != "null" ]; then
+        case "$policy" in
+            deny-*)
+                echo "wrapper locked with $policy at $path" >&2
+                return 1
+                ;;
+        esac
+    fi
+}
+
+# --- Regression 11: the provisioned agent runs as the Git identity ---
+
+@test "regression: the provisioned ssh-agent runs as wsgit with no new privileges" {
+    # OpenSSH admits only its own uid or root as a peer, so a root-owned agent
+    # refuses wsgit and no ACL fixes it. The agent process must drop to wsgit,
+    # and the setgid _ssh bit on ssh-agent must grant nothing.
+    local s="$GUARD_ROOT/scripts/lib/guard-ssh-agent.sh"
+    rg -qF 'SETPRIV=/usr/bin/setpriv' "$s" 2>"$DEVNULL"
+    rg -qF -- '--reuid "$WSGIT_USER"' "$s" 2>"$DEVNULL"
+    rg -qF -- '--no-new-privs /usr/bin/ssh-agent' "$s" 2>"$DEVNULL"
+    # The agent binds the socket, so the directory needs write, not just traverse.
+    rg -qF 'u:${WSGIT_USER}:-wx' "$s" 2>"$DEVNULL"
+    rg -qF 'NoNewPrivileges=yes' "$GUARD_ROOT/scripts/lib/guard-wsgit.sh" 2>"$DEVNULL"
+}
+
+# --- Regression 12: ssh is contained so the wrapper allowlist is enforced ---
+
+@test "regression: ssh and ssh-add are locked with git-identity-only" {
+    # Once wsgit can reach the agent socket, an uncontained ssh lets any wsgit
+    # process bypass the wrapper's argv and host allowlist (S19).
+    local f="$GUARD_ROOT/res/binary-lock.yaml"
+    local n fields
+    for n in ssh ssh-add; do
+        fields="$(awk -v want="  - name: \"$n\"" '$0==want{f=1;next} f&&/^  - name:/{f=0} f&&/^    (path|policy):/{print}' "$f")"
+        [ -n "$fields" ] || { echo "$n missing from the lock" >&2; return 1; }
+        printf '%s\n' "$fields" | grep -q 'policy: git-identity-only' \
+            || { echo "$n is not git-identity-only" >&2; return 1; }
+        printf '%s\n' "$fields" | grep -q "path: \"/usr/bin/$n\"" \
+            || { echo "$n has no host path" >&2; return 1; }
+    done
+    rg -qF 'git-identity-only' "$GUARD_ROOT/build_binary_guard.rs" 2>"$DEVNULL"
+    rg -qF 'GitIdentityOnly' "$GUARD_ROOT/src/binary_guard/policy_types.rs" 2>"$DEVNULL"
+}
+
+# --- Regression 13: the lock never re-locks another guard's path ---
+
+@test "regression: install-lock skips a 0710 sealed copy held by another guard" {
+    # bash, dash and git are already held by the shell/git guards, whose sealed
+    # copies are 0710 (execute-ACL form), not the lock's 0700. Without this skip
+    # the installer replaces a working guard with a deny-non-root binary guard
+    # and bricks every non-root shell or git invocation.
+    local f="$GUARD_ROOT/scripts/install-lock-runtime"
+    rg -qF 'HELD BY ANOTHER GUARD' "$f" 2>"$DEVNULL"
+    rg -qF '"$real_mode" == "710"' "$f" 2>"$DEVNULL"
+    # The skip must not write lock state, or rollback would restore over it.
+    local block
+    block="$(awk '/HELD BY ANOTHER GUARD/{f=1} f&&/append_state_entry/{print;exit} f&&/^        if \[\[ "\$real_mode" == "700"/{exit}' "$f")"
+    [ -z "$block" ]
+}

@@ -13,3 +13,11 @@
 version: 1
 binaries:
   - podman
+  # ssh and ssh-add are neither SUID nor capability-bearing. They are contained
+  # to back the SSH wrapper's argv and host allowlist with an enforced control:
+  # once wsgit can reach the provisioned agent socket, an uncontained ssh would
+  # let any wsgit process bypass the wrapper (REQ-GGUARD-218, SPEC-GIT-WSGIT S19).
+  # Both carry the git-identity-only policy, which constrains wsgit alone.
+  # Their paths are fixed distro paths, supplied via BINARY_LOCK_EXTRA_PATHS.
+  - ssh
+  - ssh-add

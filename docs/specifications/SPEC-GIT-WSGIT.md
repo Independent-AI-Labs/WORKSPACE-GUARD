@@ -9,7 +9,7 @@
 **Related:** [SPEC-GIT-IDENTITY](SPEC-GIT-IDENTITY.md),
 [SPEC-GIT-GUARD-DEPLOYMENT](SPEC-GIT-GUARD-DEPLOYMENT.md),
 [SPEC-GIT-GUARD-INSTALL](SPEC-GIT-GUARD-INSTALL.md)
-**Requirements:** REQ-GGUARD-185 .. REQ-GGUARD-216
+**Requirements:** REQ-GGUARD-185 .. REQ-GGUARD-218
 
 ---
 
@@ -335,30 +335,67 @@ provisioned private key readable by any `wsgit` process, which is key
 exfiltration, not authentication (attack surface S6).
 
 Instead:
-1. `SSH_AUTH_SOCK` is forwarded, and only for `fetch`, `push` and `ls-remote`.
-   It is stripped for local subcommands.
+1. The guard forwards `SSH_AUTH_SOCK` only for `fetch`, `push` and `ls-remote`,
+   and strips it for local subcommands. The wrapper does **not** use the
+   forwarded value: it resolves the provisioned socket for the origin user
+   itself (step 3). The caller's own socket lives in a `0700` per-user runtime
+   directory that `wsgit` cannot traverse, so it is never a usable source.
 2. The key must already be loaded into an agent `wsgit` can reach. The wrapper
    shall **stop spawning its own agent and stop reading key files**: an uncapped
    `wsgit` wrapper cannot read a root-owned `0600` key, which is exactly what the
    withdrawn capability used to allow. See the amendment in
    [SPEC-GIT-IDENTITY](SPEC-GIT-IDENTITY.md).
 3. Provisioning loads each fleet user's key into a **persistent per-user
-   ssh-agent**. The socket is root-owned; `wsgit` gets traverse access on its
-   directory and connect access on the socket by ACL. That grant is narrow and
-   revocable; key material never becomes `wsgit`-readable.
-4. The wrapper passes `-o IdentityAgent=<sock>` with the forwarded socket.
+   ssh-agent that runs as `wsgit`**. OpenSSH `ssh-agent` checks the connecting
+   peer with `getpeereid` and admits only its own uid or root. A root-owned
+   agent therefore refuses `wsgit` outright, and an ACL connect grant cannot
+   override that application-level check. The agent must own the uid that
+   connects to it. Root still creates the socket directory, sets the ACL and
+   loads the key, because root is exempt from the peer check. The private key
+   file stays `0600 root:root` with no `wsgit` ACL.
+4. The wrapper passes `-o IdentityAgent=<provisioned sock>`. `IdentityFile`
+   names the key pair, not the public half: ssh reads the adjacent
+   world-readable `.pub` and takes the private operation from the agent. Naming
+   the `.pub` makes ssh parse it as a private key and fail in libcrypto.
 5. The wrapper rejects a caller-supplied `--origin-user` unless its own euid is
    `wsgit` **and** the guard session marker is present. The argv allowlist shall
    reject `--origin-user` arriving through a crafted URL (attack surface S18).
+6. The confined child receives `GIT_SSH`, never `GIT_SSH_COMMAND`. Git passes
+   `GIT_SSH_COMMAND` through a shell, and in the confined child that shell is
+   the capability-bearing guarded bash, which the empty bounding set refuses
+   with execve EPERM. `GIT_SSH` is exec'd directly. It carries no argv, so the
+   origin user travels in the guard-owned `WORKSPACE_GUARD_ORIGIN_USER`,
+   injected after the caller's copy is dropped.
+7. `/usr/bin/ssh` is contained by the binary guard under a policy that
+   constrains **only** the Git identity: root is allowed, `wsgit` is allowed
+   only when the session marker is present and its parent executable is the
+   installed `git-ssh-wrapper`, and every other uid is allowed. Other uids
+   cannot connect to the agent socket at all (step 3), so they hold no signing
+   oracle and need no restriction. Without this, any `wsgit` process could run
+   `ssh -o IdentityAgent=<sock>` directly and bypass the wrapper's argv and
+   host allowlist (attack surface S19).
 
-**Implementation pending.** Step 3 introduces a new long-lived root-provisioned
-service. It is smaller than a key ACL but it is not free. The rejected
-alternative is a per-invocation key loan by the guard, which still holds
-`CAP_DAC_OVERRIDE`: copy the key into `wsgit`-owned tmpfs for the call, shred it
-after. That reintroduces a window in which key material is `wsgit`-readable, so
-it is not the selected model.
+**Status 2026-12-01: steps 1 to 6 implemented; step 7 in progress.** The
+original step 3 text specified a root-owned agent. That is unimplementable with
+stock OpenSSH and was the reason no agent fetch or push ever succeeded. The
+correction is recorded in
+[AUDIT-HARDENING-2026-11](../AUDIT-HARDENING-2026-11.md).
 
-Until step 3 exists, fetch and push fail visibly. There is no key-read substitute.
+**Residual (S20).** Key material now resides in a `wsgit`-owned process address
+space rather than a root-owned one. Confidentiality of those bytes therefore
+rests on Yama rather than on uid separation. At the `ptrace_scope=2` required by
+REQ-EXEC-121, `wsgit` holds no `CAP_SYS_PTRACE` and cannot read any process
+memory, so the two arrangements are equivalent. At the live `ptrace_scope=1`,
+ptrace is permitted only for a caller's own descendants; a systemd-spawned agent
+is not a descendant of an arbitrary `wsgit` process, and `/proc/pid/mem` and
+`process_vm_readv` use the same `PTRACE_MODE_ATTACH` check. Core dumps pipe to
+root-owned apport. The residual is a `wsgit` process that is an ancestor of the
+agent, which the systemd unit does not create.
+
+The rejected alternative remains a per-invocation key loan by the guard, which
+still holds `CAP_DAC_OVERRIDE`: copy the key into `wsgit`-owned tmpfs for the
+call, shred it after. That reintroduces a window in which key material is
+`wsgit`-readable on disk, so it is not the selected model.
 
 ### 6.2 Host-key trust store (operator decision, 2026-11-28)
 
@@ -491,11 +528,13 @@ of 2026-11-28; each control requires a guest probe before adoption.
 | ID | Surface | Control | Section |
 |----|---------|---------|---------|
 | S5 | Shared uid → any `wsgit` process reads any repo's Git state | accepted, single-operator; documented | 2.1 |
-| S6 | Private keys readable by `wsgit` via ACL | withdraw key ACLs; agent socket only | 6.1 |
-| S7 | `SSH_AUTH_SOCK` forwarded → persistent lateral movement | forward only for fetch/push/ls-remote; strip otherwise | 6.1 |
+| S6 | Private keys readable by `wsgit` via ACL | withdraw key ACLs; agent socket only; key file stays `0600 root:root` | 6.1 |
+| S7 | `SSH_AUTH_SOCK` forwarded → persistent lateral movement | forward only for fetch/push/ls-remote; strip otherwise; the wrapper resolves the provisioned socket, not the caller's | 6.1 |
 | S8 | Default ACL inheritance exposes files created later | default ACLs only on worktree root and git dir | 4.4 |
 | S9 | Any local uid can exec the world-executable file-cap guard | execute ACL restricted to fleet, `other::---` | 3.2 |
 | S10 | Nested bypass rests on a single uid check | uid **and** guard session marker; fail closed | 5 |
+| S19 | A `wsgit` process runs `ssh -o IdentityAgent=<sock>` directly, bypassing the wrapper argv and host allowlist | contain `/usr/bin/ssh`; `wsgit` allowed only with the session marker and the installed wrapper as parent executable | 6.1 step 7 |
+| S20 | Key material resides in a `wsgit`-owned agent address space | Yama `ptrace_scope=2` per REQ-EXEC-121; agent is systemd-spawned, never a `wsgit` descendant; cores pipe to root-owned apport | 6.1 residual |
 
 ### 13.3 Policy gaps reachable as `wsgit`
 
@@ -532,6 +571,22 @@ S16 is unresolved. `fatal: cannot exec 'maintenance': Operation not permitted`
 was observed in the QEMU guest. It is either a control misfiring or a real
 confinement break. It shall be diagnosed with a guest probe, not assumed.
 
+**New evidence 2026-12-01.** The same class of failure now reproduces on the
+host, during a successful agent commit through the hook broker:
+
+```
+fatal: cannot exec 'maintenance': Permission denied
+```
+
+The errno differs: EACCES on the host, EPERM in the guest. The commit itself
+succeeded, so Git treats the maintenance fork as non-fatal. `git maintenance`
+is a builtin dispatched through the exec-path frontend, which is the guard
+symlink, so the confined child is attempting to exec a capability-bearing
+binary with an empty bounding set. That is the same mechanism as the
+`GIT_SSH_COMMAND` defect (6.1 step 6), not a separate confinement break. It
+shall be confirmed by probe before the row is closed, and the errno difference
+between host and guest explained rather than assumed.
+
 ## 14. Policy additions required
 
 The dangerous-key policy and the argv scanner are root-owned. Changes go through
@@ -551,7 +606,7 @@ attack surface register:
 | G9 | symlink canary in `.git`: owner, mode and ACL unchanged (S1, S2) | PASS |
 | G10 | `.git` gitfile is `0o644` root-owned; real gitdir split applied (S3) | PASS |
 | G11 | out-of-scope `git init <path>` runs capless as the caller; no ACL written, no ownership change (S4) | PASS |
-| G12 | no private key readable by `wsgit`; fetch/push work via the agent socket (S6, S7) | PASS: socket forwarded, ssh invoked, key unreadable; see 15.3 |
+| G12 | no private key readable by `wsgit`; fetch/push work via the agent socket (S6, S7) | **FAIL, re-opened 2026-12-01.** The key is unreadable, but no agent fetch or push ever succeeded. The earlier PASS rested on a probe that stopped at DNS failure and never reached the agent peer check. See 15.3 |
 | G13 | guard execute ACL denies a non-fleet uid (S9) | PASS |
 | G14 | nested guard as `wsgit` without the marker is treated as ordinary (S10) | PARTIAL: unit test covers the negative branch only; see 15.2 |
 | G15 | caller-set `HOME` does not survive; trust store persists across a simulated restart (S14, S15) | PASS: HOME override proven; store is `0700 wsgit:wsgit` on ext2/ext3 under `/var/lib`, wsgit-writable. A full restart cycle is not simulated |
@@ -609,7 +664,7 @@ external way to enter that path as `wsgit` without the marker.
 The positive branch is therefore exercised only by the passing functional Git
 run, not by a dedicated assertion. This is recorded as a gap, not as a pass.
 
-### 15.3 How G12 is proven without weakening the allowlist
+### 15.3 G12 re-opened: what the original probe did not reach
 
 `config/git_ssh_allowlist.yaml` permits exactly one destination: `git@github.com`.
 `validate_ssh_args` refuses any other user or host before ssh runs. The QEMU
@@ -619,25 +674,44 @@ A local probe (`ssh://agent@127.0.0.1/<bare repo>`) is therefore refused by
 design. Adding `127.0.0.1` and `agent` to the allowlist would weaken a
 production credential control to satisfy a test, and the allowlist is compiled
 into the binary, so a "guest-only" entry would need a build feature that must
-never leak into a production build. Neither is done.
+never leak into a production build. Neither is done. That reasoning stands.
 
-Instead the probe targets the **allowed** destination. That exercises every
-part the guard controls:
+The original probe targeted the allowed destination and asserted that ssh was
+invoked and failed on DNS. **That assertion was too weak, and the PASS it
+produced was wrong.** Four defects sat between the wrapper and a working
+transport, and the probe stopped before any of them:
 
-- the guard runs real Git as `wsgit` and sets `GIT_SSH_COMMAND` to the wrapper
-  with `--origin-user`;
-- the wrapper recognises the Git identity by uid **and** session marker (S18);
-- `forwarded_agent_socket()` finds the provisioned socket responsive;
-- `build_ssh_argv` pins `IdentityAgent`, `IdentityFile`, `IdentitiesOnly=yes`
-  and the persistent `UserKnownHostsFile`;
-- `ssh` is invoked and fails on DNS.
+1. The confined child received `GIT_SSH_COMMAND`, which Git passes through a
+   shell. The guarded bash carries capabilities, so execve returned EPERM. ssh
+   was never invoked at all in the confined path.
+2. The wrapper forwarded the caller's `SSH_AUTH_SOCK`, which lives under a
+   `0700` per-user runtime directory `wsgit` cannot traverse. Even `stat` failed
+   with EACCES.
+3. `IdentityFile` named the `.pub` half, which ssh parses as a private key and
+   rejects in libcrypto, so no key was offered.
+4. With those three corrected, the provisioned agent refused the connection:
+   `uid mismatch: peer euid 997 != uid 0`. A root-owned agent admits only root.
 
-The probe asserts the failure is a **network** result and that no policy
-refusal appears (`ssh host not allowed`, `SSH_AUTH_SOCK is not set`,
-`no provisioned key`, `agent socket unreachable`, `not responsive`,
-`is only valid inside`). It also asserts `wsgit` cannot read the private key.
+The DNS-failure assertion could not distinguish "ssh ran and the network is
+absent" from "ssh never ran". The guest has no network, so every failure looked
+like a network result.
 
-What remains unproven is only end-to-end reachability of a real remote, which
-is not a guard property. No allowlist entry was added or weakened.
+Corrected acceptance for G12, all required:
+
+- the guard sets `GIT_SSH` and no `GIT_SSH_COMMAND` for the confined child;
+- the wrapper resolves `/run/workspace-guard-agents/<user>/agent.sock` and never
+  reads the caller's socket;
+- `build_ssh_argv` pins `IdentityAgent`, `IdentityFile` as the key pair,
+  `IdentitiesOnly=yes` and the persistent `UserKnownHostsFile`;
+- the agent runs as `wsgit` and accepts a `wsgit` peer;
+- `wsgit` cannot read the private key file;
+- a real `git push` from the agent succeeds end to end on a networked host;
+- `/usr/bin/ssh` is contained, and a `wsgit` invocation whose parent is not the
+  installed wrapper is refused (S19).
+
+Evidence to date: the first agent commit through the hook broker succeeded
+(`3b66fdb`), and the push reached the agent peer check and was refused there.
+Items 1 to 3 are fixed and covered by regressions. Items 4 to 7 are the work in
+progress. No allowlist entry was added or weakened.
 
 The host is unchanged until the operator reviews the evidence.

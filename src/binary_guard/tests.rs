@@ -67,6 +67,15 @@ static POLICY_PASSTHROUGH: BinaryPolicy = BinaryPolicy {
     env_sanitise: &[],
 };
 
+static POLICY_GIT_IDENTITY: BinaryPolicy = BinaryPolicy {
+    name: "test-git-identity",
+    policy: PolicyKind::GitIdentityOnly,
+    allow_subcommands: &[],
+    allow_self_username: false,
+    reject_patterns: &[],
+    env_sanitise: &[],
+};
+
 fn argv(args: &[&str]) -> Vec<OsString> {
     args.iter().map(|s| OsString::from(*s)).collect()
 }
@@ -402,4 +411,77 @@ fn find_policy_exact_name_wins_over_alias() {
     let p = find_policy("sudo");
     assert!(p.is_some());
     assert_eq!(p.unwrap().name, "sudo");
+}
+
+// === git-identity-only (REQ-GGUARD-218, S19) ================================
+
+#[test]
+fn git_identity_allows_root() {
+    let uid = nix::unistd::Uid::from_raw(0);
+    let wsgit = nix::unistd::Uid::from_raw(997);
+    assert!(git_identity_decision(uid, Some(wsgit), false, None).is_none());
+}
+
+#[test]
+fn git_identity_allows_an_ordinary_uid() {
+    // No uid other than wsgit and root can connect to the provisioned agent,
+    // so an ordinary caller holds no signing oracle and needs no restriction.
+    let uid = nix::unistd::Uid::from_raw(1000);
+    let wsgit = nix::unistd::Uid::from_raw(997);
+    assert!(git_identity_decision(uid, Some(wsgit), false, None).is_none());
+}
+
+#[test]
+fn git_identity_fails_closed_without_the_account() {
+    let uid = nix::unistd::Uid::from_raw(997);
+    let err = git_identity_decision(uid, None, true, None).expect("refusal");
+    assert!(err.contains("cannot resolve"), "unexpected: {err}");
+}
+
+#[test]
+fn git_identity_refuses_wsgit_without_the_marker() {
+    let uid = nix::unistd::Uid::from_raw(997);
+    let err = git_identity_decision(uid, Some(uid), false, None).expect("refusal");
+    assert!(err.contains("session marker"), "unexpected: {err}");
+}
+
+#[test]
+fn git_identity_refuses_wsgit_with_a_foreign_parent() {
+    // This is the bypass S19 names: a wsgit process invoking ssh directly
+    // against the agent socket instead of through the wrapper.
+    let uid = nix::unistd::Uid::from_raw(997);
+    let err =
+        git_identity_decision(uid, Some(uid), true, Some(Path::new("/tmp/evil"))).expect("refusal");
+    assert!(
+        err.contains("not the installed wrapper"),
+        "unexpected: {err}"
+    );
+}
+
+#[test]
+fn git_identity_refuses_wsgit_without_a_readable_parent() {
+    let uid = nix::unistd::Uid::from_raw(997);
+    let err = git_identity_decision(uid, Some(uid), true, None).expect("refusal");
+    assert!(err.contains("parent executable"), "unexpected: {err}");
+}
+
+#[test]
+fn decide_git_identity_only_allows_an_ordinary_caller() {
+    let d = decide(
+        &POLICY_GIT_IDENTITY,
+        "test-git-identity",
+        &argv(&["git@github.com"]),
+        false,
+    );
+    if getuid().is_root() || User::from_name("wsgit").ok().flatten().is_none() {
+        assert!(matches!(d, Decision::Allow { .. }));
+    } else {
+        let uid = getuid();
+        let wsgit = User::from_name("wsgit").ok().flatten().map(|u| u.uid);
+        if Some(uid) == wsgit {
+            assert!(matches!(d, Decision::Reject(_)));
+        } else {
+            assert!(matches!(d, Decision::Allow { .. }));
+        }
+    }
 }

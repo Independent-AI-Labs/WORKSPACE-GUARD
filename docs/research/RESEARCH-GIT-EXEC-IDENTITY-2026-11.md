@@ -257,6 +257,13 @@ S5 (shared uid) and S8 (default ACL inheritance) are accepted and documented,
 not gated. S13 (fail-closed pre-exec grant) is covered by a dedicated ACL-failure
 probe. S16, S17 and S18 require diagnosis probes before they can be closed.
 
+**Update 2026-12-01.** The register grew to S1..S20. S19 is the wrapper allowlist
+bypass via uncontained `ssh`; S20 is key material residing in a `wsgit`-owned
+agent address space. G12 is re-opened: its earlier PASS rested on a DNS-failure
+assertion that could not distinguish "ssh ran" from "ssh never ran", and no agent
+fetch or push had ever succeeded. S16's closure is withdrawn; it reproduces on
+the host. See SPEC-GIT-WSGIT 6.1 and 15.3, and ADR-0001's 2026-12-01 amendment.
+
 ## 6. Residual risks
 
 - `wsgit` owns refs and objects, so a compromised Git can still rewrite

@@ -67,8 +67,10 @@ Three operator decisions resolve the design forks the review exposed:
    is withdrawn. It made every provisioned key readable by any `wsgit` process,
    which is exfiltration rather than authentication. `wsgit` gets connect access
    to the agent socket instead, forwarded only for `fetch`, `push` and
-   `ls-remote`. The grant is narrow and revocable; key material never becomes
-   `wsgit`-readable.
+   `ls-remote`. The grant is narrow and revocable; the key file never becomes
+   `wsgit`-readable. **Corrected 2026-12-01:** the agent must run as `wsgit`,
+   not root, and the socket alone is not a sufficient boundary. See the
+   amendment below.
 3. **Host-key trust: persistent.** `UserKnownHostsFile` moves from tmpfs `/run`
    to a `wsgit`-owned `0o700` directory under `/var/lib`. A tmpfs trust store
    resets on every reboot, so the first post-reboot fetch re-accepts any host
@@ -78,9 +80,54 @@ Two further controls were added without a fork: the child `HOME` is overridden
 unconditionally after the environment allowlist filter, and a pre-exec
 ownership/ACL failure aborts with exit 3 instead of being logged and ignored.
 
-The environment allowlist was verified to already neutralise loader injection:
-`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH` and `XDG_CONFIG_HOME` never reach real
-Git. No new control is needed there.
+The environment allowlist was **claimed** to already neutralise loader injection.
+That claim was false at the time it was written: `ALLOWED_VARS` was referenced
+only from test code, and production filtered by a drop-list, so `LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `LD_AUDIT`, `PATH` and `XDG_CONFIG_HOME` all reached real Git.
+The allowlist is now enforced in production and unit-tested. See
+[AUDIT-HARDENING-2026-11](../AUDIT-HARDENING-2026-11.md).
+
+## Amendment 2026-12-01: the agent uid model and ssh containment
+
+The first agent push reached the provisioned agent and was refused there:
+`uid mismatch: peer euid 997 != uid 0`. OpenSSH `ssh-agent` admits a connecting
+peer only when the peer euid equals its own uid or is root. Decision 2 above
+specified a root-owned agent with an ACL connect grant for `wsgit`. That is
+unimplementable: the ACL passes the kernel permission check and the application
+then refuses the peer. No agent fetch or push had ever succeeded.
+
+Two corrections follow, and the operator directed that they land together rather
+than sequencing the second as a later follow-up.
+
+1. **The per-user agent runs as `wsgit`** (REQ-GGUARD-217). Root still creates
+   the socket directory, sets the ACL and loads the key, because root is exempt
+   from the peer check. The key file stays `0600 root:root`. The unit sets
+   `NoNewPrivileges=yes`, since `/usr/bin/ssh-agent` is setgid `_ssh`, and the
+   agent is systemd-spawned so no `wsgit` process is its ancestor.
+
+   Consequence: key material resides in a `wsgit`-owned address space (S20).
+   Confidentiality of those bytes then rests on Yama rather than uid separation.
+   At the `ptrace_scope=2` required by REQ-EXEC-121 the two arrangements are
+   equivalent, because `wsgit` holds no `CAP_SYS_PTRACE`. The live host is at
+   `1`, already a registered drift, where ptrace is permitted only for a
+   caller's own descendants and cores pipe to root-owned apport.
+
+2. **`/usr/bin/ssh` is contained** (REQ-GGUARD-218, S19). Once `wsgit` can reach
+   the socket, the wrapper's argv and host allowlist is not a boundary on its
+   own: a `wsgit` process could invoke `ssh -o IdentityAgent=<sock>` directly.
+   The new `git-identity-only` policy allows root, allows `wsgit` only with the
+   session marker and the installed wrapper as parent executable, and allows
+   every other uid. Other uids cannot connect to the socket at all, so
+   restricting them would break ordinary outbound ssh for no gain.
+
+   Containment requires enabling the binary lock, which is not installed on this
+   host. That is host-wide and covers `sudo`, `pkexec` and `mount`. The
+   `git-ssh-wrapper` lock entry currently carries `deny-all-non-root` with a real
+   path and must be corrected first, or installing the lock bricks the transport.
+
+G12 is re-opened. Its earlier PASS rested on a DNS-failure assertion that could
+not distinguish "ssh ran" from "ssh never ran". S16's closure is also withdrawn:
+it reproduces on the host as EACCES during a successful agent commit.
 
 ## Rationale
 

@@ -73,6 +73,33 @@ On failure, the previous published tree is restored. Podman/QEMU e2e suites
 stay separate gates. A fresh host needs `sudo make deploy-ci` first (the
 build uses the sealed CI toolchain).
 
+### SSH credential chain and the binary lock
+
+Agent `git push` depends on three things being true at once:
+
+1. The per-user agent runs as `wsgit`, not root. OpenSSH admits only its own uid
+   or root as a peer, so a root-owned agent refuses `wsgit` with
+   `uid mismatch: peer euid 997 != uid 0` and no ACL fixes it. Check with
+   `journalctl -u workspace-guard-ssh-agent@<user>.service` (REQ-GGUARD-217).
+2. The wrapper resolves `/run/workspace-guard-agents/<user>/agent.sock`. The
+   caller's own `SSH_AUTH_SOCK` is not used: it lives in a `0700` per-user
+   runtime directory `wsgit` cannot traverse.
+3. `/usr/bin/ssh` is contained under `git-identity-only`, so a `wsgit` process
+   cannot bypass the wrapper allowlist by invoking ssh directly
+   (REQ-GGUARD-218).
+
+Item 3 requires the binary lock. **Before installing it**, correct the
+`git-ssh-wrapper` entry in the lock: it currently carries `deny-all-non-root`
+with a real path, and the wrapper executes as `wsgit`. Installing the lock
+unchanged places a deny-all-non-root guard at the wrapper's own path and bricks
+the transport.
+
+`sudo make deploy-guard INSTALL_LOCK=true` is host-wide: it contains `sudo`,
+`pkexec`, `mount` and the rest of the SUID surface. Verify operator `sudo` still
+works immediately afterwards. `ssh` and `ssh-add` are neither SUID nor
+capability-bearing, so they enter the lock only through
+`BINARY_LOCK_EXTRA_PATHS` at sync time, which requires an explicit catalog rule.
+
 Removed targets hard-fail and name `deploy-guard`: `install-shell-guard`,
 `install-guard-host-exec`, `install-guard-stack`, `reconcile-guard-host-exec`,
 `install-lock`, `install-yaml-edit`.
