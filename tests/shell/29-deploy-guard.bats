@@ -137,6 +137,20 @@ ci_index() {
     grep -q 'GUARD_PREFLIGHT_REV=\$rev' "$DEPLOY"
 }
 
+@test "deploy-guard: the provisioned remote is set only after the owner build" {
+    # A provisioned remote puts the candidate in git-guard scope. An in-scope
+    # agent git call then runs the wsgit ACL migration, whose mask lands in the
+    # group permission bits: root-owned 0755 becomes 0775, the shell guard's
+    # trusted tier rejects it, and every installer is body-scanned and dies on
+    # chattr-strip. The scratch build tree must stay out of scope.
+    local build_line remote_line
+    build_line="$(_line 'deploy-guard-candidate.sh" build')"
+    remote_line="$(_line 'remote set-url origin')"
+    [ -n "$build_line" ]
+    [ -n "$remote_line" ]
+    [ "$remote_line" -gt "$build_line" ]
+}
+
 # First line number of a fixed string in the orchestrator.
 _line() { grep -n -m1 -F -- "$1" "$DEPLOY" | cut -d: -f1; }
 

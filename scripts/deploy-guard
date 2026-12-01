@@ -220,7 +220,6 @@ for tool in deploy-guard-candidate.sh guard-preflight; do
 done
 
 git_root clone --no-hardlinks --no-checkout "$SOURCE_ROOT" "$CANDIDATE"
-git_root -C "$CANDIDATE" remote set-url origin "$remote"
 git_root -C "$CANDIDATE" checkout -q --detach "$rev"
 [[ $(git_root -C "$CANDIDATE" rev-parse 'HEAD^{tree}') == "$tree" ]] || die "candidate tree mismatch"
 [[ -z $(git_root -C "$CANDIDATE" ls-files -s | awk '$1 == "120000"') ]] || die "tracked symlinks are forbidden"
@@ -249,6 +248,16 @@ install -d -o "$owner" -g "$owner_group" -m 0755 "$CANDIDATE/target" "$CANDIDATE
     PATH=/usr/local/bin:/usr/bin:/bin DEPLOY_GUARD_WORK="$CANDIDATE" \
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$CANDIDATE" \
     /bin/bash "$TOOLS/deploy-guard-candidate.sh" build
+
+# The provisioned remote is set only AFTER the owner build. A remote naming a
+# provisioned host puts the repo in git-guard scope (remote.rs), and an in-scope
+# agent git call runs the wsgit ACL migration over the worktree. That migration
+# sets an ACL mask, which POSIX reflects in the group permission bits: the
+# root-owned 0755 candidate becomes 0775. The shell guard's trusted tier requires
+# mode & 0o022 == 0, so every installer then falls out of it, gets body-scanned,
+# and dies on chattr-strip. The candidate is a scratch build tree, not a
+# workspace repo; it stays out of scope while the owner tests run.
+git_root -C "$CANDIDATE" remote set-url origin "$remote"
 
 chown -R root:root "$CANDIDATE"
 for t in "$CANDIDATE/target" "$CANDIDATE/git-guard/target"; do
