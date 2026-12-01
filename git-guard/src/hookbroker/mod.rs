@@ -32,6 +32,10 @@ const MAGIC: &str = "WSGH1";
 /// installed as `hookbin/bash`, so a hook's `#!/usr/bin/env bash` resolves to it
 /// without any hook being modified. The client is not a shell.
 pub const HOOK_CLIENT_PATH: &str = "/usr/lib/workspace-guard/hookbin:/usr/bin:/bin";
+/// PATH for hook execution in the caller domain. Hooks drive the deployed CI
+/// toolchain (uv, cargo) from the provisioning-owned trust boundary; without it
+/// the required-hooks gate dies with `uv: command not found`.
+const HOOK_PATH: &str = "/opt/workspace-ci/.boot-linux/bin:/usr/bin:/bin";
 pub const REQ_FD_ENV: &str = "WORKSPACE_GUARD_HOOK_REQ_FD";
 pub const RESP_FD_ENV: &str = "WORKSPACE_GUARD_HOOK_RESP_FD";
 /// Only hooks this guard knows how to verify are dispatched. An unknown name
@@ -85,16 +89,8 @@ impl HookChannel {
         // reaching another process's descriptor still requires ptrace access
         // to that process, so this grants nothing beyond the inheritance.
         for fd in [&req_write, &resp_read] {
-            fchmod(
-                fd.as_raw_fd(),
-                Mode::S_IRUSR
-                    | Mode::S_IWUSR
-                    | Mode::S_IRGRP
-                    | Mode::S_IWGRP
-                    | Mode::S_IROTH
-                    | Mode::S_IWOTH,
-            )
-            .map_err(|e| format!("hook channel mode: {e}"))?;
+            fchmod(fd.as_raw_fd(), Mode::from_bits_truncate(0o666))
+                .map_err(|e| format!("hook channel mode: {e}"))?;
         }
         Ok(Self {
             req_read,
@@ -360,7 +356,7 @@ fn execute(path: &Path, req: &Request) -> (u8, Vec<u8>, Vec<u8>) {
             cmd.env(k, v);
         }
     }
-    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env("PATH", HOOK_PATH);
     match crate::child::run_with_timeout(&mut cmd, Some(req.stdin.clone()), HOOK_TIMEOUT) {
         Ok(o) => {
             let code = o.status.code().unwrap_or(BROKER_FAIL as i32);
@@ -507,5 +503,10 @@ mod tests {
         assert!(super::count("ARGC 3", "ARGC ", MAX_ARGS).expect("count") == 3);
         assert!(super::count("ARGC 999", "ARGC ", MAX_ARGS).is_err());
         assert!(super::count("ARGC x", "ARGC ", MAX_ARGS).is_err());
+    }
+
+    #[test]
+    fn hook_path_carries_the_deployed_ci_toolchain() {
+        assert!(super::HOOK_PATH.starts_with("/opt/workspace-ci/.boot-linux/bin:"));
     }
 }
