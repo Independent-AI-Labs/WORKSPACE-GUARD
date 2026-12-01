@@ -130,8 +130,9 @@ model exercised in Tier 2.
 - **REQ-POD-071**: The Makefile shall expose guard install targets
   (`build-guard`, `deploy-guard`, `uninstall-guard`, `check-guard-host-exec`)
   that invoke the in-repo installer `scripts/install-git-guard`, with the
-  build routed through `scripts/guard-root-exec` and the install run from the
-  sealed release tree by `deploy-guard` (REQ-SHG-610).
+  build routed through `scripts/guard-release-exec` and the install run from the
+  sealed release tree by `deploy-guard` (REQ-SHG-610). No root-mode target may
+  stage a checkout copy for execution (AUDIT-HARDENING-2026-11 HG-16).
 - **REQ-POD-072**: `moon.yml` task `build-guard` shall resolve via
   `make build-guard` without error.
 

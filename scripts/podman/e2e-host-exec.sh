@@ -50,7 +50,7 @@ echo "==> Tier 3: guard stack from the tree under test (phase 5 equivalent)..."
 make -C "$_GUARD_ROOT" CI_DIR="$_CI_ROOT" build-guard
 _inst=(env CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" GUARD_PROVISION_CONTEXT=1 GUARD_FORCE_RECONCILE=1)
 "${_inst[@]}" bash "$_GUARD_ROOT/scripts/install-git-guard" check-host
-"${_inst[@]}" bash "$_GUARD_ROOT/scripts/guard-root-exec" "$_GUARD_ROOT/scripts/install-git-guard" install-host-exec
+"${_inst[@]}" bash "$_GUARD_ROOT/scripts/install-git-guard" install-host-exec
 bash "$_GUARD_ROOT/scripts/install-exempt-registry"
 bash "$_GUARD_ROOT/scripts/check-guard-host-exec-readonly"
 # shellcheck source=scripts/lib/host-provision-state.sh
@@ -321,25 +321,21 @@ bash scripts/podman/e2e-wsgit-surfaces.sh
 
 # Optional caller-supplied probe, run while the guard is still installed.
 # The claim matrix lives outside the repo (60ad9d7) and needs the live guard;
-# after the uninstall below there is nothing left to measure. Its body carries
-# the shell-guard probe text by design, so it is staged into the root-owned
-# trusted tier exactly as guard-root-exec does, rather than scanned as untrusted.
+# after the uninstall below there is nothing left to measure. It runs through
+# the guard like any other script: staging a caller-supplied body into a
+# root-owned directory would launder its provenance and execute unreviewed
+# code as root unscanned (AUDIT-HARDENING-2026-11 HG-16).
 if [[ -n "${GUARD_E2E_PRE_UNINSTALL_SCRIPT:-}" ]]; then
     if [[ ! -r "$GUARD_E2E_PRE_UNINSTALL_SCRIPT" ]]; then
         echo "ERROR: GUARD_E2E_PRE_UNINSTALL_SCRIPT unreadable: $GUARD_E2E_PRE_UNINSTALL_SCRIPT" >&2
         exit 1
     fi
-    _probe_stage=/var/lib/workspace-guard/scripts
-    install -d -m 0700 -o root -g root "$_probe_stage"
-    _probe_staged="$_probe_stage/$(basename "$GUARD_E2E_PRE_UNINSTALL_SCRIPT")"
-    install -m 0700 -o root -g root "$GUARD_E2E_PRE_UNINSTALL_SCRIPT" "$_probe_staged"
-    echo "==> Tier 3: caller probe $(basename "$_probe_staged")..."
-    "$_probe_staged"
-    rm -f "$_probe_staged"
+    echo "==> Tier 3: caller probe $(basename "$GUARD_E2E_PRE_UNINSTALL_SCRIPT")..."
+    bash "$GUARD_E2E_PRE_UNINSTALL_SCRIPT"
 fi
 
 echo "==> Tier 3: uninstalling guard..."
-CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" bash "$_GUARD_ROOT/scripts/guard-root-exec" "$_GUARD_ROOT/scripts/install-git-guard" uninstall
+CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" bash "$_GUARD_ROOT/scripts/install-git-guard" uninstall
 
 hp_e2e_cleanup
 echo "==> Tier 3 complete"

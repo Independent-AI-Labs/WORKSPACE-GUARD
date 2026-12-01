@@ -204,8 +204,20 @@ else
 fi
 
 # --- inline scanner -----------------------------------------------------------
-# HG-13: a capability-less copy outside the 0700 sealed dir.
-[ "$(stat -c %a "$SEALED_ROOT" 2>&1)" = "700" ] || bad "$SEALED_ROOT mode != 0700"
+# HG-13: a capability-less copy outside the root-only sealed dir.
+# The Git identity holds execute-only traverse on this dir so it can exec the
+# sealed original. Any ACL entry makes stat render the mask as the group bits,
+# so 0700 plus u:<git>:--x reports 0710. The mask caps every named entry, so
+# 0710 still guarantees no principal has read or write. 0700 and 0710 are the
+# only two modes that satisfy the invariant; anything else is drift.
+sealed_root_mode="$(stat -c %a "$SEALED_ROOT" 2>&1)"
+if [ "$sealed_root_mode" != "700" ] && [ "$sealed_root_mode" != "710" ]; then
+    bad "$SEALED_ROOT mode is $sealed_root_mode, expected 0700 or 0710 (execute-only ACL)"
+elif [ -z "$SHG_ROOT" ] && [ "$(stat -c %U:%G "$SEALED_ROOT")" != "root:root" ]; then
+    bad "$SEALED_ROOT is not root:root"
+else
+    ok "$SEALED_ROOT root-only (mode $sealed_root_mode)"
+fi
 # Visible to root only; under the 0700 dir a non-root caller sees nothing.
 [ ! -e "$OLD_SCANNER_PATH" ] || bad "obsolete scanner present at $OLD_SCANNER_PATH"
 if [ ! -f "$SCANNER_PATH" ]; then

@@ -20,6 +20,33 @@ fn lock_leaves_out_of_scope_git_dir_alone() {
 }
 
 #[test]
+#[cfg(feature = "capability-mode")]
+fn lock_leaves_the_sealed_deployment_git_dir_alone() {
+    use std::os::linux::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+    // The deployment mirror is sealed chattr +i. chown against it fails EPERM,
+    // which aborted even a read-only ls-files with exit 3. Without the sealed
+    // skip, lock() returns Err here, so this assertion is the regression.
+    let sealed = Path::new("/opt/workspace-ci/.git");
+    if crate::reconcile::immutable_flag(sealed) != Some(true) {
+        return; // no sealed deployment on this host
+    }
+    let before = std::fs::metadata(sealed).expect("sealed git dir");
+    let result = lock(sealed);
+    assert!(
+        result.is_ok(),
+        "a sealed git dir must not be mutated: {result:?}"
+    );
+    let after = std::fs::metadata(sealed).expect("sealed git dir");
+    assert_eq!(before.st_uid(), after.st_uid(), "owner changed");
+    assert_eq!(
+        before.permissions().mode(),
+        after.permissions().mode(),
+        "mode changed"
+    );
+}
+
+#[test]
 fn repo_location_args_extracts_c_and_git_dir() {
     use std::ffi::OsString;
     let argv: Vec<&[u8]> = vec![b"git", b"-C", b"/tmp/repo", b"--git-dir=/x/.git", b"status"];

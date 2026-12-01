@@ -8,9 +8,9 @@
 # shell. /bin/sh is restored the same way when it was covered. An older
 # /bin/bash.real install is also restored.
 #
-# Must run from the trusted tier (scripts/guard-root-exec): the uninstall
-# strips an immutable flag, which the guard refuses to scan for an
-# untrusted body.
+# Must run from the published immutable release (scripts/guard-release-exec):
+# the uninstall strips an immutable flag, which the guard refuses to scan for
+# an untrusted body. It is never staged from the checkout (HG-16).
 #
 # Usage:
 #   scripts/uninstall-shell-guard            # remove the guard (ROOT)
@@ -47,19 +47,10 @@ done
 log()  { echo "==> $*"; }
 die()  { echo "ERROR: $*" >&2; exit 1; }
 
-is_trusted_tier() {
-    local f="$1" d
-    [ -f "$f" ] || return 1
-    [ "$(stat -c %u "$f")" = "0" ] || return 1
-    [ $((8#$(stat -c %a "$f") & 8#022)) -eq 0 ] || return 1
-    d="$(dirname "$f")"
-    while [ "$d" != "/" ]; do
-        [ "$(stat -c %u "$d")" = "0" ] || return 1
-        [ $((8#$(stat -c %a "$d") & 8#022)) -eq 0 ] || return 1
-        d="$(dirname "$d")"
-    done
-    return 0
-}
+# Provenance gate: a root-mode uninstaller must run from the published
+# immutable release, never from a staged copy of the checkout (HG-16).
+# shellcheck source=lib/guard-release-provenance.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-release-provenance.sh" || exit 1
 
 BASH_LINK="$SHG_ROOT/bin/bash"
 BASH_PATH="$(readlink -f "$BASH_LINK" 2>"$DEVNULL")"
@@ -95,8 +86,8 @@ if [ "$DRY_RUN" -eq 0 ]; then
         echo "ERROR: uninstall-shell-guard needs root: sudo make uninstall-shell-guard" >&2
         exit 2
     fi
-    if [ -z "$SHG_ROOT" ] && [ "$(id -u)" = "0" ] && ! is_trusted_tier "$0"; then
-        echo "ERROR: uninstall-shell-guard must run from the trusted tier; use: sudo make uninstall-shell-guard" >&2
+    if [ -z "$SHG_ROOT" ] && [ "$(id -u)" = "0" ] && ! guard_release_provenance "$0"; then
+        echo "ERROR: uninstall-shell-guard must run from the published immutable release; use: sudo make deploy-guard" >&2
         exit 2
     fi
 fi

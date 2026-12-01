@@ -107,6 +107,16 @@ where
             OsString::from("HOME"),
             OsString::from(crate::wsgit::WSGIT_STATE_DIR),
         );
+        // Guard-owned PATH, not the caller's. The confined identity has an empty
+        // capability bounding set, so the kernel refuses execve of the guarded
+        // shell (capabilities(7), capability-dumb safety check). Hook shebangs
+        // say `#!/usr/bin/env bash`; putting the capless hook client first makes
+        // that resolve to the broker client, which forwards to the caller-domain
+        // parent. The client is not a shell and executes nothing itself.
+        env_map.insert(
+            OsString::from("PATH"),
+            OsString::from(crate::hookbroker::HOOK_CLIENT_PATH),
+        );
     }
     #[cfg(not(feature = "capability-mode"))]
     let _ = wsgit_drop;
@@ -203,5 +213,32 @@ mod tests {
             assert!(!needs_display(Some(sub)), "{sub} must not get a display");
         }
         assert!(!needs_display(None));
+    }
+
+    #[cfg(feature = "capability-mode")]
+    #[test]
+    fn confined_git_gets_the_guard_owned_hook_path() {
+        let caller = || {
+            [("PATH", "/tmp/evil-bin")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let value = |envp: &[CString], name: &str| -> Option<String> {
+            envp.iter().find_map(|e| {
+                let s = e.to_string_lossy();
+                s.strip_prefix(&format!("{name}=")).map(str::to_owned)
+            })
+        };
+        let want = crate::hookbroker::HOOK_CLIENT_PATH;
+        // Confined drop: the guard-owned PATH replaces the caller's, so hook
+        // shebangs resolve to the capless broker client.
+        let got = envp_from(caller(), false, true, false, false);
+        assert_eq!(value(&got, "PATH").as_deref(), Some(want));
+        // A privileged root operator is not confined and gets no hook PATH.
+        let root = envp_from(caller(), true, false, false, false);
+        assert_ne!(value(&root, "PATH").as_deref(), Some(want));
+        // Without the confined drop there is no injected PATH at all.
+        let plain = envp_from(caller(), false, false, false, false);
+        assert!(value(&plain, "PATH").is_none());
     }
 }

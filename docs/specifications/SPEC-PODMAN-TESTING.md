@@ -230,14 +230,15 @@ check-push:     lint + check + test + test-shell + test-podman-provision (Linux 
 hook-check-push:      pre-push hook entry: test-podman (Darwin) | check-push (Linux)
 hook-verify-coverage: pre-push hook entry: SKIP (Darwin) | sealed run-hook ci_verify_coverage (Linux)
 
-build-guard:               sudo make build-guard   (routes via scripts/guard-root-exec)
+build-guard:               sudo make build-guard   (routes via scripts/guard-release-exec)
 deploy-guard:              sudo make deploy-guard  (sealed release install)
 uninstall-guard:           sudo make uninstall-guard
 check-guard-host-exec:     make check-guard-host-exec
 ```
 
 `make build-guard` runs `scripts/install-git-guard build-only` through
-`scripts/guard-root-exec`. `make deploy-guard` runs `install-git-guard
+`scripts/guard-release-exec`, from the published immutable release.
+`make deploy-guard` runs `install-git-guard
 install-host-exec` from the sealed release tree (REQ-SHG-610). The
 `install-guard-host-exec` and `reconcile-guard-host-exec` targets hard-fail
 and name `deploy-guard`. The e2e harnesses call the scripts directly.

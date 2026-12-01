@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# guard-release-exec: run a root-mode script from the PUBLISHED release only.
+#
+# Replaces guard-root-exec, which copied an agent-owned checkout script into a
+# root-owned directory and execs it unscanned. Ownership and mode cannot prove
+# provenance: copying launders it. See AUDIT-HARDENING-2026-11 HG-16.
+#
+# This helper never stages, copies or symlinks anything. It execs the script
+# from the immutable published release tree, or refuses. The only path that may
+# read the checkout is guard-deploy-stage, which pins it to origin/main first.
+#
+# Root only.
+#
+# Usage: guard-release-exec <script-name> [args...]
+
+set -euo pipefail
+
+die() { printf 'guard-release-exec: %s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" = "0" ] || die "needs root: sudo make <target>"
+[ "$#" -ge 1 ] || die "missing script name"
+
+RELEASE=/var/lib/workspace-guard/deploy/current
+NAME="$1"
+shift
+
+case "$NAME" in
+    */*|.*|"") die "script name must be a bare basename: $NAME" ;;
+esac
+
+# The published release must be a real root-owned immutable directory. A
+# symlink or a writable tree is not a trust anchor.
+[ -d "$RELEASE" ] || die "no published release at $RELEASE; run: sudo make deploy-guard"
+[ ! -L "$RELEASE" ] || die "published release is a symlink: $RELEASE"
+[ "$(stat -c %u "$RELEASE")" = "0" ] || die "published release is not root-owned"
+[ $((8#$(stat -c %a "$RELEASE") & 8#022)) -eq 0 ] || die "published release is group/other-writable"
+attrs="$(lsattr -d "$RELEASE" | awk '{print $1}')"
+case "$attrs" in
+    *i*) ;;
+    *) die "published release is not immutable: $RELEASE" ;;
+esac
+
+SCRIPT="$RELEASE/scripts/$NAME"
+[ -f "$SCRIPT" ] || die "script not in the published release: $NAME"
+[ ! -L "$SCRIPT" ] || die "release script is a symlink: $SCRIPT"
+[ "$(stat -c %u "$SCRIPT")" = "0" ] || die "release script is not root-owned: $SCRIPT"
+[ $((8#$(stat -c %a "$SCRIPT") & 8#022)) -eq 0 ] || die "release script is group/other-writable"
+
+export WORKSPACE_GUARD_ROOT="$RELEASE"
+exec "$SCRIPT" "$@"

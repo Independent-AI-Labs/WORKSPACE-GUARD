@@ -109,8 +109,15 @@ pub fn run(git_dir: &Path) -> Vec<String> {
     }
     reconcile_config_policy(&toplevel, &mut drift);
     reconcile_locked_paths(&toplevel, &mut drift);
-    if let Some((uid, _)) = crate::wsgit::wsgit_ids() {
-        drift.extend(crate::gitown::check(git_dir, uid));
+    // Same root rule as gitdir::lock_at: root is exempt from the ownership
+    // split, so a git dir root just created (clone, init) is never locked.
+    // Checking it anyway made every root clone fatal with exit 74 on a fresh
+    // 0755 git dir, which blocked deploy-guard and the bootstrap candidate.
+    // Config policy and locked paths above still apply to root.
+    if nix::unistd::geteuid().as_raw() != 0 {
+        if let Some((uid, gid)) = crate::wsgit::wsgit_ids() {
+            drift.extend(crate::gitown::check(git_dir, uid, gid));
+        }
     }
     warn_hooks_drift(git_dir);
     warn_registry_drift(&toplevel);
@@ -445,6 +452,33 @@ mod tests {
         // reconcile must not touch it and must report no drift.
         let drift = run(&git_dir);
         assert!(drift.is_empty(), "unexpected drift: {:?}", drift);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_created_git_dir_is_not_ownership_drift() {
+        use std::os::unix::fs::PermissionsExt;
+        // lock_at exempts root from the ownership split, so a git dir root
+        // creates (clone, init) is never locked. run() must use the same rule
+        // or every root clone dies with exit 74 on a fresh 0755 git dir.
+        let base = match crate::wsroot::classify_workspace_root(env!("CARGO_MANIFEST_DIR")) {
+            crate::wsroot::WorkspaceRoot::Full(r) => std::path::PathBuf::from(r),
+            crate::wsroot::WorkspaceRoot::None => std::env::temp_dir(),
+        };
+        let dir = base.join(format!("guard-reconcile-root-{}", std::process::id()));
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let drift = run(&git_dir);
+        let ownership: Vec<&String> = drift
+            .iter()
+            .filter(|d| d.contains("git dir mode is") || d.contains("git-dir ACL absent"))
+            .collect();
+        if nix::unistd::geteuid().as_raw() == 0 {
+            assert!(ownership.is_empty(), "root is exempt: {:?}", drift);
+        } else if crate::wsroot::is_workspace_path(&dir.to_string_lossy()) {
+            assert!(!ownership.is_empty(), "non-root drift must be reported");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

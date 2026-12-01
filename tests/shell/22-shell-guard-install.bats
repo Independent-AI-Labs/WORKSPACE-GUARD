@@ -246,6 +246,39 @@ assert_diverted() {
     assert_output --partial "hash differs"
 }
 
+@test "shell-guard-check: accepts execute-only traverse on the sealed dir" {
+    run bash "$INSTALL"
+    assert_success
+    # The Git identity needs traverse to exec the sealed original. The ACL
+    # mask becomes the group bits, so the dir reports 0710, not 0700.
+    setfacl -m u:1000:--x "$SEALED"
+    [ "$(stat -c %a "$SEALED")" = "710" ]
+    run bash "$CHECK"
+    assert_success
+    assert_output --partial "shell guard: OK"
+}
+
+@test "shell-guard-check: flags a widened sealed dir mask as DRIFTED" {
+    run bash "$INSTALL"
+    assert_success
+    setfacl -m u:1000:rwx "$SEALED"
+    [ "$(stat -c %a "$SEALED")" = "770" ]
+    run bash "$CHECK"
+    [ "$status" -eq 1 ]
+    assert_output --partial "expected 0700 or 0710"
+}
+
+@test "shell-guard-install: a re-run preserves the execute-only traverse grant" {
+    run bash "$INSTALL"
+    assert_success
+    setfacl -m u:1000:--x "$SEALED"
+    run bash "$INSTALL"
+    assert_success
+    [ "$(stat -c %a "$SEALED")" = "710" ]
+    run getfacl -p -c -n "$SEALED"
+    assert_output --partial "user:1000:--x"
+}
+
 @test "shell-guard-check: repo root argument survives memfd-style staging" {
     run bash "$INSTALL"
     assert_success

@@ -55,19 +55,29 @@ guard_provision_wsgit_state() {
     log_info "Git identity state dir: $GUARD_WSGIT_STATE (0700 $GUARD_WSGIT_USER, persistent)"
 }
 
+# Single source of truth for the fleet login rule (REQ-GGUARD-211, S9).
+# Prints "uid:name" per fleet login account. Shared by guard execute ACL
+# provisioning and per-UID audit sink provisioning so the two can never
+# disagree about which accounts exist. wsgit itself is excluded: it is a
+# system uid with nologin, and reaches no interactive shell.
+guard_fleet_login_accounts() {
+    awk -F: '$3>=1000 && $3<65534 && $7 ~ /\/(bash|sh|zsh|fish)$/{print $3 ":" $1}' /etc/passwd
+}
+
 # File capabilities are granted to any executor, so a world-executable guard
 # lets every local uid reach the Git identity. Execute is restricted to the
 # fleet login users; read and write stay root-only (REQ-GGUARD-211, S9).
 guard_restrict_guard_exec() {
-    local target=/usr/bin/git spec="" name
+    local target=/usr/bin/git spec="" name entry
     if [[ ! -f "$target" ]]; then
         log_error "guard binary missing: $target"
         return 1
     fi
-    while IFS= read -r name; do
-        [[ -n "$name" ]] || continue
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        name="${entry##*:}"
         spec+="u:${name}:--x,"
-    done < <(awk -F: '$3>=1000 && $3<65534 && $7 ~ /\/(bash|sh|zsh|fish)$/{print $1}' /etc/passwd)
+    done < <(guard_fleet_login_accounts)
     if [[ -z "$spec" ]]; then
         log_error "no fleet login user resolved; cannot restrict guard execute access"
         return 1
@@ -77,6 +87,31 @@ guard_restrict_guard_exec() {
         return 1
     fi
     log_info "Guard execute access restricted to fleet login users"
+}
+
+# The capless hook client. Real Git runs confined with an empty capability
+# bounding set, so the kernel refuses execve of the guarded shell. The client is
+# installed as hookbin/bash so a hook's `#!/usr/bin/env bash` resolves to it
+# under the guard-owned PATH, with no hook modified. It is not a shell: it only
+# forwards to the caller-domain guard parent, which executes the verified
+# root-owned immutable hook through the guarded shell (SPEC-GIT-WSGIT section 7).
+guard_install_hook_client() {
+    local src dir dst caps
+    src="${WORKSPACE_GUARD_ROOT:?}/target/release/workspace-hook-client"
+    dir=/usr/lib/workspace-guard/hookbin
+    dst="$dir/bash"
+    if [[ ! -f "$src" ]]; then
+        log_error "hook client not built: $src"
+        return 1
+    fi
+    install -d -m 0755 -o root -g root "$dir"
+    install -m 0755 -o root -g root "$src" "$dst"
+    caps="$(_guard_capture_line getcap "$dst")"
+    if [[ -n "$caps" ]]; then
+        log_error "hook client must carry no file capability: $dst ($caps)"
+        return 1
+    fi
+    log_info "Capless hook client installed at $dst"
 }
 
 # The sealed tree stays root-only. The Git identity gets execute-only access

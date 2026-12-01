@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# guard-deploy-stage: the ONLY path that may execute a checkout script as root.
+#
+# Restricted to the deploy orchestrator. Before anything is staged, the checkout
+# is pinned to the reviewed upstream tip and the script is proven byte-identical
+# to that committed blob. An uncommitted or modified script is refused, so no
+# unreviewed working-tree code can reach root execution.
+#
+# Every other root-mode script runs from the published immutable release via
+# guard-release-exec. See AUDIT-HARDENING-2026-11 HG-16.
+#
+# Root only.
+#
+# Usage: guard-deploy-stage <path-to>/scripts/deploy-guard [args...]
+
+set -euo pipefail
+
+die() { printf 'guard-deploy-stage: %s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" = "0" ] || die "needs root: sudo make deploy-guard"
+[ "$#" -ge 1 ] || die "missing script argument"
+
+SCRIPT="$1"
+shift
+[ -f "$SCRIPT" ] || die "no such script: $SCRIPT"
+[ "$(basename "$SCRIPT")" = "deploy-guard" ] \
+    || die "only scripts/deploy-guard may be staged; use guard-release-exec for anything else"
+[ ! -L "$SCRIPT" ] || die "refusing a symlinked orchestrator: $SCRIPT"
+
+SCRIPT_ABS="$(cd "$(dirname "$SCRIPT")" && pwd)/$(basename "$SCRIPT")"
+REPO_DIR="$(cd "$(dirname "$SCRIPT_ABS")/.." && pwd)"
+[ -d "$REPO_DIR/.git" ] || die "not a checkout: $REPO_DIR"
+
+BRANCH=main
+owner="$(stat -c %U "$REPO_DIR")"
+# Git runs as the checkout owner: a root-run git would take the ownership lock
+# and rewrite agent-owned state.
+owner_git=(/usr/sbin/runuser -u "$owner" -- env
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+    git -C "$REPO_DIR")
+git_root() {
+    env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' git "$@"
+}
+
+# The remote verification fetch runs as root. The confined Git identity cannot
+# exec the SSH wrapper (execve EPERM), so an owner-side fetch always fails with
+# "cannot exec git-ssh-wrapper". Root is exempt from the ownership split
+# (gitdir::lock_at), so a root fetch takes no lock and rewrites no agent state.
+# sudo strips SSH_AUTH_SOCK; recover it from the ancestor chain when absent.
+fetch_sock=${SSH_AUTH_SOCK:-}
+if [ -z "$fetch_sock" ] && [ -n "${SUDO_USER:-}" ]; then
+    pid=$$ hops=0
+    while [ "$pid" != 1 ] && [ "$hops" -lt 32 ]; do
+        [ -r "/proc/$pid/status" ] || break
+        next=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")
+        [ -n "$next" ] && [ "$next" != 0 ] || break
+        if [ -r "/proc/$next/environ" ]; then
+            fetch_sock=$(tr '\0' '\n' < "/proc/$next/environ" \
+                | awk -F= '/^SSH_AUTH_SOCK=/ {sub(/^SSH_AUTH_SOCK=/, ""); print; exit}')
+            [ -n "$fetch_sock" ] && break
+        fi
+        pid=$next
+        hops=$((hops + 1))
+    done
+fi
+fetch_env=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*')
+if [ -n "$fetch_sock" ]; then
+    fetch_env+=(SSH_AUTH_SOCK="$fetch_sock" GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
+fi
+
+[ "$("${owner_git[@]}" rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] \
+    || die "checkout must be on $BRANCH"
+remote_head="$("${fetch_env[@]}" git -C "$REPO_DIR" ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')"
+[ -n "$remote_head" ] || die "cannot resolve refs/heads/$BRANCH on origin"
+head="$("${owner_git[@]}" rev-parse HEAD)"
+[ "$head" = "$remote_head" ] \
+    || die "checkout HEAD must equal origin/$BRANCH"
+[ -z "$("${owner_git[@]}" status --porcelain --untracked-files=no)" ] \
+    || die "checkout has tracked changes; commit or stash them before deploying"
+
+reviewed_sha="$(git_root -C "$REPO_DIR" show "$head:scripts/deploy-guard" | sha256sum | awk '{print $1}')"
+live_sha="$(sha256sum "$SCRIPT_ABS" | awk '{print $1}')"
+[ "$reviewed_sha" = "$live_sha" ] \
+    || die "orchestrator differs from $head:scripts/deploy-guard"
+
+STAGE_DIR=/var/lib/workspace-guard/deploy-stage
+install -d -m 0700 -o root -g root "$STAGE_DIR"
+STAGE="$STAGE_DIR/deploy-guard"
+install -m 0700 -o root -g root "$SCRIPT_ABS" "$STAGE"
+
+export WORKSPACE_GUARD_ROOT="$REPO_DIR"
+exec "$STAGE" "$@"

@@ -736,18 +736,19 @@ handled by `make deploy-guard`.
   blocks through the installed `/bin/bash` as root and as a
   non-root user (with per-user audit), survivability (dpkg divert,
   apt hook, login shells), drift repair (missing hook, stale
-  binary), and uninstall with byte-identical stock restore.
+  binary), the fail-closed property (stripping the guard's file
+  capability makes every new non-root shell exit 3), and uninstall
+  with byte-identical stock restore.
   Rootless container runtimes cannot establish AT_SECURE (file
   capabilities are stored as `user.overlay` xattrs the kernel
   ignores), so the capability-context battery is authoritative in
   the QEMU guest only.
 
-- **REQ-SHG-806**: The QEMU suite shall verify the fail-closed
-  property and its recovery runbook: stripping the guard's file
-  capability makes every new shell exit 3, and recovery is staged
-  root-owned execution of the installer under the sealed
-  `/usr/lib/workspace-guard/sealed/bash` (0700, root-only), after which
-  `shell-guard-check` reports OK.
+  Recovery from the fail-closed state is root running
+  `sudo make deploy-guard` from a reviewed release. Root is unconfined
+  break-glass (REQ-EXEC-104) and is exempt from the AT_SECURE gate, so no
+  working-tree install exists or is permitted. See AUDIT-HARDENING-2026-11
+  HG-16.
 
 - **REQ-SHG-807**: The diverted package copy at `<resolved-bash>.distrib`
   shall be root-owned with mode `0700`. It is recovery state only and shall

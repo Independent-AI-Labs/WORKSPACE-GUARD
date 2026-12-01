@@ -9,6 +9,9 @@
 # and fails the verified parent chain. Every component of
 # /var/lib/workspace-guard is root:root and not group/other-writable.
 
+# shellcheck source=guard-wsgit.sh
+source "$(dirname "${BASH_SOURCE[0]}")/guard-wsgit.sh" || return 1
+
 GUARD_AUDIT_SINK_DIR="/var/lib/workspace-guard/audit"
 GUARD_AUDIT_SINK_PARENT="/var/lib/workspace-guard"
 # Legacy directory, still used by the yaml-edit and binary-guard sinks.
@@ -20,17 +23,30 @@ guard_install_audit_sinks() {
     chmod 0700 "$GUARD_AUDIT_SINK_PARENT"
     chmod 0750 "$GUARD_AUDIT_SINK_DIR"
 
-    # Root's per-UID sink files must pre-exist at the exact verified mode:
-    # deploy-guard and guard-preflight append deploy/override records to them,
-    # and a script-created file with a looser mode would make the guard fail
-    # closed on every later invocation.
+    # Per-UID sink files (root and every fleet login uid) must pre-exist at
+    # the exact verified mode: deploy-guard and guard-preflight append
+    # deploy/override records to them, and a script-created file with a
+    # looser mode would make the guard fail closed on every later invocation.
     #
     # install-shell-guard marks the shell sink append-only (chattr +a), and the
     # kernel refuses chown/chmod on an append-only file. Clear the flag only
     # when the ownership or mode actually needs correcting, then restore it, so
     # a reconcile is idempotent and never weakens the append-only guarantee.
-    local sink target owner mode
-    for sink in shell-0.log git-0.log; do
+    local sink target owner mode entry uid prefix
+    local -a sinks=(shell-0.log git-0.log)
+    # Per-UID sinks for every fleet login account. The guard opens these
+    # without O_CREATE (src/shell_guard/audit_sink.rs), so provisioning must
+    # establish each one root:root 0600 before that uid's first invocation.
+    # A caller holding CAP_DAC_OVERRIDE but not CAP_CHOWN can create a file
+    # it cannot secure, which would fail closed on every later call.
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        uid="${entry%%:*}"
+        for prefix in shell git; do
+            sinks+=("${prefix}-${uid}.log")
+        done
+    done < <(guard_fleet_login_accounts)
+    for sink in "${sinks[@]}"; do
         target="$GUARD_AUDIT_SINK_DIR/$sink"
         if [[ ! -e "$target" ]]; then
             install -m 0600 -o root -g root /dev/null "$target"

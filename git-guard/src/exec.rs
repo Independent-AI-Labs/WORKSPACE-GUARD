@@ -203,6 +203,26 @@ pub fn execve_real_git(
         ssh_forward,
         crate::exec_env::needs_display(sub),
     );
+    #[cfg(feature = "capability-mode")]
+    let mut envp = envp;
+
+    // Hook execution channel (SPEC-GIT-WSGIT section 7). Real Git runs confined
+    // with an empty bounding set, so it can never exec the guarded shell. Git
+    // keeps its own hook dispatch; each hook forwards to this caller-domain
+    // parent over inherited pipes, and the parent runs it through the guarded
+    // shell where it is scanned and audited. Only created when Git will actually
+    // run as the confined identity inside a policy-protected repo.
+    #[cfg(feature = "capability-mode")]
+    let mut hook_channel = match (wsgit_target, git_dir) {
+        (Some(_), Some(_)) => {
+            Some(crate::hookbroker::HookChannel::new().map_err(GuardError::GuardUnavailable)?)
+        }
+        _ => None,
+    };
+    #[cfg(feature = "capability-mode")]
+    if let Some(ch) = hook_channel.as_ref() {
+        envp.extend(ch.env_entries());
+    }
 
     #[cfg(feature = "capability-mode")]
     let mutating = state
@@ -267,6 +287,15 @@ pub fn execve_real_git(
                     }
                 }
             };
+            // Serve hook requests for the whole life of the Git child so its
+            // dispatch ordering, message file and abort semantics are intact.
+            #[cfg(feature = "capability-mode")]
+            if let Some(ch) = hook_channel.as_mut() {
+                ch.close_child_ends();
+                if let Some(gd) = git_dir {
+                    crate::hookbroker::service(ch, child_pid, gd);
+                }
+            }
             let t = crate::trace_start("sealed/git exec+wait");
             let waited = waitpid(child_pid, None);
             crate::trace_end(t, "sealed/git exec+wait");

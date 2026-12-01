@@ -11,7 +11,7 @@
 # root then seals the tree, runs the preflight, publishes it to
 # /var/lib/workspace-guard/deploy/current and installs from there.
 #
-# Usage (ROOT, via scripts/guard-root-exec):
+# Usage (ROOT, via scripts/guard-deploy-stage, pinned to origin/main):
 #   sudo make deploy-guard [REV=<commit>] [INSTALL_LOCK=true]
 # Environment: GUARD_PREFLIGHT_OVERRIDE (see scripts/guard-preflight).
 set -euo pipefail
@@ -125,7 +125,14 @@ home=$(getent passwd "$owner" | cut -d: -f6)
 resolve_ssh_sock() {
     local proc_root=${GUARD_PROC_ROOT:-/proc}
     local sock=${SSH_AUTH_SOCK:-}
-    if [[ -z ${SUDO_USER:-} || ( -n $sock && ${HOME:-} != /root ) ]]; then
+    # An explicitly supplied socket wins. The operator passes it through sudo
+    # precisely because sudo strips it; walking ancestors past it could replace
+    # a working socket with a stale one and fail the remote with publickey.
+    if [[ -n $sock ]]; then
+        printf '%s\n' "$sock"
+        return 0
+    fi
+    if [[ -z ${SUDO_USER:-} ]]; then
         printf '%s\n' "$sock"
         return 0
     fi
@@ -172,9 +179,18 @@ chmod 0600 "$LOCK"
 # The orchestrator and its helpers run from the checkout: pin them to the
 # reviewed upstream tip before anything is built.
 [[ $("${owner_git[@]}" rev-parse --abbrev-ref HEAD) == "$BRANCH" ]] || die "checkout must be on $BRANCH"
-"${owner_git[@]}" fetch origin "$BRANCH"
+# Remote verification is read-only and runs as root. The confined Git identity
+# cannot exec the SSH wrapper (execve EPERM), so an owner-side remote call always
+# fails. ls-remote writes nothing: a fetch would have to write FETCH_HEAD and the
+# remote-tracking ref, which the ownership split assigns to the Git identity.
+root_remote_env=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*')
+if [[ -n $ssh_sock ]]; then
+    root_remote_env+=(SSH_AUTH_SOCK="$ssh_sock" GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
+fi
+origin_head=$("${root_remote_env[@]}" git -C "$SOURCE_ROOT" ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')
+[[ -n $origin_head ]] || die "cannot resolve refs/heads/$BRANCH on origin"
 head=$("${owner_git[@]}" rev-parse HEAD)
-[[ $head == "$("${owner_git[@]}" rev-parse "origin/$BRANCH")" ]] || die "checkout HEAD must equal origin/$BRANCH"
+[[ $head == "$origin_head" ]] || die "checkout HEAD must equal origin/$BRANCH"
 [[ -z $("${owner_git[@]}" status --porcelain --untracked-files=no) ]] || die "checkout has tracked changes"
 reviewed_sha=$(git_root -C "$SOURCE_ROOT" show "$head:scripts/deploy-guard" | sha256sum | awk '{print $1}')
 [[ $reviewed_sha == "$(sha256sum "$SELF" | awk '{print $1}')" ]] \
@@ -182,7 +198,7 @@ reviewed_sha=$(git_root -C "$SOURCE_ROOT" show "$head:scripts/deploy-guard" | sh
 if [[ -n $rev_arg ]]; then
     rev=$("${owner_git[@]}" rev-parse --verify "${rev_arg}^{commit}") \
         || die "REV does not resolve to a commit: $rev_arg"
-    "${owner_git[@]}" merge-base --is-ancestor "$rev" "origin/$BRANCH" \
+    "${owner_git[@]}" merge-base --is-ancestor "$rev" "$origin_head" \
         || die "REV is not a committed ancestor of origin/$BRANCH: $rev_arg"
 else
     rev=$head

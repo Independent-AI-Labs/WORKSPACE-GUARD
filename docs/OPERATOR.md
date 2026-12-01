@@ -125,20 +125,18 @@ Drift repair: `shell-guard-check` exits 1 on drift (missing hook,
 stale binary hash, relaxed `.real` mode, missing caps). Re-run
 `sudo make deploy-guard`; it reconciles all of it.
 
-Fail-closed recovery (guard binary lost its caps; every new shell
-exits 3). This is the only working-tree install, for break-glass use. Follow
-it with `sudo make deploy-guard`:
+Fail-closed recovery (guard binary lost its caps; every new non-root shell
+exits 3). Root is exempt from the `AT_SECURE` gate
+(`src/shell_guard/main.rs:439`) and is unconfined break-glass, so root shells
+keep working in exactly that state. Recover with a reviewed release:
 
 ```bash
-sudo install -d -m 0700 /var/lib/workspace-guard
-sudo install -m 0700 -o root -g root scripts/install-shell-guard \
-    /var/lib/workspace-guard/shg-repair
-sudo /usr/lib/workspace-guard/sealed/bash /var/lib/workspace-guard/shg-repair
-sudo rm -f /var/lib/workspace-guard/shg-repair
+sudo make deploy-guard
 ```
 
-The sealed `/usr/lib/workspace-guard/sealed/bash` (0700, root-only) never
-scans; the root-owned staging copy satisfies the trusted-tier check.
+There is no working-tree install. Staging a checkout script into a root-owned
+directory launders its provenance and would run unreviewed code as root
+unscanned. That path was removed; see AUDIT-HARDENING-2026-11 HG-16.
 
 ## Policy YAML edits
 

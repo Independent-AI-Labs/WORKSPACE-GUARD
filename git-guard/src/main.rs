@@ -36,6 +36,8 @@ mod gitdir;
 #[cfg(feature = "capability-mode")]
 mod gitown;
 #[cfg(feature = "capability-mode")]
+mod hookbroker;
+#[cfg(feature = "capability-mode")]
 mod reconcile;
 mod remote;
 mod sanitize;

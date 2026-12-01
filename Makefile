@@ -2,7 +2,9 @@
 #
 # This repo owns the installation of every host guard (git, shell, binary
 # lock). The git guard install logic lives in scripts/install-git-guard and
-# scripts/lib/guard-*.sh; root modes run through scripts/guard-root-exec.
+# scripts/lib/guard-*.sh; root modes run from the published immutable release
+# through scripts/guard-release-exec. Only the deploy orchestrator may read the
+# checkout, via scripts/guard-deploy-stage, pinned to origin/main (HG-16).
 # WORKSPACE-CI is consumed only as the immutable artifact that supplies the
 # Rust toolchain and the contract checks the git guard calls.
 #
@@ -225,6 +227,7 @@ type-check: ## Rust has no separate type-check; run cargo check
 .PHONY: test test-unit test-integration-cap test-integration-root
 test: ## Run cargo test (all feature combinations; integration gated by euid)
 	$(MAKE) test-unit
+	$(MAKE) test-hook-protocol
 	if [ "$(_OS)" = "Darwin" ]; then \
 		echo "SKIP: integration tests on Darwin (Linux-only; use make test-podman)"; \
 	elif [ "$$(id -u)" -ne 0 ]; then \
@@ -258,6 +261,10 @@ test-unit: ## Unit/binary tests only (both feature combinations)
 	else \
 		echo "SKIP: cargo unit tests on Darwin (Linux-only; use make test-podman)"; \
 	fi
+
+.PHONY: test-hook-protocol
+test-hook-protocol: ## Capless hook client protocol end-to-end (real binary, inherited pipes)
+	CARGO_TARGET_DIR="$(_AGENT_TARGET)" $(CARGO) test --test hook_client_protocol
 
 test-integration-cap: ## Capability-mode integration tests (non-root)
 	cd "$(_GG_DIR)" && CARGO_TARGET_DIR="$(_GG_AGENT_TARGET)" $(CARGO) test --test integration_test
@@ -337,7 +344,7 @@ build-guard: ## Build git-guard binary (ROOT)
 		"$(_GG_DIR)/target/release/workspace-guard.mode" \
 		"$(_GG_DIR)/target/x86_64-unknown-linux-musl/release/workspace-guard" \
 		"$(_GG_DIR)/target/x86_64-unknown-linux-musl/release/workspace-guard.mode"
-	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" CARGO_TARGET_DIR="$(_GG_DIR)/target" RUSTUP_HOME="$(RUSTUP_HOME)" CARGO_HOME="$(CARGO_HOME)" PATH="$(_CARGO_BOOT):$$PATH" $(SCRIPT_BASH) scripts/guard-root-exec scripts/install-git-guard build-only
+	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" CARGO_TARGET_DIR="$(_GG_DIR)/target" RUSTUP_HOME="$(RUSTUP_HOME)" CARGO_HOME="$(CARGO_HOME)" PATH="$(_CARGO_BOOT):$$PATH" $(SCRIPT_BASH) scripts/guard-release-exec install-git-guard build-only
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(REPO_ROOT)/target/agent"
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(_GG_DIR)/target/agent"
 
@@ -359,7 +366,7 @@ deploy-guard: ## Build, test, seal + install the guard stack from origin/main or
 		echo "ERROR: deploy-guard needs root: sudo make deploy-guard [REV=<commit>]" >&2; exit 1; \
 	fi
 	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" \
-		$(SCRIPT_BASH) scripts/guard-root-exec scripts/deploy-guard \
+		$(SCRIPT_BASH) scripts/guard-deploy-stage scripts/deploy-guard \
 		$(if $(REV),--rev "$(REV)") $(if $(filter true,$(INSTALL_LOCK)),--install-lock)
 	if [ "$(INSTALL_AUDITD)" = "true" ]; then $(MAKE) install-auditd; fi
 
@@ -384,7 +391,7 @@ install-exempt-registry: ## Provision/re-verify the host CI-contract exemption r
 	$(SCRIPT_BASH) scripts/install-exempt-registry
 
 uninstall-guard: ## Uninstall git-guard, restore stock git; preserve provision state (requires root)
-	$(SUDO) CI_DIR="$(CI_DIR)" $(SCRIPT_BASH) scripts/guard-root-exec scripts/install-git-guard uninstall
+	$(SUDO) CI_DIR="$(CI_DIR)" $(SCRIPT_BASH) scripts/guard-release-exec install-git-guard uninstall
 
 reconcile-guard-host-exec: ## REMOVED - use deploy-guard
 	echo "ERROR: make reconcile-guard-host-exec is removed. Use: sudo make deploy-guard" >&2
@@ -406,7 +413,7 @@ uninstall-shell-guard: ## Uninstall shell guard, restore stock bash/sh (ROOT)
 	if [ "$$(id -u)" != "0" ]; then \
 		echo "ERROR: uninstall-shell-guard needs root: sudo make uninstall-shell-guard" >&2; exit 1; \
 	fi
-	$(SCRIPT_BASH) scripts/guard-root-exec scripts/uninstall-shell-guard
+	$(SCRIPT_BASH) scripts/guard-release-exec uninstall-shell-guard
 
 shell-guard-check: ## Read-only shell guard health check (modes, caps, divert, +i, hash)
 	$(SCRIPT_BASH) scripts/shell-guard-check "$(REPO_ROOT)"
@@ -523,8 +530,7 @@ uninstall-lock: ## Rollback contain-via-guard: restore .real -> original SUID pa
 	if [ "$$(id -u)" != "0" ]; then \
 		echo "ERROR: uninstall-lock needs root: sudo make uninstall-lock" >&2; exit 1; \
 	fi
-	test -x scripts/uninstall-lock-runtime && $(SCRIPT_BASH) scripts/guard-root-exec scripts/uninstall-lock-runtime \
-		|| { echo "NOTICE: scripts/uninstall-lock-runtime not yet implemented; SPEC-BINARY-LOCK.md section 4.3 documents the rollback." >&2; exit 1; }
+	$(SCRIPT_BASH) scripts/guard-release-exec uninstall-lock-runtime
 
 .PHONY: guard-%
 guard-check: ## Read-only combined guard health check (non-root safe)

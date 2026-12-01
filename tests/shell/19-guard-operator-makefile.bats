@@ -35,14 +35,14 @@ teardown() { guard_teardown; }
     local recipe
     recipe="$(make -n build-guard 2>&1)"
     [[ "$recipe" == *'rm -f '*'/target/release/workspace-guard'* ]]
-    [[ "$recipe" == *'scripts/install-git-guard build-only'* ]]
+    [[ "$recipe" == *'guard-release-exec install-git-guard build-only'* ]]
     [[ "${recipe%%install-git-guard build-only*}" == *'rm -f '* ]]
 }
 
-@test "deploy-guard runs the release orchestrator via guard-root-exec" {
+@test "deploy-guard runs the orchestrator through the pinned deploy stage" {
     local recipe
     recipe="$(make -n deploy-guard 2>&1)"
-    [[ "$recipe" == *'scripts/guard-root-exec scripts/deploy-guard'* ]]
+    [[ "$recipe" == *'scripts/guard-deploy-stage scripts/deploy-guard'* ]]
     [[ "$recipe" != *'--rev'* ]]
     [[ "$recipe" != *'--install-lock'* ]]
     recipe="$(make -n deploy-guard REV=abc123 INSTALL_LOCK=true 2>&1)"
@@ -70,10 +70,46 @@ teardown() { guard_teardown; }
 
 @test "no Makefile recipe installs from the working tree" {
     local mk="$GUARD_ROOT/Makefile"
-    ! grep -q 'guard-root-exec scripts/install-shell-guard' "$mk"
-    ! grep -q 'guard-root-exec scripts/install-git-guard install-host-exec' "$mk"
-    ! grep -q 'guard-root-exec scripts/install-lock-runtime' "$mk"
+    ! grep -q 'guard-root-exec' "$mk"
+    ! grep -q 'guard-release-exec install-shell-guard' "$mk"
+    ! grep -q 'guard-release-exec install-git-guard install-host-exec' "$mk"
+    ! grep -q 'guard-release-exec install-lock-runtime' "$mk"
     ! grep -q 'target/release/workspace-yaml-edit" "$(YAML_EDIT)"' "$mk"
+}
+
+@test "root-mode Makefile targets execute from the published release" {
+    local mk="$GUARD_ROOT/Makefile"
+    grep -q 'guard-release-exec install-git-guard build-only' "$mk"
+    grep -q 'guard-release-exec install-git-guard uninstall' "$mk"
+    grep -q 'guard-release-exec uninstall-shell-guard' "$mk"
+    grep -q 'guard-release-exec uninstall-lock-runtime' "$mk"
+}
+
+@test "no script stages a checkout copy for root execution (HG-16)" {
+    local s
+    [ ! -e "$GUARD_ROOT/scripts/guard-root-exec" ]
+    # The deploy stage is the sole exception and must pin provenance first.
+    grep -q 'reviewed_sha' "$GUARD_ROOT/scripts/guard-deploy-stage"
+    grep -q 'origin/$BRANCH' "$GUARD_ROOT/scripts/guard-deploy-stage"
+    grep -q 'only scripts/deploy-guard may be staged' "$GUARD_ROOT/scripts/guard-deploy-stage"
+    # No other script may install a checkout file into a root-owned stage dir.
+    while IFS= read -r s; do
+        case "$s" in
+            */guard-deploy-stage) continue ;;
+        esac
+        ! grep -qE 'install -m 0?700 -o root -g root "\$(SCRIPT_ABS|SCRIPT|_probe|GUARD_E2E)' "$s"
+    done < <(find "$GUARD_ROOT/scripts" -type f)
+}
+
+@test "root-mode installers gate on release provenance, not ownership" {
+    local s
+    for s in install-shell-guard uninstall-shell-guard; do
+        grep -q 'guard_release_provenance' "$GUARD_ROOT/scripts/$s"
+        ! grep -q 'is_trusted_tier' "$GUARD_ROOT/scripts/$s"
+    done
+    grep -q 'GUARD_RELEASE_ROOT="/var/lib/workspace-guard/deploy/current"' \
+        "$GUARD_ROOT/scripts/lib/guard-release-provenance.sh"
+    grep -q 'lsattr' "$GUARD_ROOT/scripts/lib/guard-release-provenance.sh"
 }
 
 @test "guard-operator does not trigger the alternate rc shell rule" {
@@ -178,8 +214,8 @@ teardown() { guard_teardown; }
     grep -q '^install-shell-guard: ## REMOVED' "$mk"
     grep -q '^uninstall-shell-guard:' "$mk"
     grep -q '^shell-guard-check:' "$mk"
-    grep -q 'guard-root-exec scripts/deploy-guard' "$mk"
-    grep -q 'guard-root-exec scripts/uninstall-shell-guard' "$mk"
+    grep -q 'guard-deploy-stage scripts/deploy-guard' "$mk"
+    grep -q 'guard-release-exec uninstall-shell-guard' "$mk"
     grep -q 'SCRIPT_BASH) scripts/shell-guard-check' "$mk"
     grep -q '^build-shell-guard:' "$mk"
 }
@@ -220,27 +256,43 @@ teardown() { guard_teardown; }
     ! grep -q '#!/bin/bash.real' "$mk"
 }
 
-@test "guard-root-exec mirrors the repo so a staged script resolves its root" {
-    [ "$(id -u)" = 0 ] || skip "guard-root-exec needs root"
-    local fix="$BATS_TEST_TMPDIR/repo"
-    mkdir -p "$fix/scripts/lib" "$fix/res"
-    printf 'RES_MARKER=x\n' >"$fix/res/marker.yaml"
-    printf 'LIB_OK=1\n' >"$fix/scripts/lib/probe-lib.sh"
-    cat >"$fix/scripts/probe.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-_SELF="${BASH_SOURCE[0]}"
-case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}" ;; esac
-SCRIPT_DIR="$(cd "$(dirname "$_SELF")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-source "$SCRIPT_DIR/lib/probe-lib.sh"
-[ "$LIB_OK" = 1 ]
-echo "ROOT=$REPO_ROOT"
-echo "RES=$(cat "$REPO_ROOT/res/marker.yaml")"
-EOF
-    chmod +x "$fix/scripts/probe.sh"
-    run bash "$GUARD_ROOT/scripts/guard-root-exec" "$fix/scripts/probe.sh"
-    assert_success
-    assert_output --partial "ROOT=/var/lib/workspace-guard"
-    assert_output --partial "RES=RES_MARKER=x"
+@test "guard-release-exec refuses a bare name that is not in the release" {
+    [ "$(id -u)" = 0 ] || skip "guard-release-exec needs root"
+    run bash "$GUARD_ROOT/scripts/guard-release-exec" ../../etc/passwd
+    assert_failure
+    assert_output --partial "bare basename"
+}
+
+@test "guard-deploy-stage refuses any script other than the orchestrator" {
+    [ "$(id -u)" = 0 ] || skip "guard-deploy-stage needs root"
+    local fix="$BATS_TEST_TMPDIR/repo/scripts"
+    mkdir -p "$fix"
+    printf '#!/usr/bin/env bash\nexit 0\n' >"$fix/install-shell-guard"
+    chmod +x "$fix/install-shell-guard"
+    run bash "$GUARD_ROOT/scripts/guard-deploy-stage" "$fix/install-shell-guard"
+    assert_failure
+    assert_output --partial "only scripts/deploy-guard may be staged"
+}
+
+@test "hook entries use the canonical uv form the generator rewrites" {
+    # The git guard strips PATH, so a hook runs with /bin:/usr/bin and a bare
+    # `uv` never resolves. generate-hooks rewrites only the short form
+    # `uv run python -m ci.` to the absolute deployed CI uv. A pre-expanded
+    # long form silently skips that rewrite and ships an unresolvable hook.
+    local cfg="$GUARD_ROOT/.pre-commit-config.yaml"
+    ! grep -q 'entry: "uv run --project' "$cfg"
+    grep -q 'entry: "uv run python -m ci.check_markdown_docs"' "$cfg"
+}
+
+@test "every uv hook entry carries the exact prefix the generator rewrites" {
+    # generate-hooks matches the literal prefix `uv run python -m ci.` and
+    # nothing else. Any other spelling ships a bare `uv` that cannot resolve
+    # under the guard's stripped PATH. Checked entry by entry, not just once.
+    local cfg="$GUARD_ROOT/.pre-commit-config.yaml" line
+    while IFS= read -r line; do
+        [[ "$line" == *'entry: "uv run python -m ci.'* ]] || {
+            echo "non-rewritable uv entry: $line" >&2
+            return 1
+        }
+    done < <(grep 'entry: "uv run' "$cfg")
 }

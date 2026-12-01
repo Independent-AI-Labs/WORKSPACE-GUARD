@@ -365,6 +365,7 @@ install_guard_host_exec() {
     guard_install_git_ssh_wrapper || return 1
     guard_install_agent_git_identity || return 1
     guard_grant_wsgit_sealed_exec || return 1
+    guard_install_hook_client || return 1
     guard_provision_wsgit_agents || return 1
     guard_migrate_workspace_worktrees || return 1
     guard_restrict_guard_exec || return 1

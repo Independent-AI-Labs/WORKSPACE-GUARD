@@ -14,9 +14,7 @@ use std::io::{self, Write};
 use std::os::linux::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{
-    fchmod, fchown, flock, fstat, open, openat, FlockOperation, Gid, Mode, OFlags, Uid,
-};
+use rustix::fs::{flock, fstat, open, openat, FlockOperation, Mode, OFlags};
 
 /// Fixed sink directory. Never derived from environment HOME/USER.
 ///
@@ -25,6 +23,10 @@ use rustix::fs::{
 pub const SINK_DIR: &str = "/var/lib/workspace-guard/audit";
 const DIR_MODE: u32 = 0o750;
 const FILE_MODE: u32 = 0o600;
+/// Provisioning owns creation. O_CREATE is deliberately absent: a caller
+/// holding CAP_DAC_OVERRIDE but not CAP_CHOWN would create a file it cannot
+/// secure, and that file fails closed on every later invocation.
+const SINK_OPEN_FLAGS: OFlags = OFlags::NOFOLLOW.union(OFlags::APPEND).union(OFlags::WRONLY);
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 
@@ -138,38 +140,33 @@ pub fn open_locked(prefix: &str) -> io::Result<SinkFile> {
 
     // Decimal filename from the kernel real UID only.
     let name = format!("{}-{}.log", prefix, uid);
-    let created = !Path::new(SINK_DIR).join(&name).exists();
-    let fd = openat(
-        &dir,
-        name.as_str(),
-        OFlags::NOFOLLOW | OFlags::APPEND | OFlags::CREATE | OFlags::WRONLY,
-        Mode::from_bits_truncate(FILE_MODE),
-    )
-    .map_err(|e| io::Error::other(format!("audit sink file open: {e}")))?;
+    // Provisioning owns creation (scripts/lib/guard-install-audit.sh). The
+    // guard never creates a sink file: a caller holding CAP_DAC_OVERRIDE but
+    // not CAP_CHOWN can create a file it cannot secure, and the unsecured
+    // file then fails closed on every later invocation. Opening without
+    // O_CREATE removes that self-poisoning path entirely.
+    let fd = openat(&dir, name.as_str(), SINK_OPEN_FLAGS, Mode::empty()).map_err(|e| {
+        io::Error::other(format!(
+            "audit sink file open (created by deploy-guard provisioning, never here): {e}"
+        ))
+    })?;
 
     let st = fstat(&fd).map_err(|e| io::Error::other(format!("audit sink fstat: {e}")))?;
     if st.st_mode & S_IFMT != S_IFREG {
         return Err(io::Error::other("audit sink target is not a regular file"));
     }
-    // A newly created file is secured before use; an existing one must already
-    // match. Either way the verified end state is root:root 0600.
+    // The verified end state is root:root 0600, established by provisioning.
     if st.st_uid != 0 || st.st_gid != 0 {
-        if !created {
-            return Err(io::Error::other("audit sink file is not root:root"));
-        }
-        fchown(&fd, Some(Uid::from_raw(0)), Some(Gid::from_raw(0)))
-            .map_err(|e| io::Error::other(format!("audit sink fchown: {e}")))?;
+        return Err(io::Error::other(
+            "audit sink file is not root:root; re-run deploy-guard to reconcile provisioning",
+        ));
     }
     if st.st_mode & 0o7777 != FILE_MODE {
-        if !created {
-            return Err(io::Error::other(format!(
-                "audit sink file mode is {:o}, expected {:o}",
-                st.st_mode & 0o7777,
-                FILE_MODE
-            )));
-        }
-        fchmod(&fd, Mode::from_bits_truncate(FILE_MODE))
-            .map_err(|e| io::Error::other(format!("audit sink fchmod: {e}")))?;
+        return Err(io::Error::other(format!(
+            "audit sink file mode is {:o}, expected {:o}; re-run deploy-guard to reconcile provisioning",
+            st.st_mode & 0o7777,
+            FILE_MODE
+        )));
     }
 
     flock(&fd, FlockOperation::LockExclusive)
@@ -187,9 +184,23 @@ pub fn append(prefix: &str, record: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_locked, pct_encode, verify_component, verify_parent_chain, SINK_DIR};
+    use super::{
+        open_locked, pct_encode, verify_component, verify_parent_chain, SINK_DIR, SINK_OPEN_FLAGS,
+    };
+    use rustix::fs::OFlags;
     use std::os::linux::fs::MetadataExt;
     use std::path::Path;
+
+    #[test]
+    fn sink_open_never_creates_a_file() {
+        assert!(
+            !SINK_OPEN_FLAGS.contains(OFlags::CREATE),
+            "O_CREATE lets a caller that cannot chown leave an unsecured sink behind"
+        );
+        assert!(SINK_OPEN_FLAGS.contains(OFlags::NOFOLLOW));
+        assert!(SINK_OPEN_FLAGS.contains(OFlags::APPEND));
+        assert!(SINK_OPEN_FLAGS.contains(OFlags::WRONLY));
+    }
 
     #[test]
     fn pct_encode_preserves_boundaries_and_escapes_separators() {

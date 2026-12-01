@@ -138,11 +138,22 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
         return Ok(());
     }
 
+    // A sealed git dir (chattr +i) is the operator's explicit no-write state,
+    // e.g. the /opt/workspace-ci deployment mirror. Immutability is a stronger
+    // guarantee than the ownership split, and chown against it fails EPERM,
+    // which aborted even a read-only `ls-files` with exit 3. The sealed-repo
+    // gate (sealed_repo.rs) governs writes there; the split must not try to
+    // mutate a tree the operator has sealed.
+    #[cfg(feature = "capability-mode")]
+    if crate::reconcile::immutable_flag(git_dir) == Some(true) {
+        return Ok(());
+    }
+
     // The ownership split is what lets the dedicated Git identity run real
     // Git at all. Without a provisioned wsgit identity the tree stays
     // root-owned and the exec path refuses to run real Git.
     let wsgit = crate::wsgit::wsgit_ids();
-    if let Some((uid, _)) = wsgit {
+    if let Some((uid, gid)) = wsgit {
         let agent = fs::metadata(&toplevel)
             .map(|m| Uid::from_raw(m.st_uid()))
             .unwrap_or_else(|_| Uid::from_raw(0));
@@ -160,7 +171,7 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
         } else {
             git_dir
         };
-        let drift = crate::gitown::apply(own_target, uid, agent);
+        let drift = crate::gitown::apply(own_target, uid, gid, agent);
         if !drift.is_empty() {
             for d in &drift {
                 eprintln!("guard: git-dir ownership drift: {d}");

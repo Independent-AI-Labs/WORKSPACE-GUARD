@@ -32,15 +32,8 @@ const POLICY_NAMES: &[&str] = &[
     "gitdir",
 ];
 
-/// Content-addressed stores: owned at the directory level, never descended.
-const PRUNE_NAMES: &[&str] = &["objects", "lfs"];
-
 pub fn is_policy_name(name: &str) -> bool {
     POLICY_NAMES.contains(&name)
-}
-
-fn is_pruned(name: &str) -> bool {
-    PRUNE_NAMES.contains(&name)
 }
 
 /// Apply the ownership split and the ACLs. Returns drift descriptions; an
@@ -51,7 +44,7 @@ fn is_pruned(name: &str) -> bool {
 /// (REQ-GGUARD-210, S1/S2). A regular file is a gitfile (submodule or linked
 /// worktree): it is locked as a root-owned policy file and the real gitdir is
 /// resolved from its pointer (REQ-GGUARD-212, S3).
-pub fn apply(git_dir: &Path, wsgit: Uid, agent: Uid) -> Vec<String> {
+pub fn apply(git_dir: &Path, wsgit: Uid, gid: Gid, agent: Uid) -> Vec<String> {
     let mut drift = Vec::new();
     let meta = match fs::symlink_metadata(git_dir) {
         Ok(m) => m,
@@ -75,7 +68,7 @@ pub fn apply(git_dir: &Path, wsgit: Uid, agent: Uid) -> Vec<String> {
             ));
         }
         match resolve_gitfile(git_dir) {
-            Some(real) => apply_dir(&real, git_dir.parent(), wsgit, agent, &mut drift),
+            Some(real) => apply_dir(&real, git_dir.parent(), wsgit, gid, agent, &mut drift),
             None => drift.push(format!("{}: gitfile pointer unreadable", git_dir.display())),
         }
         return drift;
@@ -85,7 +78,7 @@ pub fn apply(git_dir: &Path, wsgit: Uid, agent: Uid) -> Vec<String> {
     } else {
         None
     };
-    apply_dir(git_dir, worktree, wsgit, agent, &mut drift);
+    apply_dir(git_dir, worktree, wsgit, gid, agent, &mut drift);
     drift
 }
 
@@ -110,6 +103,7 @@ fn apply_dir(
     git_dir: &Path,
     worktree: Option<&Path>,
     wsgit: Uid,
+    gid: Gid,
     agent: Uid,
     drift: &mut Vec<String>,
 ) {
@@ -129,7 +123,7 @@ fn apply_dir(
             if is_policy_name(&name) {
                 crate::gitdir::lock_root_tree(&path, git_dir);
             } else {
-                own_wsgit_tree(&path, wsgit, drift);
+                own_wsgit_tree(&path, wsgit, gid, drift);
             }
         }
     }
@@ -140,7 +134,7 @@ fn apply_dir(
 
 /// Verify the split without writing. Checks the git dir itself, its ACL, and
 /// the ownership class of every top-level entry.
-pub fn check(git_dir: &Path, wsgit: Uid) -> Vec<String> {
+pub fn check(git_dir: &Path, wsgit: Uid, gid: Gid) -> Vec<String> {
     let mut drift = Vec::new();
     match fs::symlink_metadata(git_dir) {
         Ok(meta) => {
@@ -186,22 +180,52 @@ pub fn check(git_dir: &Path, wsgit: Uid) -> Vec<String> {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            let want_root = is_policy_name(&name);
-            let owned_by_root = meta.st_uid() == 0;
-            let owned_by_wsgit = meta.st_uid() == wsgit.as_raw();
-            if want_root && !owned_by_root {
-                drift.push(format!("{}: policy path is not root-owned", path.display()));
+            if is_policy_name(&name) {
+                if meta.st_uid() != 0 {
+                    drift.push(format!("{}: policy path is not root-owned", path.display()));
+                }
+                continue;
             }
-            if !want_root && !owned_by_wsgit && !owned_by_root {
-                drift.push(format!(
-                    "{}: mutable path is owned by uid {}, expected wsgit",
-                    path.display(),
-                    meta.st_uid()
-                ));
-            }
+            check_mutable_tree(&path, wsgit, gid, &mut drift);
         }
     }
     drift
+}
+
+/// Verify a whole mutable subtree, not just its top level. A top-level-only
+/// check reported healthy while every object fan-out dir beneath it was still
+/// agent-owned, which left the confined identity unable to write a single
+/// pre-existing object. Root ownership stays tolerated, as before.
+fn check_mutable_tree(path: &Path, wsgit: Uid, gid: Gid, drift: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if meta.is_symlink() {
+        return;
+    }
+    let uid = meta.st_uid();
+    if uid != wsgit.as_raw() && uid != 0 {
+        drift.push(format!(
+            "{}: mutable path is owned by uid {}, expected wsgit",
+            path.display(),
+            uid
+        ));
+    } else if uid == wsgit.as_raw() && meta.st_gid() != gid.as_raw() {
+        drift.push(format!(
+            "{}: mutable path gid is {}, expected wsgit gid {}",
+            path.display(),
+            meta.st_gid(),
+            gid.as_raw()
+        ));
+    }
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for ent in entries.flatten() {
+                check_mutable_tree(&ent.path(), wsgit, gid, drift);
+            }
+        }
+    }
 }
 
 /// Root-own a directory. No-follow ownership; a symlink is an error, not a
@@ -247,7 +271,7 @@ fn own_root_file(path: &Path, mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn own_wsgit_tree(path: &Path, wsgit: Uid, drift: &mut Vec<String>) {
+fn own_wsgit_tree(path: &Path, wsgit: Uid, gid: Gid, drift: &mut Vec<String>) {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return,
@@ -257,8 +281,7 @@ fn own_wsgit_tree(path: &Path, wsgit: Uid, drift: &mut Vec<String>) {
     if meta.is_symlink() {
         return;
     }
-    let gid = Gid::from_raw(wsgit.as_raw());
-    if meta.st_uid() != wsgit.as_raw() || meta.st_gid() != wsgit.as_raw() {
+    if meta.st_uid() != wsgit.as_raw() || meta.st_gid() != gid.as_raw() {
         if let Err(e) = crate::linux_ffi::lchown(path, wsgit.as_raw(), gid.as_raw()) {
             drift.push(format!("{}: wsgit ownership failed: {}", path.display(), e));
             return;
@@ -268,17 +291,13 @@ fn own_wsgit_tree(path: &Path, wsgit: Uid, drift: &mut Vec<String>) {
         if meta.st_mode() & 0o777 != MUTABLE_DIR_MODE {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(MUTABLE_DIR_MODE));
         }
-        let pruned = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(is_pruned)
-            .unwrap_or(false);
-        if pruned {
-            return;
-        }
+        // Every descendant is owned too. A content-addressed store cannot be
+        // owned at the directory level only: pre-existing fan-out dirs keep
+        // their old owner, and MUTABLE_DIR_MODE gives "other" no write, so the
+        // confined identity could not write a single pre-existing object.
         if let Ok(entries) = fs::read_dir(path) {
             for ent in entries.flatten() {
-                own_wsgit_tree(&ent.path(), wsgit, drift);
+                own_wsgit_tree(&ent.path(), wsgit, gid, drift);
             }
         }
     } else if meta.st_mode() & 0o777 != MUTABLE_FILE_MODE {
@@ -293,6 +312,10 @@ mod tests {
 
     fn caller_uid() -> Uid {
         Uid::from_raw(nix::unistd::geteuid().as_raw())
+    }
+
+    fn caller_gid() -> Gid {
+        Gid::from_raw(nix::unistd::getegid().as_raw())
     }
 
     fn make_git_dir(dir: &Path) -> std::path::PathBuf {
@@ -348,7 +371,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let git_dir = make_git_dir(dir.path());
         let wsgit = caller_uid();
-        apply(&git_dir, wsgit, wsgit);
+        apply(&git_dir, wsgit, caller_gid(), wsgit);
 
         let head = fs::metadata(git_dir.join("HEAD")).expect("HEAD");
         assert_eq!(head.st_uid(), wsgit.as_raw());
@@ -369,7 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let git_dir = make_git_dir(dir.path());
         let wsgit = caller_uid();
-        let drift = apply(&git_dir, wsgit, wsgit);
+        let drift = apply(&git_dir, wsgit, caller_gid(), wsgit);
         if nix::unistd::geteuid().as_raw() == 0 {
             assert!(drift.is_empty(), "unexpected drift: {drift:?}");
             let meta = fs::metadata(&git_dir).expect("git dir");
@@ -390,7 +413,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).expect("git dir");
-        let drift = check(&git_dir, caller_uid());
+        let drift = check(&git_dir, caller_uid(), caller_gid());
         assert!(
             drift.iter().any(|d| d.contains("ACL absent")),
             "unexpected: {drift:?}"
@@ -406,8 +429,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let git_dir = make_git_dir(dir.path());
         let wsgit = caller_uid();
-        apply(&git_dir, wsgit, wsgit);
-        let drift = check(&git_dir, wsgit);
+        apply(&git_dir, wsgit, caller_gid(), wsgit);
+        let drift = check(&git_dir, wsgit, caller_gid());
         assert!(
             !drift.iter().any(|d| d.contains("ACL")),
             "unexpected ACL drift: {drift:?}"
@@ -415,6 +438,58 @@ mod tests {
         assert!(
             !drift.iter().any(|d| d.contains("mutable path")),
             "unexpected mutable drift: {drift:?}"
+        );
+    }
+
+    #[test]
+    fn apply_owns_object_store_descendants_not_just_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = make_git_dir(dir.path());
+        let fanout = git_dir.join("objects").join("bb");
+        fs::create_dir_all(&fanout).expect("fanout");
+        let object = fanout.join("cc");
+        fs::write(&object, "x").expect("object");
+        fs::set_permissions(&fanout, fs::Permissions::from_mode(0o700)).expect("fanout mode");
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).expect("object mode");
+        let wsgit = caller_uid();
+        apply(&git_dir, wsgit, caller_gid(), wsgit);
+        assert_eq!(
+            fs::metadata(&fanout).expect("fanout").st_mode() & 0o777,
+            MUTABLE_DIR_MODE,
+            "a pruned object store leaves fan-out dirs unwritable by the Git identity"
+        );
+        assert_eq!(
+            fs::metadata(&object).expect("object").st_mode() & 0o777,
+            MUTABLE_FILE_MODE
+        );
+    }
+
+    #[test]
+    fn check_descends_into_the_object_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = make_git_dir(dir.path());
+        let fanout = git_dir.join("objects").join("bb");
+        fs::create_dir_all(&fanout).expect("fanout");
+        let object = fanout.join("cc");
+        fs::write(&object, "x").expect("object");
+        let drift = check(&git_dir, Uid::from_raw(u32::MAX), caller_gid());
+        assert!(
+            drift.iter().any(|d| d.contains("objects/bb/cc")),
+            "a top-level-only check cannot see a nested object: {drift:?}"
+        );
+    }
+
+    #[test]
+    fn check_reports_a_gid_that_is_not_the_provisioned_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = make_git_dir(dir.path());
+        let wsgit = caller_uid();
+        apply(&git_dir, wsgit, caller_gid(), wsgit);
+        let wrong = Gid::from_raw(caller_gid().as_raw().wrapping_add(1));
+        let drift = check(&git_dir, wsgit, wrong);
+        assert!(
+            drift.iter().any(|d| d.contains("gid")),
+            "the wsgit gid must be verified, never derived from the uid: {drift:?}"
         );
     }
 }

@@ -38,7 +38,7 @@ repos:
         always_run: true
       - id: check-markdown-docs
         name: "Check Markdown Docs"
-        entry: "uv run --project /opt/workspace-ci --no-sync python -m ci.check_markdown_docs"
+        entry: "uv run python -m ci.check_markdown_docs"
         language: system
         pass_filenames: false
         always_run: true
@@ -76,7 +76,7 @@ repos:
         always_run: true
       - id: check-dependency-versions
         name: "Check Dependency Versions"
-        entry: "uv run --project /opt/workspace-ci --no-sync python -m ci.check_dependency_versions"
+        entry: "uv run python -m ci.check_dependency_versions"
         language: system
         pass_filenames: false
         always_run: true
@@ -106,7 +106,7 @@ repos:
         always_run: true
       - id: check-npm-lock-sync
         name: "Check Npm Lock Sync"
-        entry: "uv run --project /opt/workspace-ci --no-sync python -m ci.check_npm_lock_sync"
+        entry: "uv run python -m ci.check_npm_lock_sync"
         language: system
         pass_filenames: false
         always_run: true
@@ -124,7 +124,7 @@ repos:
         always_run: true
       - id: check-inline-code
         name: "Check Inline Code"
-        entry: "uv run --project /opt/workspace-ci --no-sync python -m ci.check_inline_code"
+        entry: "uv run python -m ci.check_inline_code"
         language: system
         pass_filenames: false
         always_run: true
@@ -136,7 +136,7 @@ repos:
         always_run: true
       - id: check-required-hooks-present
         name: "Check Required Hooks Present"
-        entry: "uv run --project /opt/workspace-ci --no-sync python -m ci.check_required_hooks_present"
+        entry: "uv run python -m ci.check_required_hooks_present"
         language: system
         pass_filenames: false
         always_run: true

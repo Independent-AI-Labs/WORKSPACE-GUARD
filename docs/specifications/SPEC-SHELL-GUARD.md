@@ -687,10 +687,12 @@ sanctioned caller; `make install-shell-guard` hard-fails. All paths target the R
 1. Locate the prebuilt release binary (`SHG_GUARD_BIN` or
    `target/release/workspace-shell-guard`); the script never builds.
    Verify it is a valid ELF.
-2. Self-stage when `$0` is outside the trusted tier (e.g. the
-   agent-owned repo): copy to `/var/lib/workspace-guard/` (root:root 0700) and re-exec. The staged copy is trusted-tier, so the guard
-   execs the backing shell for it without scanning the body; the re-exec
-   does not invoke `/usr/lib/workspace-guard/sealed/bash` directly.
+2. Refuse when `$0` is outside the published immutable release tree.
+   The installer never stages a copy of itself: copying an agent-owned
+   script into a root-owned directory would launder its provenance and
+   let unreviewed code run as root unscanned (AUDIT-HARDENING-2026-11
+   HG-16). The only sanctioned caller is `deploy-guard`, which invokes
+   the installer from the published release.
 3. Seal the stock bash as `/usr/lib/workspace-guard/sealed/bash`: create the
    sealed root root-owned mode 0700, copy from the resolved
    bash path (first install) or from `<bash>.distrib` (reconcile).
@@ -818,10 +820,9 @@ guest has no bats), with six phases:
    for the non-root user, the post-transaction repair loop.
 5. **reconcile**: missing-hook and stale-binary drift are reported
    DRIFTED and repaired; fail-closed proof (cap-stripped guard
-   exits 3) plus the recovery runbook: stage the installer
-   root-owned and run it under the sealed
-   `/usr/lib/workspace-guard/sealed/bash`
-   (REQ-SHG-806).
+   exits 3 for non-root). Recovery is root running
+   `sudo make deploy-guard` from a reviewed release; no working-tree
+   install is exercised or permitted (REQ-SHG-805, HG-16).
 6. **uninstall**: NOT INSTALLED afterwards, sealed original/divert/
    hook removed, `/bin/bash` byte-identical to the phase-0
    baseline, unguarded behaviour confirmed.
