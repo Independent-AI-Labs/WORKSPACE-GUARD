@@ -82,7 +82,7 @@ where
         })
         .collect();
 
-    for (key, value) in crate::agent_identity::hardened_git_env_pairs(privileged) {
+    for (key, value) in crate::agent_identity::hardened_git_env_pairs(privileged, wsgit_drop) {
         env_map.insert(OsString::from(key), OsString::from(value));
     }
 

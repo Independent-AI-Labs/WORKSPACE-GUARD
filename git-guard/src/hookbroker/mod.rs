@@ -17,7 +17,7 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -270,6 +270,25 @@ fn parse_request(reader: &mut ChanReader) -> Result<Request, String> {
     })
 }
 
+/// Git passes a worktree-relative hook path; the guard resolves the git dir
+/// absolutely. Anchor a relative request at the client's real cwd and normalise.
+fn resolved_hook_path(req: &Request) -> PathBuf {
+    let joined = if Path::new(&req.path).is_absolute() {
+        PathBuf::from(&req.path)
+    } else {
+        Path::new(&req.cwd).join(&req.path)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        if c == Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(c.as_os_str());
+        }
+    }
+    out
+}
+
 /// The hook must be exactly the verified root-owned immutable policy file in
 /// this repository's git dir. Nothing else is ever executed.
 fn verify_hook(req: &Request, git_dir: &Path) -> Result<PathBuf, String> {
@@ -277,10 +296,7 @@ fn verify_hook(req: &Request, git_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("hook not dispatchable: {}", req.name));
     }
     let expected = git_dir.join("hooks").join(&req.name);
-    let expected_text = expected
-        .to_str()
-        .ok_or_else(|| "git dir is not UTF-8".to_string())?;
-    if req.path != expected_text {
+    if resolved_hook_path(req) != expected {
         return Err("hook path is not the verified policy file".into());
     }
     let meta = std::fs::symlink_metadata(&expected).map_err(|e| format!("hook stat: {e}"))?;
@@ -474,6 +490,16 @@ mod tests {
             dir
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_worktree_relative_hook_path_resolves_to_the_verified_file() {
+        let mut r = req("pre-commit", ".git/hooks/pre-commit");
+        r.cwd = "/repo".to_string();
+        let want = std::path::PathBuf::from("/repo/.git/hooks/pre-commit");
+        assert_eq!(super::resolved_hook_path(&r), want);
+        r.cwd = "/elsewhere".to_string();
+        assert_ne!(super::resolved_hook_path(&r), want);
     }
 
     #[test]

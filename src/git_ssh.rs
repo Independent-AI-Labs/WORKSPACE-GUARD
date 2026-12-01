@@ -44,6 +44,7 @@ const SSH_BIN: &str = "/usr/bin/ssh";
 const SSH_AGENT_BIN: &str = "/usr/bin/ssh-agent";
 const SSH_ADD_BIN: &str = "/usr/bin/ssh-add";
 const KEY_ROOT: &str = "/usr/lib/workspace-guard/ssh-keys";
+const AGENT_ROOT: &str = "/run/workspace-guard-agents";
 const STAGE_DIR_NAME: &str = "workspace-guard";
 const AGENT_SOCK_NAME: &str = "agent.sock";
 const KNOWN_HOSTS_NAME: &str = "known_hosts";
@@ -51,6 +52,9 @@ const WSGIT_USER: &str = "wsgit";
 const WSGIT_RUNTIME: &str = "/run/workspace-guard-wsgit";
 const WSGIT_STATE_DIR: &str = "/var/lib/workspace-guard-wsgit";
 const ORIGIN_USER_FLAG: &str = "--origin-user";
+/// Guard-owned origin-user name for the GIT_SSH path, where no argv flag exists.
+/// The guard drops any caller copy before injecting its own value.
+pub const ORIGIN_USER_ENV: &str = "WORKSPACE_GUARD_ORIGIN_USER";
 /// Guard-owned session marker. Must match `SESSION_ENV` in the guard binary
 /// (git-guard/src/main.rs); the two are separate crate roots.
 const SESSION_ENV: &str = "WORKSPACE_GUARD_SESSION";
@@ -199,18 +203,33 @@ fn state_dir(uid: Uid) -> Result<PathBuf, std::io::Error> {
     Ok(dir)
 }
 
-/// The Git identity forwards the provisioned per-user agent socket. It never
-/// reads key material and never spawns its own agent: an uncapped `wsgit`
-/// process cannot read a root-owned `0600` key (REQ-GGUARD-193, S6).
-fn forwarded_agent_socket() -> Result<PathBuf, String> {
-    let sock = std::env::var_os("SSH_AUTH_SOCK")
-        .ok_or("SSH_AUTH_SOCK is not set; the provisioned agent socket was not forwarded")?;
-    let path = PathBuf::from(sock);
-    let meta = std::fs::metadata(&path)
-        .map_err(|e| format!("provisioned agent socket unreachable: {e}"))?;
+/// The Git identity reaches only the root-provisioned per-user agent socket
+/// (SPEC-GIT-WSGIT 6.1 step 3): provisioning grants `wsgit` traverse on its
+/// directory and connect on the socket. The caller's own `SSH_AUTH_SOCK` lives
+/// in a `0700` per-user runtime directory that `wsgit` cannot traverse, so it
+/// is never a usable source. It never reads key material and never spawns its
+/// own agent: an uncapped `wsgit` process cannot read a root-owned `0600` key
+/// (REQ-GGUARD-193, S6).
+fn provisioned_socket_path(username: &str) -> Result<PathBuf, String> {
+    if !valid_username(username) {
+        return Err(format!("bad origin user: {username}"));
+    }
+    Ok(PathBuf::from(AGENT_ROOT)
+        .join(username)
+        .join(AGENT_SOCK_NAME))
+}
+
+fn provisioned_agent_socket(username: &str) -> Result<PathBuf, String> {
+    let path = provisioned_socket_path(username)?;
+    let meta = std::fs::metadata(&path).map_err(|e| {
+        format!(
+            "provisioned agent socket unreachable: {e}; \
+             sudo systemctl restart workspace-guard-ssh-agent@{username}.service"
+        )
+    })?;
     use std::os::unix::fs::FileTypeExt;
     if !meta.file_type().is_socket() {
-        return Err("SSH_AUTH_SOCK does not name a socket".into());
+        return Err("provisioned agent path does not name a socket".into());
     }
     if ssh_add_probe(&path) == AgentState::Dead {
         return Err("provisioned agent socket is not responsive".into());
@@ -293,14 +312,17 @@ fn cstring_arg(arg: &OsString) -> CString {
     CString::new(arg.as_bytes()).unwrap_or_else(|_| CString::new("ssh").unwrap())
 }
 
-/// Build the ssh argv. IdentityFile is required even though the key comes
-/// from the agent: with IdentitiesOnly=yes and no configured identity file,
-/// ssh offers zero keys and the server rejects with publickey-denied.
-/// UserKnownHostsFile is pinned into the private runtime directory so ssh
-/// never writes into the agent's root-owned `~/.ssh`.
+/// Build the ssh argv. IdentityFile names the provisioned key pair: ssh reads
+/// the adjacent world-readable `.pub` and takes the private operation from the
+/// agent, so the `0600` root-owned private key is never opened. Without an
+/// IdentityFile, IdentitiesOnly=yes offers zero keys and the server rejects
+/// with publickey-denied. Naming the `.pub` itself instead makes ssh parse it
+/// as a private key and fail in libcrypto.
+/// UserKnownHostsFile is pinned into the private state directory so ssh never
+/// writes into the agent's root-owned `~/.ssh`.
 fn build_ssh_argv(
     sock: &Path,
-    pubkey: &Path,
+    identity: &Path,
     known_hosts: &Path,
     incoming: &[OsString],
 ) -> Vec<CString> {
@@ -311,7 +333,7 @@ fn build_ssh_argv(
         CString::new("-o").expect("-o flag"),
         CString::new("IdentitiesOnly=yes").expect("IdentitiesOnly"),
         CString::new("-o").expect("-o flag"),
-        CString::new(format!("IdentityFile={}", pubkey.to_string_lossy())).expect("IdentityFile"),
+        CString::new(format!("IdentityFile={}", identity.to_string_lossy())).expect("IdentityFile"),
         CString::new("-o").expect("-o flag"),
         CString::new(format!("IdentityAgent={}", sock.to_string_lossy())).expect("IdentityAgent"),
         CString::new("-o").expect("-o flag"),
@@ -354,10 +376,23 @@ fn main() {
         Some(name) => name,
         None => {
             if is_wsgit() {
-                eprintln!("git-ssh-wrapper: {ORIGIN_USER_FLAG} is required for the Git identity");
-                process::exit(2);
+                // GIT_SSH is exec'd directly; GIT_SSH_COMMAND would be passed
+                // through a shell, and the confined identity cannot exec the
+                // capability-bearing guarded shell. With GIT_SSH there is no
+                // argv flag, so the guard names the origin user in a guard-owned
+                // variable instead. A caller copy is dropped before injection.
+                match std::env::var(ORIGIN_USER_ENV) {
+                    Ok(name) if valid_username(&name) => name,
+                    _ => {
+                        eprintln!(
+                            "git-ssh-wrapper: {ORIGIN_USER_FLAG} or {ORIGIN_USER_ENV} is required for the Git identity"
+                        );
+                        process::exit(2);
+                    }
+                }
+            } else {
+                caller.name.clone()
             }
-            caller.name.clone()
         }
     };
     let source_key = match provisioned_key_path(&username) {
@@ -368,13 +403,13 @@ fn main() {
         }
     };
 
-    // The Git identity holds no capability and no key ACL: it forwards the
-    // provisioned agent socket and never opens key material (REQ-GGUARD-193).
-    // Host-key trust lives in the persistent state dir so pinning survives
-    // reboot. A non-wsgit caller keeps the prior load-into-agent path.
+    // The Git identity holds no capability and no key ACL: it uses the
+    // root-provisioned per-user agent socket and never opens key material
+    // (REQ-GGUARD-193). Host-key trust lives in the persistent state dir so
+    // pinning survives reboot. A non-wsgit caller keeps the load-into-agent path.
     let wsgit = is_wsgit();
     let sock = if wsgit {
-        match forwarded_agent_socket() {
+        match provisioned_agent_socket(&username) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("git-ssh-wrapper: {e}");
@@ -410,9 +445,7 @@ fn main() {
     let known_hosts = trust_dir.join(KNOWN_HOSTS_NAME);
 
     let ssh = CString::new(SSH_BIN).expect("ssh path");
-    let mut pubkey = source_key.clone().into_os_string();
-    pubkey.push(".pub");
-    let argv = build_ssh_argv(&sock, Path::new(&pubkey), &known_hosts, &incoming);
+    let argv = build_ssh_argv(&sock, &source_key, &known_hosts, &incoming);
 
     if execv(&ssh, &argv).is_err() {
         eprintln!("git-ssh-wrapper: execv {} failed", SSH_BIN);

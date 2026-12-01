@@ -1075,27 +1075,119 @@ The wrapper is installed correctly: `root:root 0755`, no file capability
 world-traversable directory. The agent can exec it directly and gets the
 expected argv refusal. So the binary and its permissions are not the cause.
 
-The failure is specific to the confined child. `wsgit::drop_to_wsgit` empties
-the bounding set and sets `no_new_privs` before execve. The wrapper is designed
-capless precisely so that identity can exec it (`src/git_ssh.rs:4`,
-REQ-GGUARD-193), so this contradicts the design and is not yet explained.
-Diagnosis is limited without root: the audit sink is not agent-readable and the
-child's state cannot be inspected.
+The failure is specific to the confined child, and the cause is now established.
+Git passes `GIT_SSH_COMMAND` through a shell. In the confined child that shell
+resolves to the capability-bearing guarded bash, and `wsgit::drop_to_wsgit` has
+already emptied the bounding set and set `no_new_privs`, so execve returns
+EPERM. `GIT_SSH` is exec'd directly with no shell, which is the form the capless
+wrapper was designed for (`src/git_ssh.rs:4`, REQ-GGUARD-193).
 
-Consequence: **no agent-side fetch or push works.** Earlier pushes succeeded
-only because the operator commit script runs as root, and `exec.rs` skips the
-wsgit drop for a privileged caller.
+Proof: `runuser -u wsgit` can exec the wrapper directly (rc=2, the expected argv
+refusal) and can also exec it through `sh -c` when the bounding set is intact.
+Only the confined child fails, and only through the shell form.
+
+Fix: the confined child receives `GIT_SSH` and never `GIT_SSH_COMMAND`. Because
+`GIT_SSH` carries no argv, the origin user travels in a guard-owned variable,
+`WORKSPACE_GUARD_ORIGIN_USER`, injected after the caller's copy is dropped. The
+name is pinned by tests in both crate roots. Regression:
+`confined_child_never_gets_a_shell_ssh_command`.
+
+Consequence before the fix: **no agent-side fetch or push worked.** Earlier
+pushes succeeded only because the operator commit script runs as root, and
+`exec.rs` skips the wsgit drop for a privileged caller.
 
 ### What was changed, and what was not
 
 The two deploy orchestrators fetch only to verify `HEAD == origin/main`. That
-verification now runs as root (`scripts/guard-deploy-stage`,
-`scripts/deploy-guard`). Root is exempt from the ownership split in
-`gitdir::lock_at`, so the fetch takes no lock and rewrites no agent-owned state;
-it updates remote-tracking refs only. `SSH_AUTH_SOCK` is recovered from the
-ancestor chain because sudo strips it.
+verification now uses `ls-remote`, which is read-only and writes no `FETCH_HEAD`
+(`scripts/guard-deploy-stage`, `scripts/deploy-guard`). `SSH_AUTH_SOCK` is
+recovered from the ancestor chain because sudo strips it. Root push is not a
+sanctioned path: plain ssh is meant to fail, and the provisioned key is loaded
+by the wrapper, not by the caller's agent.
 
-This is a routing change for a read-only verification step, not a fix for the
-exec failure. The confined SSH path remains broken and is registered as an open
-defect: an agent still cannot fetch or push. It must be diagnosed with root
-access to the audit sink and the confined child, and fixed properly.
+## Git identity forwarded an unreachable agent socket 2026-12-01
+
+With the shell defect fixed, the next failure surfaced:
+
+```
+$ git push origin main
+git-ssh-wrapper: provisioned agent socket unreachable: Permission denied (os error 13)
+```
+
+`forwarded_agent_socket()` used the caller's `SSH_AUTH_SOCK`. In this fleet that
+is the desktop keyring socket, `/run/user/1000/keyring/ssh`. Its parent
+`/run/user/1000` is `0700 agent:agent`, so `wsgit` cannot traverse it and even
+`stat` fails with EACCES. The forwarded socket was never the provisioned one.
+
+SPEC-GIT-WSGIT 6.1 step 3 already defines the reachable source: provisioning
+loads each fleet user's key into a persistent per-user agent at
+`/run/workspace-guard-agents/<user>/agent.sock`, root-owned, with `wsgit`
+traverse on the directory and connect on the socket by ACL. Verified live:
+
+| Object | Owner/mode | `wsgit` grant |
+|--------|-----------|---------------|
+| `/run/workspace-guard-agents/agent` | `root:root 0711` | `user:wsgit:--x` |
+| `.../agent/agent.sock` | `root:root 0620` | `user:wsgit:-w-` |
+| `ssh-keys/agent/id_ed25519` | `root:root 0600` | none (S6 holds) |
+| `ssh-keys/agent/id_ed25519.pub` | `root:root 0644` | world-readable |
+
+Fix: `provisioned_agent_socket(username)` resolves that one explicit path and
+fails with a remediation hint naming
+`workspace-guard-ssh-agent@<user>.service`. The caller's socket is no longer
+read at all, so there is no chain and no substitute source. Regression:
+`git_identity_uses_the_provisioned_socket_not_the_caller_env`, plus a shell
+regression pinning the agent root across the wrapper and
+`scripts/lib/guard-ssh-agent.sh`.
+
+## IdentityFile named the public half 2026-12-01
+
+With the socket reachable, ssh connected and accepted the host key, then failed:
+
+```
+Load key "/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519.pub": error in libcrypto
+git@github.com: Permission denied (publickey).
+```
+
+`main()` appended `.pub` to the provisioned key path and passed that as
+`IdentityFile`. ssh parses `IdentityFile` as a private key, so offering the
+public half fails in libcrypto and no key is offered.
+
+The correct agent-only form names the key pair: ssh reads the adjacent
+world-readable `.pub` and takes the private operation from the agent. The
+`0600` root-owned private key is never opened, so S6 still holds. `build_ssh_argv`
+now takes the identity path unchanged. Regression:
+`argv_pins_identity_file_and_known_hosts` asserts the pair path and asserts that
+no argument ends in `id_ed25519.pub`.
+
+## Hook broker compared two path namespaces 2026-12-01
+
+With SSH working, the first agent commit reached the broker and was refused:
+
+```
+$ git commit -F <msg>
+hook broker: hook path is not the verified policy file
+```
+
+`verify_hook` compared the request path as a string against
+`git_dir.join("hooks").join(name)`. The guard resolves the git dir with
+`rev-parse --absolute-git-dir`, so the expected name is absolute. Git hands the
+hook the path from `git_path()`, which is worktree-relative:
+
+```
+$ git rev-parse --git-path hooks/pre-commit
+.git/hooks/pre-commit
+$ git rev-parse --absolute-git-dir
+<repo>/.git
+```
+
+The two never matched, so every hook was refused and no commit could run. This
+is a defect in the broker introduced with it, not in the hooks: the earlier
+root commits succeeded because a privileged caller takes no hook channel.
+
+Fix: `resolved_hook_path` anchors a relative request at the client's real
+working directory and normalises lexically, so both names are compared in one
+namespace. The cwd is the client's own `current_dir()`, a kernel fact rather
+than a caller claim. The existing root:root, `0755` and immutability checks still
+gate execution, and `symlink_metadata` still rejects a symlink, so anchoring
+can only select the verified file or refuse. Regression:
+`a_worktree_relative_hook_path_resolves_to_the_verified_file`.

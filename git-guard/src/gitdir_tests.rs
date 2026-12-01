@@ -114,7 +114,7 @@ fn cpath_rejects_nul_byte() {
 
 #[test]
 fn hardened_git_env_contains_key_overrides() {
-    let env = crate::agent_identity::hardened_git_env_pairs(false);
+    let env = crate::agent_identity::hardened_git_env_pairs(false, false);
     assert!(env.iter().any(|(k, _)| k == "GIT_CONFIG_NOSYSTEM"));
     assert!(env
         .iter()

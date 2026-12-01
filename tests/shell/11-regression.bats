@@ -146,3 +146,18 @@ teardown() { guard_teardown; }
     ! rg -qF "$needle" "$GUARD_ROOT/tests/shell/" 2>"$DEVNULL" \
         || { echo "found literal home-dir path in tests" >&2; return 1; }
 }
+
+# --- Regression 9: one agent socket root across wrapper and provisioning ---
+
+@test "regression: git-ssh-wrapper and guard-ssh-agent name the same agent socket" {
+    # The wrapper used the caller's SSH_AUTH_SOCK, which lives in a 0700
+    # per-user runtime dir wsgit cannot traverse. Both sides must name the
+    # root-provisioned socket, or fetch/push fail with EACCES.
+    local root='/run/workspace-guard-agents'
+    rg -qF "AGENT_ROOT: &str = \"$root\"" "$GUARD_ROOT/src/git_ssh.rs" 2>"$DEVNULL"
+    rg -qF "AGENT_ROOT=\"$root\"" "$GUARD_ROOT/scripts/lib/guard-ssh-agent.sh" 2>"$DEVNULL"
+    rg -qF 'join(AGENT_SOCK_NAME)' "$GUARD_ROOT/src/git_ssh.rs" 2>"$DEVNULL"
+    rg -qF 'SOCK="$SOCK_DIR/agent.sock"' "$GUARD_ROOT/scripts/lib/guard-ssh-agent.sh" 2>"$DEVNULL"
+    ! rg -qF 'forwarded_agent_socket' "$GUARD_ROOT/src/git_ssh.rs" 2>"$DEVNULL" \
+        || { echo "wrapper still reads the caller agent socket" >&2; return 1; }
+}

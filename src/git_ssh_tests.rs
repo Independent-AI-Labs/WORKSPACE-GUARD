@@ -5,6 +5,12 @@ fn os(args: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
+fn origin_user_env_name_is_pinned() {
+    // git-guard/src/agent_identity.rs carries the same literal; both tests pin it.
+    assert_eq!(ORIGIN_USER_ENV, "WORKSPACE_GUARD_ORIGIN_USER");
+}
+
+#[test]
 fn valid_username_accepts_agent() {
     assert!(valid_username("agent"));
     assert!(valid_username("builder-1"));
@@ -97,12 +103,26 @@ fn git_identity_requires_uid_and_session_marker() {
 }
 
 #[test]
+fn git_identity_uses_the_provisioned_socket_not_the_caller_env() {
+    // The caller's SSH_AUTH_SOCK lives in a 0700 per-user runtime directory
+    // that wsgit cannot traverse, so it is never a usable source. The
+    // root-provisioned socket is the one explicit source (SPEC-GIT-WSGIT 6.1).
+    assert_eq!(AGENT_ROOT, "/run/workspace-guard-agents");
+    assert_eq!(
+        provisioned_socket_path("agent").unwrap(),
+        PathBuf::from("/run/workspace-guard-agents/agent/agent.sock")
+    );
+    assert!(provisioned_socket_path("../root").is_err());
+    assert!(provisioned_socket_path("").is_err());
+}
+
+#[test]
 fn argv_pins_identity_file_and_known_hosts() {
     let args = os(&["git@github.com", "git-upload-pack '/org/repo.git'"]);
     let argv = build_ssh_argv(
-        Path::new("/run/workspace-guard-wsgit/agent.sock"),
-        Path::new("/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519.pub"),
-        Path::new("/run/workspace-guard-wsgit/known_hosts"),
+        Path::new("/run/workspace-guard-agents/agent/agent.sock"),
+        Path::new("/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519"),
+        Path::new("/var/lib/workspace-guard-wsgit/known_hosts"),
         &args,
     );
     let joined: Vec<String> = argv
@@ -110,15 +130,22 @@ fn argv_pins_identity_file_and_known_hosts() {
         .map(|c| c.to_string_lossy().into_owned())
         .collect();
     assert!(joined.iter().any(|a| a == "IdentitiesOnly=yes"));
+    // IdentityFile names the key pair, not the .pub: ssh reads the adjacent
+    // public half and takes the private operation from the agent. Naming the
+    // .pub makes ssh parse it as a private key and fail in libcrypto.
     assert!(joined
         .iter()
-        .any(|a| a == "IdentityFile=/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519.pub"));
+        .any(|a| a == "IdentityFile=/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519"));
+    assert!(
+        !joined.iter().any(|a| a.ends_with("id_ed25519.pub")),
+        "the public half must not be offered as a private key"
+    );
     assert!(joined
         .iter()
-        .any(|a| a == "IdentityAgent=/run/workspace-guard-wsgit/agent.sock"));
+        .any(|a| a == "IdentityAgent=/run/workspace-guard-agents/agent/agent.sock"));
     assert!(joined
         .iter()
-        .any(|a| a == "UserKnownHostsFile=/run/workspace-guard-wsgit/known_hosts"));
+        .any(|a| a == "UserKnownHostsFile=/var/lib/workspace-guard-wsgit/known_hosts"));
     assert_eq!(
         joined.last().map(String::as_str),
         Some("git-upload-pack '/org/repo.git'")

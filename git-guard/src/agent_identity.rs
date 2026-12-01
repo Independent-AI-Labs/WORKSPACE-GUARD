@@ -234,9 +234,26 @@ fn push_ssh_wrapper_env(envp: &mut Vec<CString>) {
     envp.push(CString::new(format!("GIT_SSH={}", GIT_SSH_WRAPPER_PATH)).expect("GIT_SSH"));
 }
 
-fn ssh_wrapper_env_pairs() -> Vec<(String, String)> {
+/// Guard-owned origin-user name for the confined Git child. Must match
+/// `ORIGIN_USER_ENV` in src/git_ssh.rs; both are pinned to the same literal by
+/// unit tests. A caller copy is dropped before injection (CHILD_EXEC_CHANNELS).
+pub const ORIGIN_USER_ENV: &str = "WORKSPACE_GUARD_ORIGIN_USER";
+
+fn ssh_wrapper_env_pairs(wsgit_drop: bool) -> Vec<(String, String)> {
     if !Path::new(GIT_SSH_WRAPPER_PATH).is_file() {
         return Vec::new();
+    }
+    if wsgit_drop {
+        // GIT_SSH_COMMAND is passed through a shell. In the confined child the
+        // shell resolves to the capability-bearing guarded bash, which the empty
+        // bounding set refuses (execve EPERM). GIT_SSH is exec'd directly with
+        // no shell, so use it alone and name the origin user in a guard-owned
+        // variable the wrapper reads when no argv flag is present.
+        let mut pairs = vec![("GIT_SSH".to_string(), GIT_SSH_WRAPPER_PATH.to_string())];
+        if let Some(name) = origin_user_name() {
+            pairs.push((ORIGIN_USER_ENV.to_string(), name));
+        }
+        return pairs;
     }
     vec![
         ("GIT_SSH_COMMAND".to_string(), ssh_wrapper_command()),
@@ -308,7 +325,7 @@ pub fn push_agent_hardened_git_env(envp: &mut Vec<CString>, privileged: bool) {
 }
 
 /// Flat key/value pairs for `std::process::Command::env` (policy subcalls).
-pub fn hardened_git_env_pairs(privileged: bool) -> Vec<(String, String)> {
+pub fn hardened_git_env_pairs(privileged: bool, wsgit_drop: bool) -> Vec<(String, String)> {
     if privileged {
         return vec![
             ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
@@ -328,165 +345,16 @@ pub fn hardened_git_env_pairs(privileged: bool) -> Vec<(String, String)> {
         pairs.push((format!("GIT_CONFIG_KEY_{}", i), key.clone()));
         pairs.push((format!("GIT_CONFIG_VALUE_{}", i), val.clone()));
     }
-    pairs.extend(ssh_wrapper_env_pairs());
+    pairs.extend(ssh_wrapper_env_pairs(wsgit_drop));
     pairs
 }
 
 pub fn apply_agent_hardened_git_env(cmd: &mut std::process::Command, privileged: bool) {
-    for (k, v) in hardened_git_env_pairs(privileged) {
+    for (k, v) in hardened_git_env_pairs(privileged, false) {
         cmd.env(k, v);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::CString;
-
-    #[test]
-    fn parse_agent_git_identity_accepts_allowed_keys() {
-        let content = r#"
-# comment
-user.email=agent@test.local
-user.name=Test Agent
-core.editor=vim
-"#;
-        let id = parse_agent_git_identity(content);
-        assert_eq!(
-            id,
-            AgentGitIdentity {
-                email: Some("agent@test.local".into()),
-                name: Some("Test Agent".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_gitconfig_user_section_reads_ini_block() {
-        let content = r#"
-[core]
-    editor = vim
-[user]
-    name = Ini Agent
-    email = ini@test.local
-"#;
-        let id = parse_gitconfig_user_section(content);
-        assert_eq!(
-            id,
-            AgentGitIdentity {
-                email: Some("ini@test.local".into()),
-                name: Some("Ini Agent".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn parse_agent_git_identity_ignores_empty_values() {
-        let id = parse_agent_git_identity("user.email=\nuser.name=  \n");
-        assert_eq!(id, AgentGitIdentity::default());
-    }
-
-    #[test]
-    fn base_hardened_entries_includes_identity_when_present() {
-        let id = AgentGitIdentity {
-            email: Some("a@b.c".into()),
-            name: Some("N".into()),
-        };
-        let entries = base_hardened_entries(&id);
-        assert!(entries
-            .iter()
-            .any(|(k, v)| k == "user.email" && v == "a@b.c"));
-        assert!(entries.iter().any(|(k, v)| k == "user.name" && v == "N"));
-        assert!(entries
-            .iter()
-            .any(|(k, v)| k == "safe.directory" && v == "*"));
-        assert_eq!(entries.len(), 4);
-        assert!(!entries.iter().any(|(k, _)| k == "core.hooksPath"));
-    }
-
-    #[test]
-    fn hardened_git_env_pairs_non_privileged_nulls_global_and_injects_identity() {
-        let _env_guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("identity");
-        std::fs::write(&path, "user.email=e@test.local\nuser.name=E Test\n").expect("write");
-        std::env::set_var(
-            "WORKSPACE_GUARD_AGENT_IDENTITY_FILE",
-            path.to_string_lossy().as_ref(),
-        );
-
-        let pairs = hardened_git_env_pairs(false);
-        std::env::remove_var("WORKSPACE_GUARD_AGENT_IDENTITY_FILE");
-
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"));
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_KEY_2" && v == "user.email"));
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_VALUE_2" && v == "e@test.local"));
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_COUNT" && v == "4"));
-        assert!(!pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_KEY_2" && v == "core.hooksPath"));
-    }
-
-    #[test]
-    fn hardened_git_env_pairs_privileged_only_safe_directory() {
-        let pairs = hardened_git_env_pairs(true);
-        assert_eq!(pairs.len(), 3);
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
-        assert!(!pairs.iter().any(|(k, _)| k == "GIT_CONFIG_GLOBAL"));
-    }
-
-    #[test]
-    fn push_agent_hardened_git_env_non_privileged_builds_cstrings() {
-        let _env_guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("identity");
-        std::fs::write(&path, "user.email=x@y.z\n").expect("write");
-        std::env::set_var(
-            "WORKSPACE_GUARD_AGENT_IDENTITY_FILE",
-            path.to_string_lossy().as_ref(),
-        );
-
-        let mut envp: Vec<CString> = Vec::new();
-        push_agent_hardened_git_env(&mut envp, false);
-        std::env::remove_var("WORKSPACE_GUARD_AGENT_IDENTITY_FILE");
-
-        let flat: Vec<String> = envp
-            .iter()
-            .map(|c| c.to_string_lossy().into_owned())
-            .collect();
-        assert!(flat.iter().any(|e| e == "GIT_CONFIG_GLOBAL=/dev/null"));
-        assert!(flat.iter().any(|e| e.starts_with("GIT_CONFIG_COUNT=")));
-        assert!(flat.iter().any(|e| e == "GIT_CONFIG_KEY_2=user.email"));
-        assert!(!flat.iter().any(|e| e.contains("core.hooksPath")));
-    }
-
-    #[test]
-    fn load_identity_from_home_gitconfig_requires_root_owned_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let gitconfig = dir.path().join(".gitconfig");
-        std::fs::write(
-            &gitconfig,
-            "[user]\nname = Local\nemail = local@test.local\n",
-        )
-        .expect("write");
-        let id = load_identity_from_home_gitconfig(dir.path());
-        assert_eq!(id, AgentGitIdentity::default());
-    }
-}
+#[path = "agent_identity/tests.rs"]
+mod tests;
