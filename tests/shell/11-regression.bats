@@ -441,3 +441,34 @@ teardown() { guard_teardown; }
     assert_success
     assert_output "$TEST_TMPDIR"
 }
+
+# --- Regression 25: rollback must clear the capless exec client, not just a symlink ---
+
+@test "regression: restoring the exec path removes the capless client regular file" {
+    # The exec path used to hold a symlink to the guard. It now holds the capless
+    # exec client, a regular file. _restore_git_core only removed symlinks, so
+    # the client survived, dpkg-divert --rename --remove refused to overwrite it,
+    # and the diversion stayed active. Every git-* helper then resolved to a
+    # client demanding WORKSPACE_GUARD_EXEC_FD, which no stock Git run supplies,
+    # so root could not commit or push after a rolled-back deploy.
+    local core="$TEST_TMPDIR/core/git" distrib="$TEST_TMPDIR/pkg/git-core/git"
+    local runner="$TEST_TMPDIR/run-restore.sh"
+    mkdir -p "$(dirname "$core")" "$(dirname "$distrib")"
+    printf 'exec-client\n' > "$core"
+    printf 'real-git\n' > "$distrib"
+    chmod 0755 "$core" "$distrib"
+    printf '%s\t%s\n' "$core" "$distrib" >> "$GUARD_DIVERT_DB"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf 'source "%s/scripts/install-git-guard" || exit 90\n' "$GUARD_ROOT"
+        printf '_restore_git_core "%s" "%s"\n' "$core" "$distrib"
+    } > "$runner"
+    run bash "$runner"
+    assert_success
+    # The real binary is back and the diversion is gone, so helper dispatch
+    # resolves to stock Git again.
+    [[ "$(cat "$core")" == "real-git" ]]
+    [[ ! -e "$distrib" ]]
+    run dpkg-divert --list "$core"
+    assert_output ""
+}

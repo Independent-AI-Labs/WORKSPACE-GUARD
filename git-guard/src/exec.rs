@@ -261,22 +261,36 @@ pub fn execve_real_git(
             };
             // Serve hook and exec requests for the whole life of the Git child
             // so its dispatch ordering, message file and abort semantics stay
-            // intact.
+            // intact. The service loop reaps the child with WNOHANG, so the
+            // status it hands back is the authoritative one. Waiting again
+            // would return ECHILD and turn every successful Git run into
+            // exit 1.
             #[cfg(feature = "capability-mode")]
-            {
+            let waited = {
                 if let Some(ch) = hook_channel.as_mut() {
                     ch.close_child_ends();
                 }
-                crate::hookbroker::service(
+                let t = crate::trace_start("sealed/git exec+wait");
+                let served = crate::hookbroker::service(
                     hook_channel.as_mut(),
                     Some(&mut exec_channel),
                     child_pid,
                     git_dir,
                 );
-            }
-            let t = crate::trace_start("sealed/git exec+wait");
-            let waited = waitpid(child_pid, None);
-            crate::trace_end(t, "sealed/git exec+wait");
+                let status = match served {
+                    Some(status) => Ok(status),
+                    None => waitpid(child_pid, None),
+                };
+                crate::trace_end(t, "sealed/git exec+wait");
+                status
+            };
+            #[cfg(not(feature = "capability-mode"))]
+            let waited = {
+                let t = crate::trace_start("sealed/git exec+wait");
+                let status = waitpid(child_pid, None);
+                crate::trace_end(t, "sealed/git exec+wait");
+                status
+            };
             match waited {
                 Ok(WaitStatus::Exited(_, code)) => {
                     #[cfg(feature = "capability-mode")]

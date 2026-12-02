@@ -42,24 +42,47 @@ divert_is_active() {
 }
 
 _git_core_divert_is_active() {
-    dpkg-divert --list /usr/lib/git-core/git | grep -q 'sealed/pkg/git-core/git$'
+    local core="${1:-/usr/lib/git-core/git}"
+    local distrib="${2:-/usr/lib/workspace-guard/sealed/pkg/git-core/git}"
+    dpkg-divert --list "$core" | grep -qF "$distrib"
 }
 
-# Undo the exec-path guard: drop the guard symlink and restore the real
-# git binary behind a still-active dpkg-divert (or from git.distrib).
+# Undo the exec-path guard: drop the guard symlink or the capless exec client
+# and restore the real git binary behind a still-active dpkg-divert (or from
+# git.distrib).
 _restore_git_core() {
-    local core=/usr/lib/git-core/git distrib=/usr/lib/workspace-guard/sealed/pkg/git-core/git
+    local core="${1:-/usr/lib/git-core/git}"
+    local distrib="${2:-/usr/lib/workspace-guard/sealed/pkg/git-core/git}"
     [[ -e "$core" || -e "$distrib" ]] || return 0
     if _has_chattr && [[ -e "$core" ]]; then
         _guard_attempt chattr -i "$core"
     fi
-    if [[ -L "$core" ]]; then
+    # The exec path holds either the old guard symlink or the capless exec
+    # client, which is a regular file. Both must go before the diversion is
+    # removed: dpkg-divert --rename --remove refuses to overwrite an existing
+    # path, so leaving the client keeps the diversion active and every git-*
+    # helper dispatch resolves to a client that demands a broker descriptor no
+    # stock Git run supplies. Only remove it when a restore source exists.
+    local restorable=0
+    if _git_core_divert_is_active "$core" "$distrib"; then
+        restorable=1
+    elif [[ -f "$distrib" ]]; then
+        restorable=1
+    fi
+    if [[ $restorable -eq 1 && ( -L "$core" || -f "$core" ) ]]; then
         rm -f "$core"
     fi
-    if _git_core_divert_is_active; then
-        _guard_attempt dpkg-divert --rename --remove /usr/lib/git-core/git
+    if _git_core_divert_is_active "$core" "$distrib"; then
+        dpkg-divert --rename --remove "$core" || {
+            log_error "cannot remove the exec-path diversion: $core"
+            return 1
+        }
     elif [[ -f "$distrib" && ! -e "$core" ]]; then
         mv -f "$distrib" "$core"
+    fi
+    if [[ $restorable -eq 1 && ! -e "$core" ]]; then
+        log_error "exec path missing after restore: $core"
+        return 1
     fi
     if [[ -e "$core" ]]; then
         chown root:root "$core"
@@ -69,7 +92,7 @@ _restore_git_core() {
     if [[ -e "$distrib" ]]; then
         _guard_attempt setcap -r "$distrib"
     fi
-    log_info "Restored /usr/lib/git-core/git"
+    log_info "Restored $core"
 }
 
 _has_chattr() {
@@ -310,6 +333,12 @@ check_guard() {
     printf '  - %s\n' "${_drift[@]}"
     log_info "Fix: sudo make guard-refresh"
 }
+
+# Sourced by the shell suite to exercise the restore helpers without running a
+# mode. Executed by path, the dispatch below runs.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
 
 case "$MODE" in
     uninstall) uninstall_guard ;;

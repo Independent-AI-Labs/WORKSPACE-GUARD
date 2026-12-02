@@ -82,3 +82,44 @@ fn arg_count_is_bounded() {
 fn hook_path_carries_the_deployed_ci_toolchain() {
     assert!(super::HOOK_PATH.starts_with("/opt/workspace-ci/.boot-linux/bin:"));
 }
+
+#[test]
+fn service_hands_back_the_reaped_child_exit_code() {
+    // The WNOHANG probe reaps the Git child. Discarding that status made the
+    // caller's blocking waitpid return ECHILD, so every successful Git run
+    // exited 1 and the host-exec delivery check failed on a correct version
+    // string.
+    use nix::sys::wait::WaitStatus;
+    use nix::unistd::Pid;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 7")
+        .spawn()
+        .expect("spawn child");
+    let pid = Pid::from_raw(child.id() as i32);
+    let mut exec = crate::execbroker::ExecChannel::new().expect("exec channel");
+    let status = super::service(None, Some(&mut exec), pid, None);
+    assert!(
+        matches!(status, Some(WaitStatus::Exited(_, 7))),
+        "service must return the child's own exit code, got {status:?}"
+    );
+    // service already reaped it, so std's own wait finds no child left. This is
+    // the ECHILD the old code turned into exit 1.
+    assert!(child.wait().is_err());
+}
+
+#[test]
+fn service_without_channels_leaves_the_child_for_the_caller_to_reap() {
+    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::unistd::Pid;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 9")
+        .spawn()
+        .expect("spawn child");
+    let pid = Pid::from_raw(child.id() as i32);
+    assert!(super::service(None, None, pid, None).is_none());
+    let status = waitpid(pid, None).expect("caller reap");
+    assert!(matches!(status, WaitStatus::Exited(_, 9)));
+    assert!(child.wait().is_err());
+}

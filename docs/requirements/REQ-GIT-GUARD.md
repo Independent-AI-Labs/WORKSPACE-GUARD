@@ -1561,6 +1561,25 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   blanket form there verifies the wrong file. A regression shall reject the
   blanket form anywhere under `scripts/` and shall prove by execution that a
   nested script keeps its own location.
+- **REQ-GGUARD-228**: Exactly one owner shall reap the Git child. The broker
+  service loop probes the child with `WNOHANG`, which reaps it, so the loop shall
+  return that `WaitStatus` to the caller and the caller shall use it as the
+  process outcome under REQ-GGUARD-100. When the loop returns without reaping,
+  the caller shall perform the blocking wait itself. A second wait on an already
+  reaped child returns `ECHILD` and shall never be mapped to a synthetic exit 1.
+  An executing regression shall spawn a child with a known nonzero exit code and
+  assert the loop hands that exact code back, and shall assert the no-channel
+  path leaves the child reapable by the caller.
+- **REQ-GGUARD-229**: Rollback shall restore the Git exec path to stock helper
+  dispatch. The exec path holds the capless exec client, a regular file, so
+  `_restore_git_core` shall remove a regular file as well as a symlink before
+  removing the dpkg-divert, and only when a restore source exists. A divert
+  removal that cannot rename shall fail the restore explicitly. Leaving the
+  client in place keeps the diversion active and makes every `git-*` helper
+  demand a broker descriptor that no stock Git run supplies, which strands the
+  host after a rolled-back deploy. The `dpkg-divert` test fixture shall model the
+  real refusal to rename onto an occupied path. An executing regression shall
+  restore a fixture whose exec path holds a regular-file client.
 
 ---
 

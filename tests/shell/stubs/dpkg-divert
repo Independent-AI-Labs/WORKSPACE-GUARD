@@ -16,7 +16,16 @@ target_of() {
     awk -F'\t' -v p="$1" '$1==p {print $2; exit}' "$db" 2>"$nulldev"
 }
 
-case "$1" in
+# Find the subcommand wherever it appears: real dpkg-divert accepts
+# `--rename --remove <path>` as well as `--remove --rename <path>`.
+cmd=""
+for a in "$@"; do
+    case "$a" in
+        --truename|--list|--add|--remove) cmd="$a"; break ;;
+    esac
+done
+
+case "$cmd" in
     --truename)
         path="${2:-}"
         target="$(target_of "$path")"
@@ -67,6 +76,15 @@ case "$1" in
         rename=0
         for a in "$@"; do [ "$a" = "--rename" ] && rename=1; done
         target="$(target_of "$path")"
+        # Real dpkg-divert refuses to rename a different file onto an occupied
+        # path. Modelling that refusal is what catches a restore which leaves
+        # the installed artifact in place before removing the diversion.
+        if [ "$rename" -eq 1 ] && [ -n "$target" ] && [ -f "$target" ] \
+            && [ -e "$path" ] && [ ! "$path" -ef "$target" ]; then
+            printf 'dpkg-divert: error: rename involves overwriting %s with\n' "$path" >&2
+            printf '  different file %s, not allowed\n' "$target" >&2
+            exit 2
+        fi
         if [ -n "$db" ] && [ -f "$db" ]; then
             tmp="$(mktemp)"
             awk -F'\t' -v p="$path" '$1!=p {print}' "$db" > "$tmp" 2>"$nulldev"
@@ -74,7 +92,7 @@ case "$1" in
         fi
         # --rename: restore the divert target back to $path
         if [ "$rename" -eq 1 ] && [ -n "$target" ] && [ -f "$target" ]; then
-            mv "$target" "$path" 2>"$nulldev" || true
+            mv "$target" "$path" 2>"$nulldev" || exit 1
         fi
         ;;
     *)

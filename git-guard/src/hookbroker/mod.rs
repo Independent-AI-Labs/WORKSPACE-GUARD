@@ -380,12 +380,17 @@ fn execute(path: &Path, req: &Request) -> (u8, Vec<u8>, Vec<u8>) {
 /// alive for the whole operation so Git's own dispatch ordering is preserved.
 /// Both channels are driven from one loop: the guard is single-threaded, which
 /// is what makes the exec broker's policy-child fork safe.
+/// Serve broker requests until the Git child is reaped, and return its status.
+/// The WNOHANG probe reaps the child, so this status is the only one available:
+/// a later blocking waitpid would return ECHILD and the caller would lose the
+/// real exit code. `None` means the child was never reaped here and the caller
+/// must wait for it.
 pub fn service(
     channel: Option<&mut HookChannel>,
     mut exec: Option<&mut crate::execbroker::ExecChannel>,
     child_pid: Pid,
     git_dir: Option<&Path>,
-) {
+) -> Option<WaitStatus> {
     let mut reader = channel
         .as_ref()
         .and_then(|c| c.req_read.try_clone().ok())
@@ -394,7 +399,8 @@ pub fn service(
     loop {
         match waitpid(Some(child_pid), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {}
-            _ => return,
+            Ok(status) => return Some(status),
+            Err(_) => return None,
         }
         let (exec_ready, hook_ready) = {
             let mut fds = Vec::new();
@@ -407,13 +413,13 @@ pub fn service(
                 fds.len() - 1
             });
             if fds.is_empty() {
-                return;
+                return None;
             }
             let timeout = PollTimeout::try_from(POLL_MS).expect("static poll timeout");
             match poll(&mut fds, timeout) {
                 Ok(0) => continue,
                 Ok(_) => {}
-                Err(_) => return,
+                Err(_) => return None,
             }
             let ready = |i: Option<usize>| {
                 i.is_some_and(|k| {
@@ -436,17 +442,17 @@ pub fn service(
         }
         let (Some(ch), Some(reader), Some(gd)) = (channel.as_ref(), reader.as_mut(), git_dir)
         else {
-            return;
+            return None;
         };
         if served >= MAX_REQUESTS {
             let _ = refuse(&ch.resp_write, "too many hook requests");
-            return;
+            return None;
         }
         let req = match parse_request(reader) {
             Ok(r) => r,
             Err(e) => {
                 let _ = refuse(&ch.resp_write, &e);
-                return;
+                return None;
             }
         };
         served += 1;
@@ -458,7 +464,7 @@ pub fn service(
             Err(e) => refuse(&ch.resp_write, &e),
         };
         if outcome.is_err() {
-            return;
+            return None;
         }
     }
 }

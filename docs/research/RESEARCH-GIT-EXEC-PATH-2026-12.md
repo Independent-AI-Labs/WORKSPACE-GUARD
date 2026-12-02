@@ -780,3 +780,150 @@ All three now use the `case`-guarded form. The contract comment in
 spec. Regression 24 rejects the blanket form anywhere under `scripts/` and proves
 by execution that a parent publishing its own path leaves a child exec'd by path
 resolving its own directory.
+
+---
+
+## 15. F28: the broker service loop swallowed the Git exit code
+
+### 15.1 Symptom
+
+With F26 and F27 fixed, the deploy installed the shell guard, the git guard, and
+the capless exec client, then failed its own delivery check:
+
+```
+[INFO] Capless exec client installed at /usr/lib/git-core/git
+[INFO] Guarded git exec path: /usr/lib/git-core/git is the capless exec client
+[ERROR] git --version as agent failed (rc=1): git version 2.43.0
+[ERROR] runuser git-version check failed for agent (host-exec delivery)
+[ERROR] host-exec capability delivery failed: rolling back
+```
+
+The output is correct. Only the exit code is wrong.
+
+### 15.2 Cause
+
+Two owners reaped the same child.
+
+`hookbroker::service` polls the Git child with `waitpid(child_pid, WNOHANG)` to
+decide when to stop serving. `WNOHANG` on an exited child **reaps** it and returns
+`Exited(_, code)`. The match arm was `_ => return`, which discarded the status.
+
+`exec.rs` then called the blocking `waitpid(child_pid, None)`. The child was
+already reaped, so the call returned `Err(ECHILD)`, which fell into the `_` arm
+and called `std::process::exit(1)`.
+
+Every guarded invocation that reached the service loop therefore exited 1
+regardless of what Git did, violating REQ-GGUARD-100. `git --version` was simply
+the first place the deploy checked a code.
+
+### 15.3 Why the gates missed it
+
+The broker tests cover request parsing, descriptor passing, and audit records.
+None spawned a child and asserted the code that came back out of the service
+loop, and no test ran the guard end to end against a real Git with file
+capabilities installed. The delivery check in `guard-host-exec.sh` is the only
+place that observes a real exit code, and it runs as root during a deploy.
+
+### 15.4 Fix
+
+| Change | Location |
+|--------|----------|
+| Service loop returns the reaped status | `git-guard/src/hookbroker/mod.rs` |
+| Caller uses that status, waits only when nothing was reaped | `git-guard/src/exec.rs` |
+| Executing regression, known nonzero code | `git-guard/src/hookbroker/tests.rs` |
+| Executing regression, no-channel path stays reapable | `git-guard/src/hookbroker/tests.rs` |
+
+`service` now returns `Option<WaitStatus>`. `Some(status)` is the authoritative
+outcome; `None` means the loop returned without reaping, and the caller performs
+the blocking wait itself. The non-capability build keeps its own wait.
+
+The first regression spawns `/bin/sh -c 'exit 7'`, runs the loop with an exec
+channel, and asserts `Exited(_, 7)`. It then asserts `Child::wait` errors, which
+is the `ECHILD` the old code turned into exit 1. The second regression runs the
+loop with no channels, asserts `None`, and reaps the child itself.
+
+### 15.5 Rollback state
+
+The failed delivery check rolled the git guard back. `/usr/bin/git` is stock Git
+again with no file capability, and its diversion was removed. The
+`/usr/lib/git-core/git` diversion could not be removed because the capless client
+occupies the path, so `dpkg-divert --rename --remove` refused to overwrite it.
+That path keeps the client, which is the intended end state; the next deploy
+reconciles the diversion and reinstalls the guard at `/usr/bin/git`.
+
+---
+
+## 16. F29: the stranded exec client broke every Git helper dispatch
+
+### 16.1 Symptom
+
+Section 15.5 assumed the leftover client was harmless. The client breaks every
+helper dispatch. With the guard rolled back, root could neither commit nor push:
+
+```
+exec client: WORKSPACE_GUARD_EXEC_FD is not set
+error: failed to push some refs to 'github.com:Independent-AI-Labs/WORKSPACE-GUARD.git'
+guard-deploy-stage: checkout has tracked changes; commit or stash them before deploying
+```
+
+`/usr/bin/git --version` still worked, which hid the fault: `--version` forks
+nothing.
+
+### 16.2 Cause
+
+Every `git-*` helper in `/usr/lib/git-core` is a symlink to `git` in that same
+directory. Git resolves helpers through its exec path, so with the capless client
+occupying `/usr/lib/git-core/git`, each helper dispatch runs the client. The
+client requires `WORKSPACE_GUARD_EXEC_FD`, which only the guard sets when it
+brokers a child. Stock Git supplies nothing, so the client exits 126.
+
+The client is only usable behind the guard. Installing it is therefore a
+two-part change: the guard at `/usr/bin/git` and the client at the exec path.
+Rollback undid the first part and failed the second.
+
+`_restore_git_core` removed the exec path entry only when it was a symlink:
+
+```bash
+if [[ -L "$core" ]]; then rm -f "$core"; fi
+```
+
+That test dated from the previous design, where the exec path held a symlink to
+the guard. The capless client is a regular file, so it survived. The next step,
+`dpkg-divert --rename --remove`, refuses to rename a different file onto an
+occupied path, so the diversion stayed active and the client stayed in place.
+
+### 16.3 Why the gates missed it
+
+The `dpkg-divert` fixture modelled `--remove --rename` as an unconditional
+`mv "$target" "$path" || true`. Real dpkg-divert refuses that overwrite. The
+fixture therefore reported success for the exact operation that fails on the
+host, and no test exercised `_restore_git_core` at all.
+
+### 16.4 Fix
+
+| Change | Location |
+|--------|----------|
+| Remove a regular-file client as well as a symlink | `scripts/install-git-guard` `_restore_git_core` |
+| Fail explicitly when the divert removal cannot rename | `scripts/install-git-guard` |
+| Restore only when a restore source exists | `scripts/install-git-guard` |
+| Fixture models the real overwrite refusal | `tests/shell` dpkg-divert fixture |
+| Fixture accepts the subcommand in any flag position | `tests/shell` dpkg-divert fixture |
+| Executing regression on a regular-file client | `tests/shell/11-regression.bats` regression 25 |
+
+`_restore_git_core` and `_git_core_divert_is_active` now take the exec path and
+the diverted target as optional arguments and use the real paths when no argument
+is given, so the restore can be exercised against a fixture. `install-git-guard`
+returns before its mode dispatch when sourced, which is what lets the suite call
+the helper.
+
+The restore removes the occupant only when a diversion or a diverted copy can
+put the real binary back, then verifies the path exists afterwards. A failed
+divert removal fails the restore explicitly.
+
+### 16.5 Host repair
+
+The stranded client and its diversion were cleared by a one-off operator script
+so root could commit the fix. That script removes the client, removes the
+diversion, and verifies `/usr/lib/git-core/git --version` before committing. It
+changes no ownership, ACL, capability, or policy. The next deploy reinstalls the
+guard and the client from the published release.
