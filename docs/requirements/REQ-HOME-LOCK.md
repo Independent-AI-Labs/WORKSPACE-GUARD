@@ -65,8 +65,8 @@ binary lock this complements is in
   - The `~` directory itself: same reason as `~/.ssh`.
 
 - **REQ-HL-004**: The protected set MUST be data-driven from
-  `config/shared_locked_paths.yaml` (the `absolute_file_paths:` block),
-  not hardcoded in the scripts. New entries are added by editing the
+  `config/shared_locked_paths.yaml` (the `absolute_file_paths:` block)
+  rather than hardcoded in the scripts. New entries are added by editing the
   YAML and rerunning `make install-home-lock`: no script change
   required.
 
@@ -211,7 +211,7 @@ binary lock this complements is in
 
 - **REQ-HL-502**: The `~` expansion is verified by setting a custom
   `HOME` (different from the fake-home dir) and asserting the file
-  lands in the custom dir, not a hardcoded path.
+  lands in the custom dir rather than a hardcoded path.
 
 - **REQ-HL-503**: The Rust build pipeline (`build.rs`) shall parse
   the `absolute_file_paths` block and emit a `LOCKED_ABSOLUTE_FILE_PATHS`

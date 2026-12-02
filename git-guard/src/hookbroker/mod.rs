@@ -357,6 +357,11 @@ fn execute(path: &Path, req: &Request) -> (u8, Vec<u8>, Vec<u8>) {
         }
     }
     cmd.env("PATH", HOOK_PATH);
+    let home = match crate::exec_env::hook_home() {
+        Ok(h) => h,
+        Err(e) => return (BROKER_FAIL, Vec::new(), crate::exec_env::broker_err(&e)),
+    };
+    cmd.env("HOME", home);
     match crate::child::run_with_timeout(&mut cmd, Some(req.stdin.clone()), HOOK_TIMEOUT) {
         Ok(o) => {
             let code = o.status.code().unwrap_or(BROKER_FAIL as i32);
@@ -366,147 +371,98 @@ fn execute(path: &Path, req: &Request) -> (u8, Vec<u8>, Vec<u8>) {
         Err(e) => (
             BROKER_FAIL,
             Vec::new(),
-            format!("hook broker: execution failed: {e}\n").into_bytes(),
+            crate::exec_env::broker_err(&format!("execution failed: {e}")),
         ),
     }
 }
 
-/// Service hook requests until the Git child exits. The parent stays alive for
-/// the whole operation so Git's own dispatch ordering is preserved.
-pub fn service(channel: &mut HookChannel, child_pid: Pid, git_dir: &Path) {
-    let reader_fd = match channel.req_read.try_clone() {
-        Ok(fd) => fd,
-        Err(_) => return,
-    };
-    let mut reader = ChanReader::new(reader_fd);
+/// Service hook and exec requests until the Git child exits. The parent stays
+/// alive for the whole operation so Git's own dispatch ordering is preserved.
+/// Both channels are driven from one loop: the guard is single-threaded, which
+/// is what makes the exec broker's policy-child fork safe.
+pub fn service(
+    channel: Option<&mut HookChannel>,
+    mut exec: Option<&mut crate::execbroker::ExecChannel>,
+    child_pid: Pid,
+    git_dir: Option<&Path>,
+) {
+    let mut reader = channel
+        .as_ref()
+        .and_then(|c| c.req_read.try_clone().ok())
+        .map(ChanReader::new);
     let mut served = 0usize;
     loop {
         match waitpid(Some(child_pid), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {}
             _ => return,
         }
-        let mut fds = [PollFd::new(channel.req_read.as_fd(), PollFlags::POLLIN)];
-        let timeout = PollTimeout::try_from(POLL_MS).expect("static poll timeout");
-        match poll(&mut fds, timeout) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(_) => return,
+        let (exec_ready, hook_ready) = {
+            let mut fds = Vec::new();
+            let hook_idx = channel.as_ref().map(|c| {
+                fds.push(PollFd::new(c.req_read.as_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
+            let exec_idx = exec.as_ref().map(|e| {
+                fds.push(PollFd::new(e.server_fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
+            if fds.is_empty() {
+                return;
+            }
+            let timeout = PollTimeout::try_from(POLL_MS).expect("static poll timeout");
+            match poll(&mut fds, timeout) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            let ready = |i: Option<usize>| {
+                i.is_some_and(|k| {
+                    fds[k]
+                        .revents()
+                        .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                })
+            };
+            (ready(exec_idx), ready(hook_idx))
+        };
+        if exec_ready {
+            if let Some(e) = exec.as_mut() {
+                if !e.serve_ready() {
+                    exec = None;
+                }
+            }
         }
+        if !hook_ready {
+            continue;
+        }
+        let (Some(ch), Some(reader), Some(gd)) = (channel.as_ref(), reader.as_mut(), git_dir)
+        else {
+            return;
+        };
         if served >= MAX_REQUESTS {
-            let _ = refuse(&channel.resp_write, "too many hook requests");
+            let _ = refuse(&ch.resp_write, "too many hook requests");
             return;
         }
-        let req = match parse_request(&mut reader) {
+        let req = match parse_request(reader) {
             Ok(r) => r,
             Err(e) => {
-                let _ = refuse(&channel.resp_write, &e);
+                let _ = refuse(&ch.resp_write, &e);
                 return;
             }
         };
         served += 1;
-        match verify_hook(&req, git_dir) {
+        let outcome = match verify_hook(&req, gd) {
             Ok(path) => {
                 let (code, out, err) = execute(&path, &req);
-                if respond(&channel.resp_write, code, &out, &err).is_err() {
-                    return;
-                }
+                respond(&ch.resp_write, code, &out, &err)
             }
-            Err(e) => {
-                if refuse(&channel.resp_write, &e).is_err() {
-                    return;
-                }
-            }
+            Err(e) => refuse(&ch.resp_write, &e),
+        };
+        if outcome.is_err() {
+            return;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{field, unpct, verify_hook, Request, ALLOWED_HOOKS, MAX_ARGS};
-
-    fn req(name: &str, path: &str) -> Request {
-        Request {
-            name: name.to_string(),
-            path: path.to_string(),
-            cwd: "/tmp".to_string(),
-            args: Vec::new(),
-            env: Vec::new(),
-            stdin: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn child_channel_ends_are_reopenable_across_uids() {
-        use std::os::fd::AsRawFd;
-        // The confined Git child is a different uid and non-dumpable, so it can
-        // only reopen its inherited descriptor through /proc/self/fd if the
-        // pipe inode grants access. pipe2 creates that inode 0600 for the
-        // creator, which denies the child.
-        let ch = super::HookChannel::new().expect("channel");
-        for fd in [
-            ch.child_req_write.as_ref().expect("req end").as_raw_fd(),
-            ch.child_resp_read.as_ref().expect("resp end").as_raw_fd(),
-        ] {
-            let st = nix::sys::stat::fstat(fd).expect("fstat");
-            assert_eq!(st.st_mode & 0o666, 0o666, "child end must be reopenable");
-        }
-    }
-
-    #[test]
-    fn unpct_roundtrips_escapes() {
-        assert_eq!(unpct("a%3Db").expect("decode"), "a=b");
-        assert_eq!(unpct("a%0Ab").expect("decode"), "a\nb");
-        assert_eq!(unpct("plain").expect("decode"), "plain");
-        assert!(unpct("%ZZ").is_err());
-        assert!(unpct("%A").is_err());
-    }
-
-    #[test]
-    fn field_requires_the_exact_prefix() {
-        assert_eq!(field("EXIT 3", "EXIT ").expect("field"), "3");
-        assert!(field("OUTLEN 3", "EXIT ").is_err());
-    }
-
-    #[test]
-    fn only_known_hooks_are_dispatchable() {
-        assert!(ALLOWED_HOOKS.contains(&"pre-commit"));
-        assert!(ALLOWED_HOOKS.contains(&"commit-msg"));
-        assert!(ALLOWED_HOOKS.contains(&"pre-push"));
-        assert!(!ALLOWED_HOOKS.contains(&"post-commit"));
-        let dir = std::path::Path::new("/nonexistent-git-dir");
-        assert!(verify_hook(&req("post-commit", "/x"), dir).is_err());
-    }
-
-    #[test]
-    fn a_path_outside_the_verified_hooks_dir_is_refused() {
-        let dir = std::path::Path::new("/nonexistent-git-dir");
-        assert!(verify_hook(&req("pre-commit", "/tmp/evil"), dir).is_err());
-        assert!(verify_hook(
-            &req("pre-commit", "/nonexistent-git-dir/hooks/pre-commit"),
-            dir
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn a_worktree_relative_hook_path_resolves_to_the_verified_file() {
-        let mut r = req("pre-commit", ".git/hooks/pre-commit");
-        r.cwd = "/repo".to_string();
-        let want = std::path::PathBuf::from("/repo/.git/hooks/pre-commit");
-        assert_eq!(super::resolved_hook_path(&r), want);
-        r.cwd = "/elsewhere".to_string();
-        assert_ne!(super::resolved_hook_path(&r), want);
-    }
-
-    #[test]
-    fn arg_count_is_bounded() {
-        assert!(super::count("ARGC 3", "ARGC ", MAX_ARGS).expect("count") == 3);
-        assert!(super::count("ARGC 999", "ARGC ", MAX_ARGS).is_err());
-        assert!(super::count("ARGC x", "ARGC ", MAX_ARGS).is_err());
-    }
-
-    #[test]
-    fn hook_path_carries_the_deployed_ci_toolchain() {
-        assert!(super::HOOK_PATH.starts_with("/opt/workspace-ci/.boot-linux/bin:"));
-    }
-}
+#[path = "tests.rs"]
+mod tests;

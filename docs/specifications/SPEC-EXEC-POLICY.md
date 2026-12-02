@@ -80,7 +80,7 @@ lockdown=integrity
 ```
 
 Preserve the existing LSM entries in their current order and append `bpf`.
-Both parameters are operator actions, not agent actions; the reboot is
+Both parameters are operator actions rather than agent actions; the reboot is
 documented in the deployment runbook (REQ-EXEC-174).
 
 ---
@@ -143,7 +143,7 @@ agent session.
 - Reads `bprm->file` and the calling task's cgroup and ancestry; decides only
   for the agent session and returns `0` for every other task.
 - Allows only executables whose identity matches an allowlist entry; a
-  decision requires a content-hash match, not a path match alone.
+  decision requires a content-hash match rather than a path match alone.
 - Denies anonymous and `memfd` (`execveat(AT_EMPTY_PATH)`) execution by
   default, because they present no path.
 - The loader pre-hashes allowlisted paths and maintains `(dev, ino, size,
@@ -199,7 +199,7 @@ disposition. Dispositions name the single owner:
 - **content**: no kernel-observable effect; the shell guard keeps it.
 - **hybrid**: the binary is denied by the exec owner and the argv case stays
   in content.
-- **session**: delivered by session configuration, not the scanner.
+- **session**: delivered by session configuration rather than the scanner.
 
 | Rule id | Prevents | Owner enforcement | Disposition |
 | --- | --- | --- | --- |
@@ -231,14 +231,14 @@ disposition. Dispositions name the single owner:
 | `report-compose-run` | compose run dependency reconcile (report-only) | report-only; observational, no enforcement | content |
 | `inline-shell` | nested `bash -c`/`sh -c` | exec cannot read the `-c` argument | content |
 | `uv-inline-interp` | `uv run <interpreter> -c` | argv-dependent | content |
-| `inline-code-channel` | heredoc/`eval`/`source <()` | shell grammar, not a syscall | content |
+| `inline-code-channel` | heredoc/`eval`/`source <()` | shell grammar rather than a syscall | content |
 | `interp-inline-code` | path-qualified interpreter/shell with `-c`/`-e`/stdin/heredoc | argv-dependent | content |
 
 ### 7.1 Session-layer items
 
 Environment sanitisation (SPEC-SHELL-GUARD section 8), the capability gate
 and untrusted-script memfd staging are **session** items, delivered by the
-session configuration, not by the scanner.
+session configuration rather than by the scanner.
 
 ### 7.2 Retirement rule
 
@@ -257,7 +257,7 @@ the textual rule stays enabled as defense in depth.
   the guarded shell or its real target (`dash`) must be covered, closing
   D-04.
 - Rules owned by the kernel lanes are retained as advisory until their
-  section 7.2 proof, then deleted from the policy file (a YAML edit, not a
+  section 7.2 proof, then deleted from the policy file (a YAML edit rather than a
   code change).
 
 ---

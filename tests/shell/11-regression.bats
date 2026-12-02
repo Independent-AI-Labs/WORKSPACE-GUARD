@@ -239,3 +239,183 @@ teardown() { guard_teardown; }
     block="$(awk '/HELD BY ANOTHER GUARD/{f=1} f&&/append_state_entry/{print;exit} f&&/^        if \[\[ "\$real_mode" == "700"/{exit}' "$f")"
     [ -z "$block" ]
 }
+
+# --- Regression 14: a redeploy restarts the provisioned agent ---
+
+@test "regression: agent provisioning restarts the unit instead of enable --now" {
+    # enable --now is a no-op on an already-active unit, so the installed helper
+    # is replaced while the old agent process keeps running. A root-owned agent
+    # then refuses every wsgit peer and agent-side fetch/push fails.
+    local f="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
+    if rg -qF 'enable --now "workspace-guard-ssh-agent@' "$f" 2>"$DEVNULL"; then
+        echo "agent unit still started with enable --now" >&2
+        return 1
+    fi
+    rg -qF 'systemctl enable "workspace-guard-ssh-agent@${name}.service"' "$f" 2>"$DEVNULL"
+    rg -qF 'systemctl restart "workspace-guard-ssh-agent@${name}.service"' "$f" 2>"$DEVNULL"
+}
+
+# --- Regression 15: the Git identity can exec the guard for subcommands ---
+
+@test "regression: /usr/bin/git grants wsgit execute for nested subcommands" {
+    # Real Git runs as wsgit and execs git-pack-objects, git-rev-list and
+    # git-maintenance through /usr/lib/git-core, which resolves back to the
+    # guard. The fleet-login list excludes wsgit (nologin), so without an
+    # explicit grant every subcommand dies with EACCES and fetch/push cannot
+    # finish. other::--- must still hold so no arbitrary uid can execute it.
+    local f="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
+    rg -qF 'spec+="u:${GUARD_WSGIT_USER}:--x,"' "$f" 2>"$DEVNULL"
+    rg -qF 'g::--x,m::--x,o::---' "$f" 2>"$DEVNULL"
+    # The drift check must detect the missing grant, not just world-execute.
+    rg -qF 'does not grant $GUARD_WSGIT_USER execute' "$f" 2>"$DEVNULL"
+}
+
+# --- Regression 16: the exec path holds a capless client, not the guard ---
+
+@test "regression: git exec path is the capless client instead of a guard symlink" {
+    # The confined Git identity has an empty bounding set, so execve of the
+    # capability-bearing guard fails with EPERM (capability-dumb safety check).
+    # A symlink back to /usr/bin/git therefore cannot work at any permission.
+    local f="$GUARD_ROOT/scripts/lib/guard-host-exec.sh"
+    if rg -qF 'ln -sfn /usr/bin/git "$core"' "$f" 2>"$DEVNULL"; then
+        echo "exec path still symlinked to the capability-bearing guard" >&2
+        return 1
+    fi
+    rg -qF 'guard_install_exec_client || return 1' "$f" 2>"$DEVNULL"
+    local w="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
+    rg -qF 'target/release/workspace-exec-client' "$w" 2>"$DEVNULL"
+    rg -qF 'exec client must carry no file capability' "$w" 2>"$DEVNULL"
+    # The drift check must reject a symlink, not require one.
+    local d="$GUARD_ROOT/scripts/lib/guard-drift.sh"
+    rg -qF 'is not the capless exec client regular file' "$d" 2>"$DEVNULL"
+}
+
+# --- Regression 17: the audit sink is kernel append-only ---
+
+@test "regression: audit sink provisioning seals every uid append-only" {
+    # The broker approves executions the user never typed, so the log is the
+    # primary evidence. Without FS_APPEND_FL a privileged process can truncate
+    # it. The guard lacks CAP_LINUX_IMMUTABLE, so only the installer sets it.
+    local f="$GUARD_ROOT/scripts/lib/guard-install-audit.sh"
+    rg -qF 'chattr +a "$target"' "$f" 2>"$DEVNULL"
+    rg -qF 'chattr +a "$GUARD_AUDIT_SINK_DIR"' "$f" 2>"$DEVNULL"
+    # wsgit is a nologin uid the fleet enumeration excludes; its sink must still
+    # pre-exist, because open_locked fails closed on a file without the flag.
+    rg -qF 'wsgit_uid="$(id -u "$GUARD_WSGIT_USER")"' "$f" 2>"$DEVNULL"
+    local s="$GUARD_ROOT/git-guard/src/audit_sink.rs"
+    rg -qF 'audit sink file is not append-only' "$s" 2>"$DEVNULL"
+    rg -qF 'FS_APPEND_FL' "$s" 2>"$DEVNULL"
+    # The drift checker must report a missing flag on the directory and on every
+    # per-uid git sink, not only on the sealed binaries.
+    local d="$GUARD_ROOT/scripts/lib/guard-drift.sh"
+    rg -qF 'append-only flag not set on $_sink' "$d" 2>"$DEVNULL"
+    rg -qF "git-*.log" "$d" 2>"$DEVNULL"
+}
+
+# --- Regression 18: every brokered exec is recorded before real Git runs ---
+
+@test "regression: brokered execs are audited fail-closed on allow and deny" {
+    local e="$GUARD_ROOT/git-guard/src/exec.rs"
+    rg -qF 'crate::execbroker::audit_allow' "$e" 2>"$DEVNULL"
+    local b="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
+    rg -qF 'crate::log::audit_exec(&fields, true, client)' "$b" 2>"$DEVNULL"
+    rg -qF 'crate::log::audit_exec(&fields, false, req.client)' "$b" 2>"$DEVNULL"
+    # A sink failure must abort the exec, not merely warn.
+    rg -qF 'GuardUnavailable(format!("exec allow audit: {e}"))' "$b" 2>"$DEVNULL"
+    local l="$GUARD_ROOT/git-guard/src/log.rs"
+    rg -qF 'event={}' "$l" 2>"$DEVNULL"
+    rg -qF 'channel=exec' "$l" 2>"$DEVNULL"
+}
+
+# --- Regression 19: descriptors are passed, never captured ---
+
+@test "regression: exec broker passes 0/1/2 with SCM_RIGHTS" {
+    # Git wires send-pack's pack output straight to the transport descriptor and
+    # reads index-pack's stdout while it runs. A capture-and-return channel
+    # cannot carry a pack, so the three descriptors must cross the socket.
+    local b="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
+    rg -qF 'ControlMessageOwned::ScmRights' "$b" 2>"$DEVNULL"
+    rg -qF 'dup2(raw, target as i32)' "$b" 2>"$DEVNULL"
+    rg -qF 'expected 3 descriptors' "$b" 2>"$DEVNULL"
+    local c="$GUARD_ROOT/src/exec_client/main.rs"
+    rg -qF 'ControlMessage::ScmRights(&fds)' "$c" 2>"$DEVNULL"
+    rg -qF 'send_request(sock.as_raw_fd(), head.as_bytes(), [0, 1, 2])' "$c" 2>"$DEVNULL"
+    # No channel means Git aborts; there is no unguarded alternate path.
+    rg -qF 'const REFUSED: u8 = 126' "$c" 2>"$DEVNULL"
+}
+
+# --- Regression 20: mutable git state is root-owned with a wsgit ACL grant ---
+
+@test "regression: mutable git state is root-owned and grants wsgit by ACL" {
+    # .git is sticky AND group-writable (the group bits are the ACL mask). With
+    # fs.protected_regular=2 the kernel refuses O_CREAT on an existing file whose
+    # owner differs from both the directory owner and the caller. A wsgit-owned
+    # COMMIT_EDITMSG therefore made every root commit fail with EACCES.
+    local o="$GUARD_ROOT/git-guard/src/gitown/mod.rs"
+    rg -qF 'fn own_mutable_tree' "$o" 2>"$DEVNULL"
+    rg -qF 'crate::linux_ffi::lchown(path, 0, 0)' "$o" 2>"$DEVNULL"
+    rg -qF 'gitacl::mutable_dir_entries(wsgit)' "$o" 2>"$DEVNULL"
+    rg -qF 'gitacl::mutable_file_entries(wsgit)' "$o" 2>"$DEVNULL"
+    # The check must verify the grant, not just the owner: root ownership without
+    # the ACL locks the Git identity out and would still report healthy.
+    rg -qF 'mutable ACL does not grant wsgit the required access' "$o" 2>"$DEVNULL"
+    rg -qF 'expected root:root' "$o" 2>"$DEVNULL"
+    local a="$GUARD_ROOT/git-guard/src/gitacl.rs"
+    rg -qF 'pub fn mutable_file_entries' "$a" 2>"$DEVNULL"
+    rg -qF 'pub fn mutable_dir_entries' "$a" 2>"$DEVNULL"
+    # The fix must not weaken an existing control to make a root write pass:
+    # the sticky bit stays, and no code touches the sysctl path.
+    rg -qF 'pub const GIT_DIR_MODE: u32 = 0o1775' "$o" 2>"$DEVNULL"
+    run rg -n '/proc/sys/fs/protected' "$GUARD_ROOT/git-guard/src" "$GUARD_ROOT/scripts"
+    assert_failure
+}
+
+# --- Regression 21: the kernel rule itself, proven live as root ---
+
+@test "regression: sticky group-writable dir refuses O_CREAT on a foreign-owned file" {
+    # The harness stubs `id` (always uid 0) and `chown` (no-op) for the install
+    # suites. This probe must use the real binaries by absolute path, or it
+    # would assert against a fixture that was never actually created.
+    local real_id=/usr/bin/id
+    local real_chown=/usr/bin/chown
+    if [[ "$("$real_id" -u)" -ne 0 ]]; then
+        skip "root required to reproduce the sticky-directory O_CREAT rule"
+    fi
+    local other_uid
+    if ! other_uid="$("$real_id" -u nobody 2>"$TEST_TMPDIR/id.err")"; then
+        skip "no second uid available to own the fixture file"
+    fi
+    local pr
+    pr="$(cat /proc/sys/fs/protected_regular)"
+    local d="$TEST_TMPDIR/sticky"
+    mkdir -p "$d"
+    chmod 1775 "$d"
+    local f="$d/COMMIT_EDITMSG"
+    printf 'message\n' > "$f"
+    chmod 0664 "$f"
+    "$real_chown" "$other_uid:$other_uid" "$f"
+    # Prove the fixture is real before asserting on the kernel's behaviour.
+    [[ "$(stat -c '%u' "$f")" == "$other_uid" ]]
+    [[ "$(stat -c '%a' "$d")" == "1775" ]]
+
+    # utimensat carries no O_CREAT, so it succeeds even when O_CREAT is refused.
+    # This is why `touch` misdiagnosed the original failure as a non-issue.
+    run touch "$f"
+    assert_success
+
+    # A shell truncating redirect is exactly git's open: O_WRONLY|O_CREAT|O_TRUNC.
+    # cp is not used: its dest open flags vary by coreutils version and option.
+    _trunc() { : > "$1"; }
+    run _trunc "$f"
+    if [[ "$pr" -ge 2 ]]; then
+        assert_failure
+        assert_output --partial "Permission denied"
+    else
+        assert_success
+    fi
+
+    # Equal file and directory owners exempt the check for every caller.
+    "$real_chown" 0:0 "$f"
+    run _trunc "$f"
+    assert_success
+}

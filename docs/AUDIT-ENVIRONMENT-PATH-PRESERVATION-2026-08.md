@@ -178,8 +178,8 @@ guard-owned executables. These are separate concerns:
 
 The audit does not authorize restoring known dynamic-loader injection values
 inside a capability-sensitive guard without classification. Those variables
-must be handled explicitly and tested. The required default is preservation,
-not an undocumented allowlist.
+must be handled explicitly and tested. The required default is preservation
+rather than an undocumented allowlist.
 
 ## Required Invariants
 

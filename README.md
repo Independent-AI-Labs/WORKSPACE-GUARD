@@ -160,8 +160,8 @@ Invariants enforced by the current code:
   honored exemption is audited as `event=exempt`.
 - Workspace detection fails closed: incomplete workspace markers or a
   workspace clone outside the workspace tree block enforcement bypass.
-- CI deployment integrity at `/opt/workspace-ci` is verified by content, not
-  just ownership (`git-guard/src/ci_integrity.rs`).
+- CI deployment integrity at `/opt/workspace-ci` is verified by content as well
+  as ownership (`git-guard/src/ci_integrity.rs`).
 - Provisioned SSH key material is kept off agent-readable disk and offered
   through the guard-managed ssh wrapper (`config/git_ssh_allowlist.yaml`).
 

@@ -22,7 +22,7 @@ hosted at
 Claude models and the Claude Code agent tool are NOT APPROVED as
 development tooling for the WORKSPACE federated system: no WORKSPACE
 code may be written, reviewed, modified, or committed with them. This
-is a final position on tooling, not a temporary suspension. Transport
+is a final position on tooling rather than a temporary suspension. Transport
 components that merely proxy requests to Anthropic services are not
 development tooling and are outside this statement's scope.
 
@@ -59,7 +59,7 @@ development tooling and are outside this statement's scope.
    services sits in the restricted category of that clause. A license
    that presumes against the project's own existence cannot govern its
    development. (Proxying requests to Anthropic is ordinary customer
-   use, not development; see Consequences.)
+   use rather than development; see Consequences.)
 
 4. **Watermarking.** Since 2026-08-02 Claude output carries a
    SynthID-Text style watermark applied globally, with no opt-out, and
@@ -77,8 +77,8 @@ development tooling and are outside this statement's scope.
 - Claude models, Claude Code, and Anthropic-dependent coding assistants
   must not be used to write, review, modify, or commit WORKSPACE code,
   and must not be wired into WORKSPACE engineering pipelines.
-- Read-only, sanitized git queries by interactive tools are transport,
-  not integration, and remain outside the prohibition above.
+- Read-only, sanitized git queries by interactive tools are transport
+  rather than integration, and remain outside the prohibition above.
 - This statement is revisited only if Anthropic publishes terms that
    remove the competing-products restriction, grants real inspection
    rights, and offers watermark opt-out. Until all three exist, the

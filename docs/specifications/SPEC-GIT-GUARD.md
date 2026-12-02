@@ -74,7 +74,7 @@ It does NOT re-implement git logic. It does NOT re-implement WORKSPACE-CI contra
 
 ### Key Design Principle
 
-> **Deny-list, not allow-list.** The guard blocks known-dangerous operations and passes everything else through. An allow-list would require knowing every git subcommand and flag combination: impossible to maintain. The deny-list covers the operations that actually cause data loss or security breaches.
+> **Deny-list rather than allow-list.** The guard blocks known-dangerous operations and passes everything else through. An allow-list would require knowing every git subcommand and flag combination: impossible to maintain. The deny-list covers the operations that actually cause data loss or security breaches.
 
 ---
 
@@ -84,7 +84,7 @@ It does NOT re-implement git logic. It does NOT re-implement WORKSPACE-CI contra
 
 The host-exec binary is installed at `/usr/bin/git` with owner `root:root`,
 mode `0755`, and file capabilities
-`cap_setpcap,cap_chown,cap_dac_override,cap_fowner=ep`. It is not SUID-root.
+`cap_setpcap,cap_chown,cap_dac_override,cap_fowner=ep`. It carries no SUID-root bit.
 The process keeps the invoking user's real and effective UID.
 
 The real Git binary is at `/usr/bin/git.original` with owner `root:root` and
@@ -98,7 +98,7 @@ host uses exactly one deployment class.
 
 ### 2.2 Privileged Execution Detection
 
-Capability mode treats kernel capability sets, not UID differences or
+Capability mode treats kernel capability sets rather than UID differences or
 `AT_SECURE`, as the privilege authority:
 
 - `host-exec` requires all four approved capabilities in Effective and
@@ -110,7 +110,7 @@ Capability mode treats kernel capability sets, not UID differences or
 
 Checking every capability prevents an unprivileged copy of the guard from
 running and prevents a partially provisioned installation from proceeding.
-`AT_SECURE` may inform behavior that depends on secure execution, but it is not
+`AT_SECURE` may inform behavior that depends on secure execution, but it never serves as
 the capability-mode privilege check.
 
 Root-only builds do not use process capabilities. They require effective UID 0
@@ -158,7 +158,7 @@ construction as fallible for internally constructed/test inputs. Every raw
 conversion failure exits 2; no placeholder, truncation, lossy conversion, or
 argument omission is permitted.
 
-Exit 2 is a typed invocation-validation class, not a generic fail-closed status.
+Exit 2 is a typed invocation-validation class rather than a generic fail-closed status.
 It also covers a missing operand for a recognized value-taking global option
 when subcommand discovery cannot continue and an unknown leading option whose
 unknown arity makes the subcommand indeterminate. Empty or uninspectable
@@ -239,7 +239,7 @@ data even when they begin with `-`. Stop option interpretation at the applicable
 | `git` (no args)                       | Pass through to real git                                                   |
 | `git --`                              | Pass through (no subcommand, separator only)                               |
 | `git -- --hard`                       | Guard passes through; real Git rejects the separator before a subcommand   |
-| `git log -- --hard`                   | `--hard` is a pathspec after the subcommand separator, not a flag           |
+| `git log -- --hard`                   | `--hard` is a pathspec after the subcommand separator rather than a flag           |
 | `git -c` (no value)                   | Pass through: git will error on missing value                              |
 | `git -C repo status`                  | Consume `repo` as directory; identify `status` as subcommand                |
 | `git -Crepo reset`                    | Consume attached directory; identify and block `reset`                     |
@@ -387,7 +387,7 @@ No-subcommand and terminal-query invocations are capless.
 Git uses `--` to separate options from pathspecs. For example:
 
 ```
-git checkout -- myfile.txt    # checkout the file "myfile.txt", not a branch
+git checkout -- myfile.txt    # checkout the file "myfile.txt" rather than a branch
 git log -- git-guard/src/main.rs   # show log for this file only
 ```
 
@@ -396,7 +396,7 @@ stops option interpretation there. Everything after it is treated as data,
 never as a Git flag. The original argv remains unchanged. For example:
 
 ```
-git log -- --hard   # "--hard" names a path; it is not the reset option
+git log -- --hard   # "--hard" names a path; the reset option is absent here
 ```
 
 The separator does not weaken subcommand policy: `git reset -- file` remains a
@@ -472,7 +472,7 @@ with the same machinery as the REQ-GGUARD-064 pull rebase: the guard reads
 is the sealed real Git running `merge`, `rebase`, `am`, or `pull`, and the
 child's own verb is `create` or `apply`. No environment variable is consulted,
 so a caller cannot forge it, and a caller-issued `git stash`, whose parent is
-a shell, not a running porcelain, stays denied.
+a shell rather than a running porcelain stays denied.
 
 `branch` policy derives operations from branch's own option grammar. Any actual
 force option blocks, whether standalone or combined with delete, move, or copy.
@@ -653,7 +653,7 @@ is defense in depth; shell-layer output-suppression rules remain independent.
 
 `PolicyDenied { reason, hint }` is the sole guard outcome that maps to exit 1.
 It covers every static or contextual command/config/environment/repository
-policy denial without a more specific contract class, not merely operations
+policy denial without a more specific contract class rather than merely operations
 described as destructive. The central denial dispatcher emits one complete
 stderr/distinct-tty report and attempts one canonical root-owned
 `event=block|exit=1` audit append before exiting. Reporting/audit failure is
@@ -709,7 +709,7 @@ most once with its value bytes unchanged, admits root-only names only when
 effective UID is zero, and admits a reserved config-value carrier only when the
 validated argv references it. It then inserts fixed guard-owned values after
 discarding every caller version, including complete config-injection and SSH
-wrapper families. `AT_SECURE` indicates secure execution, not operator
+wrapper families. `AT_SECURE` indicates secure execution rather than operator
 authorization.
 
 Build-time checks reject non-ASCII or invalid names, duplicates, category
@@ -812,7 +812,7 @@ exactly one final chunk has `final=1`, and concatenating decoded `data` fields
 reproduces the exact stderr bytes. Empty helper stderr emits no chunks. `data` uses §7.1's canonical
 uppercase `%HH` encoding. Successful helper stdout remains an internal typed
 protocol and is never emitted. Failed or malformed protocol stdout is preserved
-as encoded failure evidence, not copied raw to stdout. Spawn errors, reader
+as encoded failure evidence rather than copied raw to stdout. Spawn errors, reader
 failures, signals, timeouts, malformed results, and non-zero statuses retain
 distinct typed diagnostics and are never converted to empty output or a silent
 substitute.
@@ -1062,8 +1062,8 @@ The operator may exempt an in-scope repository from the CI quality contract.
 The only authority for this is the root-owned registry
 `/etc/workspace-guard/exempt-projects.yaml` (REQ-GGUARD-179). It is accepted
 only as a no-follow regular file `root:root` exact mode `0644` with the
-filesystem immutable flag, under a root-owned, not group/other-writable parent
-chain ending at `/`. It carries an `exemptions` list whose entries each hold a
+filesystem immutable flag, under a root-owned parent chain with group and other
+write denied, ending at `/`. It carries an `exemptions` list whose entries each hold a
 canonical absolute `path`, a non-empty `reason`, and an `added_by`. The guard
 reads only the `path` scalars with a bounded, byte-oriented line scan and adds
 no runtime YAML parser to the privileged closure (REQ-GGUARD-122).
@@ -1163,7 +1163,7 @@ Each denial builds one complete encoded record, locks the file, appends the
 record without interleaving, syncs, checks every result, and closes. A missing
 per-UID file may be created only inside the verified root-owned directory and is
 immediately secured before any record is accepted. Audit failure never changes
-the denial but is reported through stderr and a distinct tty; it is not silent.
+the denial but is reported through stderr and a distinct tty; it is never silent.
 Exit-1 policy blocks and exit-4 contract failures use this same sink.
 Runtime warnings never open or append this sink. `sanitize` events (§7.1) are
 not runtime warnings and use this sink under the same locked append
@@ -1345,7 +1345,7 @@ Per guarded repo: `chown root:root config/ config/*.yaml`,
 flag), keep `+i` on `.git/hooks/*` + registries. Delivered as a
 `/tmp` operator script; never a committed target (AGENTS.md).
 
-The exempt-project registry is provisioned once per host, not per repo:
+The exempt-project registry is provisioned once per host rather than per repo:
 `make deploy-guard` creates `/etc/workspace-guard/` and the empty
 immutable `/etc/workspace-guard/exempt-projects.yaml` under REQ-GGUARD-182 and
 preserves an existing registry byte-for-byte.

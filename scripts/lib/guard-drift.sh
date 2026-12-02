@@ -394,8 +394,22 @@ guard_install_drift_reasons() {
 
         local _git_core=/usr/lib/git-core/git
         if [[ -e "$_git_core" ]]; then
-            if [[ ! -L "$_git_core" || "$(readlink "$_git_core")" != "/usr/bin/git" ]]; then
-                reasons+=("/usr/lib/git-core/git is not the guard symlink to /usr/bin/git")
+            # REQ-GGUARD-220: the exec path holds the capless client, not the
+            # capability-bearing guard. A symlink back to /usr/bin/git would be
+            # refused by the kernel from the confined domain (EPERM).
+            if [[ -L "$_git_core" || ! -f "$_git_core" ]]; then
+                reasons+=("/usr/lib/git-core/git is not the capless exec client regular file")
+            else
+                local _core_mode _core_owner _core_caps
+                _core_mode="$(_guard_capture stat -c '%a' "$_git_core")"
+                _core_owner="$(_guard_capture stat -c '%U:%G' "$_git_core")"
+                if [[ "$_core_mode" != "755" || "$_core_owner" != "root:root" ]]; then
+                    reasons+=("$_git_core wrong permissions (expected 0755 root:root, got ${_core_mode} ${_core_owner})")
+                fi
+                _core_caps="$(_guard_capture_line getcap "$_git_core")"
+                if [[ -n "$_core_caps" ]]; then
+                    reasons+=("$_git_core must carry no file capability (got: $_core_caps)")
+                fi
             fi
             if ! guard_git_core_divert_is_active; then
                 reasons+=("dpkg-divert for /usr/lib/git-core/git not active")
@@ -452,6 +466,23 @@ guard_install_drift_reasons() {
                 elif [ $_orc -ne 0 ]; then
                     printf 'guard probe: lsattr /usr/lib/workspace-guard/sealed/git failed (rc=%s)\n' "$_orc" >&2
                 fi
+            fi
+            # REQ-GGUARD-222 / SPEC-AUDIT 6.1: the git sink must be kernel
+            # append-only. The guard fails closed at open without the flag, so a
+            # missing flag is CRITICAL drift, not a convenience.
+            local _sink_dir=/var/lib/workspace-guard/audit
+            if [[ -d "$_sink_dir" ]]; then
+                local _sink _attrs_a _rc_a
+                while IFS= read -r _sink; do
+                    [[ -n "$_sink" ]] || continue
+                    _rc_a=0
+                    _attrs_a="$(lsattr -d "$_sink" 2>&1)" || _rc_a=$?
+                    if [ $_rc_a -ne 0 ]; then
+                        printf 'guard probe: lsattr %s failed (rc=%s)\n' "$_sink" "$_rc_a" >&2
+                    elif ! grep -q '^....a' <<<"$_attrs_a"; then
+                        reasons+=("append-only flag not set on $_sink")
+                    fi
+                done < <(find "$_sink_dir" -maxdepth 1 \( -type d -o -name 'git-*.log' \))
             fi
         fi
 

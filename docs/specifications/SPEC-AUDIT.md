@@ -182,7 +182,7 @@ any mismatch.
 | New file capability on a non-agent path | WARNING | Unexpected. |
 | Removed file capability | INFO | Operator or program removed it. |
 | sudoers file changed | WARNING | Policy change. |
-| `/etc/passwd` shadow hash changed | INFO (expected for password change) | Monitored by AIDE, not drift checker. |
+| `/etc/passwd` shadow hash changed | INFO (expected for password change) | Monitored by AIDE rather than drift checker. |
 
 ### 4.3 Output
 
@@ -245,7 +245,58 @@ This is optional: the program functions fully with local audit logs only.
 
 ---
 
-## 6. Known Residual Risks
+## 6. Append-only audit sink
+
+The guard's own decision log lives at `/var/lib/workspace-guard/audit`, one
+`<prefix>-<real-uid>.log` per uid. `git-guard/src/audit_sink.rs` verifies every
+ancestor is `root:root` and not group/other-writable, opens the file
+`O_APPEND|O_NOFOLLOW|O_CREAT` relative to a verified directory descriptor,
+requires `root:root 0600`, takes an exclusive flock and fsyncs before close. An
+agent can neither read nor write nor unlink it.
+
+That is agent-proof but not root-proof. Nothing sets `FS_APPEND_FL`, so a
+privileged process can truncate or rewrite existing records.
+
+### 6.1 Required control
+
+Because the exec-path broker (`SPEC-GIT-WSGIT` 7.2) approves Git subcommands the
+user never typed, the log becomes the primary evidence of what was approved. It
+shall be kernel append-only:
+
+- The installer sets `chattr +a` on each per-uid sink file and on the sink
+  directory. With `FS_APPEND_FL` the kernel permits only appends: no truncate,
+  no overwrite of existing bytes, no unlink or rename.
+- Sink files are pre-created by the installer for every provisioned uid, using
+  the same account enumeration `guard_fleet_login_accounts` uses, plus `wsgit`.
+- `open_locked` verifies the flag on an existing file and fails closed when it
+  is absent. A file appearing without the flag is drift rather than a convenience.
+- `guard_wsgit_drift_reasons` reports a missing flag CRITICAL, matching the
+  immutable-flag drift class in 4.2.
+
+### 6.2 Why the guard does not set the flag itself
+
+The guard's file capabilities are
+`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap`.
+`CAP_LINUX_IMMUTABLE` is absent, and shall not be added: it would also grant
+`+i` on arbitrary files, a far larger privilege than the sink needs. Only the
+installer, running as root, sets the flag.
+
+### 6.3 Detection of flag removal
+
+Clearing `+a` requires `CAP_LINUX_IMMUTABLE` and is itself an event. The auditd
+rules in 2.1 already watch `chattr` and `setcap`, so a removal is recorded
+independently of the log it would erase. `auditctl -e 2` (2.1) makes the rules
+immutable until reboot and is the operator's choice after verification.
+
+### 6.4 Rotation
+
+Rotation must preserve the append-only flag and must never rewrite history. A
+rotation that truncates is the attack the flag exists to stop. Rotation policy
+is not yet designed; it must be settled before brokered-exec volume arrives.
+
+---
+
+## 7. Known Residual Risks
 
 | Risk | Layer | Residual | Mitigation |
 |------|-------|----------|------------|
@@ -254,10 +305,12 @@ This is optional: the program functions fully with local audit logs only.
 | SGID binaries not contained | Drift checker | Monitored but not contained | Future extension. |
 | Kernel exploit below auditd | None | Out of scope | Kernel patching is operator responsibility. |
 | auditd rules modified | `auditctl -e 2` | Partial | Setting `-e 2` makes rules immutable until reboot. Disabled by default. |
+| Sink truncated by a privileged process | `FS_APPEND_FL` | Closed once 6.1 lands | Kernel permits appends only; flag removal is caught by 2.1. |
+| Brokered exec approved without evidence | `SPEC-GIT-WSGIT` 7.3 | Open until implemented | Fail-closed `exec-allow`/`exec-deny` records before real Git runs. |
 
 ---
 
-## 7. References
+## 8. References
 
 1. [references/cis-dil-benchmark-suid-rb.html](../references/cis-dil-benchmark-suid-rb.html): CIS DIL 6.1.13/6.1.14 SUID review control
 2. [RESEARCH-SYSTEM-BINARIES](../RESEARCH-SYSTEM-BINARIES.md) section 5: defense-in-depth map

@@ -66,7 +66,8 @@ guard_fleet_login_accounts() {
 
 # File capabilities are granted to any executor, so a world-executable guard
 # lets every local uid reach the Git identity. Execute is restricted to the
-# fleet login users; read and write stay root-only (REQ-GGUARD-211, S9).
+# fleet login users plus the Git identity itself; read and write stay root-only
+# (REQ-GGUARD-211, S9).
 guard_restrict_guard_exec() {
     local target=/usr/bin/git spec="" name entry
     if [[ ! -f "$target" ]]; then
@@ -82,11 +83,19 @@ guard_restrict_guard_exec() {
         log_error "no fleet login user resolved; cannot restrict guard execute access"
         return 1
     fi
+    # Real Git runs as the Git identity and execs its subcommands through
+    # /usr/lib/git-core, whose entries resolve back to this guard. Without
+    # execute for that identity every subcommand dies with EACCES (pack-objects,
+    # rev-list, maintenance), so fetch and push cannot complete. The nested
+    # invocation is the designed path (REQ-GGUARD-187/194): it enforces policy
+    # and execs Git, and its empty bounding set means the file capabilities grant
+    # it nothing. This is not a fleet login account and reaches no shell.
+    spec+="u:${GUARD_WSGIT_USER}:--x,"
     if ! setfacl -m "${spec}g::--x,m::--x,o::---" "$target"; then
         log_error "setfacl on $target failed"
         return 1
     fi
-    log_info "Guard execute access restricted to fleet login users"
+    log_info "Guard execute access restricted to fleet login users and $GUARD_WSGIT_USER"
 }
 
 # The capless hook client. Real Git runs confined with an empty capability
@@ -112,6 +121,33 @@ guard_install_hook_client() {
         return 1
     fi
     log_info "Capless hook client installed at $dst"
+}
+
+# The capless Git exec-path client (REQ-GGUARD-220). Installed as
+# /usr/lib/git-core/git, which every git-* helper symlink resolves to. The
+# confined Git identity cannot exec the capability-bearing guard, so this
+# client forwards to the caller-domain parent, which runs the full engine.
+# It must carry no file capability, or the kernel would refuse it too.
+guard_install_exec_client() {
+    local src dst caps
+    src="${WORKSPACE_GUARD_ROOT:?}/target/release/workspace-exec-client"
+    dst="$GUARD_GIT_CORE_PATH"
+    if [[ ! -f "$src" ]]; then
+        log_error "exec client not built: $src"
+        return 1
+    fi
+    rm -f "$dst"
+    install -m 0755 -o root -g root "$src" "$dst"
+    caps="$(_guard_capture_line getcap "$dst")"
+    if [[ -n "$caps" ]]; then
+        log_error "exec client must carry no file capability: $dst ($caps)"
+        return 1
+    fi
+    if [[ ! -f "$dst" || -L "$dst" ]]; then
+        log_error "exec client is not a regular file: $dst"
+        return 1
+    fi
+    log_info "Capless exec client installed at $dst"
 }
 
 # The sealed tree stays root-only. The Git identity gets execute-only access
@@ -186,7 +222,13 @@ UNIT
         if [[ -f "$user_dir/id_ed25519.pub" ]]; then
             chmod 0644 "$user_dir/id_ed25519.pub"
         fi
-        if ! systemctl enable --now "workspace-guard-ssh-agent@${name}.service"; then
+        if ! systemctl enable "workspace-guard-ssh-agent@${name}.service"; then
+            log_error "cannot enable provisioned agent for $name"
+            return 1
+        fi
+        # enable --now leaves an already-active unit running the previous helper,
+        # so a redeploy would keep the stale agent process. Restart unconditionally.
+        if ! systemctl restart "workspace-guard-ssh-agent@${name}.service"; then
             log_error "cannot start provisioned agent for $name"
             return 1
         fi
@@ -341,6 +383,9 @@ guard_wsgit_drift_reasons() {
         acl="$(getfacl -p -c /usr/bin/git 2>&1)"
         if [[ "$acl" != *"other::---"* ]]; then
             reasons+=("/usr/bin/git is world-executable; any local uid can reach $GUARD_WSGIT_USER")
+        fi
+        if [[ "$acl" != *"user:$GUARD_WSGIT_USER:--x"* ]]; then
+            reasons+=("/usr/bin/git does not grant $GUARD_WSGIT_USER execute; Git subcommands fail with EACCES")
         fi
         local key_root key
         key_root="$(guard_state_dir)/ssh-keys"

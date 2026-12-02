@@ -16,7 +16,7 @@ agent's confined session. The posture is always on, enforced in the kernel,
 and fail-closed.
 
 The existing [SPEC-SHELL-GUARD](../specifications/SPEC-SHELL-GUARD.md) is a
-userspace raw-text scanner on `/bin/bash`. It is a content policy, not an
+userspace raw-text scanner on `/bin/bash`. It is a content policy rather than an
 execution authority: any non-bash parent can `execve` an arbitrary binary,
 and `/bin/sh` resolves to unwrapped `dash`
 ([AUDIT-RESIDUAL-COVERAGE](../AUDIT-RESIDUAL-COVERAGE-2026-09.md) D-04). This
@@ -38,7 +38,7 @@ rule-by-rule treatment of the existing shell-guard policy is normative in
   confined agent session; only executables present in the allowlist may run.
 - **REQ-EXEC-101**: The posture shall be always on and shall operate
   independently of any per-workload sandbox launch.
-- **REQ-EXEC-102**: The enforcement authority shall be the Linux kernel, not a
+- **REQ-EXEC-102**: The enforcement authority shall be the Linux kernel rather than a
   userspace wrapper around a shell.
 - **REQ-EXEC-103**: The posture shall be fail-closed: the agent session shall
   refuse to start unless every lane owner is verified active. There shall be
@@ -56,8 +56,8 @@ rule-by-rule treatment of the existing shell-guard policy is normative in
 - **REQ-EXEC-110**: The exec owner shall be a `BPF_PROG_TYPE_LSM` program
   attached to `bprm_check_security`, mediating every `execve`/`execveat`.
 - **REQ-EXEC-111**: The program shall allow only executables whose identity
-  matches an allowlist entry; a decision shall require a content-hash match,
-  not a path match alone.
+  matches an allowlist entry; a decision shall require a content-hash match
+  rather than a path match alone.
 - **REQ-EXEC-112**: The program shall deny anonymous and `memfd`
   (`execveat(AT_EMPTY_PATH)`) execution by default.
 - **REQ-EXEC-113**: The loader (`workspace-exec-policyd`) shall run at boot

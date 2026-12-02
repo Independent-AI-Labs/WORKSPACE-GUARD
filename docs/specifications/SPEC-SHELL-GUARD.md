@@ -96,7 +96,7 @@ The threat, in order of severity:
 3. Agent-side mitigations (`permission.bash` deny patterns,
    `tool.execute.before` plugin hooks) live in user-writable config
    (`opencode.json`, `.opencode/plugins/`), so the same agent can
-   edit them away. They are a complementary layer, not a control.
+   edit them away. They are a complementary layer rather than a control.
 
 **Mitigation**: `/bin/bash` is a compiled root-owned guard. The real
 shell at `/usr/lib/workspace-guard/sealed/bash` is mode 0700 root:root: a
@@ -139,7 +139,7 @@ cannot read the sealed shell and fails closed.
 Before `execve()`, the guard verifies the sealed real shell at
 `/usr/lib/workspace-guard/sealed/bash`:
 
-1. `lstat()`: must exist and be a regular file (`S_IFREG`), not a
+1. `lstat()`: must exist and be a regular file (`S_IFREG`) rather than a
    symlink.
 2. Owner UID must be 0.
 3. Mode bits must be exactly `0700`.
@@ -157,7 +157,7 @@ The guard classifies argv (after its own argv[0]) into three forms:
 | ----------------- | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | Command string    | `bash -c STR [name [args...]]`, `bash -xc STR` | Scan STR against the pattern table (§5); full policy, no exemption                                          |
 | Script file       | `bash FILE [args...]`, `bash -- FILE`          | Open `O_NOFOLLOW`, `fstat`, classify trust tier (§4.1), scan content (§5); unreadable → warn + pass through |
-| Interactive/login | `bash`, `bash -l`, `bash -i`, argv[0] `-bash`  | Pass through unchanged (typed REPL input is unscanned; the guard wraps process spawn, not the line editor)  |
+| Interactive/login | `bash`, `bash -l`, `bash -i`, argv[0] `-bash`  | Pass through unchanged (typed REPL input is unscanned; the guard wraps process spawn rather than the line editor)  |
 
 ### 4.1 Script Trust Tiers (REQ-SHG-211)
 
@@ -172,7 +172,7 @@ A script file is **trusted tier** iff, at `open(O_NOFOLLOW)` +
 `fstat()` time:
 
 1. it is a regular file owned by UID 0,
-2. it is not group- or other-writable, and
+2. group and other write are denied, and
 3. either every parent directory component up to `/` is root-owned
    and not group/other-writable, or the parent chain is
    **immutable-anchored** (REQ-SHG-214): every component from the
@@ -474,12 +474,12 @@ arguments of other commands (`command -v python3`), and
 `uv run python path/to/script.py` is permitted only as an approved isolated
 script invocation. `uv run python -c`, `uv run python -`, heredoc/stdin
 payloads, and equivalent inline forms are blocked. `uv` is the sanctioned
-launcher, not an inline-code exemption. Interpreter rules apply in command
+launcher rather than an inline-code exemption. Interpreter rules apply in command
 text and untrusted script bodies; trusted-tier status does not authorize
 inline code.
 
 Path-qualified interpreter executables (`/opt/venv/python`,
-`/opt/venv/python3`) are invocations, not intermediate path components.
+`/opt/venv/python3`) are invocations rather than intermediate path components.
 The `interp-inline-code` rule (`scope: both`) blocks such an executable,
 and a bare interpreter that escaped `alt-interp` via leading
 `VAR=value` assignments, when it carries `-c`, `-e`, `--eval`/`--execute`/
@@ -898,7 +898,7 @@ immutable-flag reads use REQ-GGUARD-121's centralized reviewed wrapper, and
 
 - The execution authority is the kernel ([SPEC-EXEC-POLICY](SPEC-EXEC-POLICY.md)):
   this guard is the content-policy layer. A `kernel-authoritative` rule's
-  security property is held by the kernel hook, not by the text scan.
+  security property is held by the kernel hook rather than by the text scan.
 - A non-root agent CANNOT execute the real shell directly: it is
   0700 root:root and immutable.
 - A non-root agent CANNOT bypass the guard via env injection:
@@ -931,7 +931,7 @@ immutable-flag reads use REQ-GGUARD-121's centralized reviewed wrapper, and
   hashes and the `task_kill`/effect hooks deny the syscall
   ([SPEC-EXEC-POLICY](SPEC-EXEC-POLICY.md)). Until the authority is
   attached it is bounded by the binary lock (SPEC-BINARY-LOCK) and
-  auditd (SPEC-AUDIT), not by this guard.
+  auditd (SPEC-AUDIT) rather than by this guard.
 - **Dynamic eval**: `eval "$x"` where `$x` expands to a blocked
   command is not statically knowable. Static-literal eval IS scanned
   (REQ-SHG-305): the literal appears in the raw text. The effect of any
@@ -1000,7 +1000,7 @@ effects owner (AppArmor: mount, signal, socket family), **KC** kernel-code
 owner (Lockdown), **CA** capability owner (capability LSM + bounding set),
 **HY** hybrid (exec denies the binary; the text rule covers argv), **CP**
 content (no kernel-observable effect; stays here), **SL** session
-(environment/privilege, not a pattern).
+(environment/privilege rather than a pattern).
 
 | Rule id | Disposition | Owner enforcement / note |
 | --- | --- | --- |
@@ -1026,7 +1026,7 @@ content (no kernel-observable effect; stays here), **SL** session
 | `port-kill` | EX | exec deny by hash; shell guard blocks the direct port-kill command |
 | `inline-shell` | CP | `-c` arg not readable at `bprm_check` |
 | `uv-inline-interp` | CP | argv-dependent |
-| `inline-code-channel` | CP | shell grammar, not a syscall |
+| `inline-code-channel` | CP | shell grammar rather than a syscall |
 | environment sanitisation (§8) | SL | session layer |
 | `AT_SECURE` gate (§3.2) | SL | privilege model |
 | untrusted-script memfd staging (§9.1) | SL | session/wrapper |
@@ -1093,7 +1093,7 @@ The scanner is a separate copy of the guard binary (HG-13):
 - owner: root:root
 - mode: 0755
 - file capabilities: none; its own inode, never a hardlink of the guard
-- parent chain: root-owned, not group or other writable
+- parent chain: root-owned, with group and other write denied
 - sealed root: unchanged, root:root mode 0700; the scanner is not inside it
 
 A hardlink would share the guard inode and its `cap_dac_override=ep`, so an

@@ -14,7 +14,7 @@ or invoke host programs without passing through the shell guard scanner.
 
 The most important contradiction is that the repository explicitly permits
 `uv run python -c` in the shell policy matrix while also describing `uv` as
-the sanctioned Python launcher. `uv` is a launcher, not a justification for
+the sanctioned Python launcher. `uv` is a launcher rather than a justification for
 inline Python. The command remains an inline, unscanned interpreter channel.
 
 The second critical issue is the production substitute in
@@ -163,7 +163,7 @@ execute inline code outside the host guard.
 Required direction: block inline shell payloads in untrusted script bodies and
 command text unless the executable is proven to be the installed guard path.
 Treat container entrypoints as a separate explicitly sanctioned harness
-boundary, not as ordinary agent shell text.
+boundary rather than as ordinary agent shell text.
 
 ### SHG-006 High: Tool-mediated writes bypass all shell scanning
 
@@ -215,7 +215,7 @@ Evidence:
   `scripts/lib/binary-lock-yaml.sh`, `host-provision-parse.sh`,
   `sandbox-profile.sh`, and `decode-caps.sh`.
 - The policy treats Awk as a general-purpose interpreter only in command
-  position, not as a script-body execution class.
+  position rather than as a script-body execution class.
 
 Impact: the repository says higher-level interpreter use must be controlled by
 `uv run`, but the operational shell layer has no equivalent allowlist for Awk
@@ -226,7 +226,7 @@ general-purpose interpreters, pin them to absolute system paths, and prohibit
 dynamic program text in untrusted contexts. Remove Perl entirely unless it is
 converted to an approved isolated script.
 
-### SHG-009 High: Command policy is raw regex, not shell grammar
+### SHG-009 High: Command policy is raw regex rather than shell grammar
 
 Evidence:
 
@@ -324,7 +324,7 @@ operator docs, matrix, and tests together.
 shell guard reports a healthy posture.
 
 allowlist for commands, arguments, paths, write destinations, and interpreters.
-The shell guard should remain one defense, not the universal execution policy.
+The shell guard should remain one defense rather than the universal execution policy.
 
 
 |---|---|---|---|
@@ -363,7 +363,7 @@ The shell guard should remain one defense, not the universal execution policy.
 
 Even after the shell policy is tightened, a shell guard cannot enforce a
 universal “no unsanctioned system calls” rule. It observes shell invocation
-text, not arbitrary syscalls, direct process launches, container internals,
+text rather than arbitrary syscalls, direct process launches, container internals,
 editor/tool writes, or interpreter behavior. That requirement needs a
 separate execution broker and sandbox layer with syscall, process, filesystem,
 and network controls.

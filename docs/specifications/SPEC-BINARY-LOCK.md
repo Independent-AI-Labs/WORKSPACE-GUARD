@@ -12,12 +12,12 @@
 
 ### 1.1 One generic guard binary
 
-There is ONE compiled Rust guard binary, not one per contained binary. The
+There is ONE compiled Rust guard binary rather than one per contained binary. The
 same binary is installed at every contained path. At runtime the guard reads
 `basename(argv[0])` and uses that to look up its policy in a
 compile-time-baked table (`BINARY_POLICIES`). No runtime config file read:
 the security model matches git-guard (policy decisions are immutable after
-build, not readable or writable from the filesystem at runtime).
+build; the filesystem at runtime provides neither read nor write).
 
 ```
   User invokes: /usr/bin/sudoedit -s '\'  some_arg\
@@ -59,12 +59,12 @@ The guard itself is a thin wrapper: it looks up the policy for
 environment, and `execve()`s the real binary. It does NOT re-implement the
 binary's logic.
 
-### 1.2 Why one binary, not one per contained path
+### 1.2 Why one binary rather than one per contained path
 
 GTFOBins lists 320+ SUID-exploitable binaries. Hand-curating a per-binary
 lock surface per host fails the "full coverage, data-driven" objective: a
 new host with a different distro ships a different SUID set, and the catalog
-must already know how to handle each binary, not just the handful this host
+must already know how to handle each binary beyond just the handful this host
 happens to have today. So the policy table covers the entire GTFOBins
 universe at build time, and the install step selects the on-host subset. No
 recompile, no per-binary cargo feature, no `policy_<binary>.rs` source files.
@@ -171,11 +171,11 @@ scan does not discover them. They enter the lock through
 `BINARY_LOCK_EXTRA_PATHS="ssh=/usr/bin/ssh ssh-add=/usr/bin/ssh-add"` at sync
 time, which requires an explicit `name` rule in the catalog; a name without one
 is skipped with a warning. They are contained to back the wrapper's allowlist
-with an enforced control (REQ-GGUARD-218, SPEC-GIT-WSGIT S19), not because they
+with an enforced control (REQ-GGUARD-218, SPEC-GIT-WSGIT S19) rather than because they
 grant privilege.
 
 `/usr/bin/ssh-agent` is setgid `_ssh` and stays uncontained per 2.3. It is
-spawned by systemd as `wsgit` (REQ-GGUARD-217), not by a caller.
+spawned by systemd as `wsgit` (REQ-GGUARD-217) rather than by a caller.
 
 Rows for binaries NOT on this host still appear in
 `res/binary-lock.yaml` with `contained: false` -- they are part of the
@@ -187,7 +187,7 @@ without recompile.
 
 SGID binaries are discovered with `find / -xdev -perm -2000 -type f` and
 recorded in the baseline, but the contain-via-guard procedure is NOT applied
-to SGID binaries by default. SGID grants group privileges, not root. The
+to SGID binaries by default. SGID grants group privileges rather than root. The
 drift checker monitors SGID changes. SGID containment is a future extension
 (documented in [SPEC-AUDIT](SPEC-AUDIT.md) section 6, known residual risks).
 
@@ -348,7 +348,7 @@ binaries:
     env_sanitise: [...]
   - name: su
     path: /usr/bin/su
-    contained: false              # present on host, NOT yet installed
+    contained: false              # present on host, installation pending
     policy: deny-non-root
     ...
   - name: apt                     # not on host, part of full catalog
@@ -492,7 +492,7 @@ If any step fails, the procedure reverses all prior steps for that binary:
 rollback(path):
   if <path>.real exists:
     chattr -i <path>.real
-    if <path> is the guard (verify via basename check, not path):
+    if <path> is the guard (verify via basename check rather than path):
       rm <path>                       # remove the guard
     cp <path>.real <path>             # restore original from .real
     chown root:root <path>
@@ -626,7 +626,7 @@ prohibited and must use sanctioned secret-store paths.
 
 | Risk | Mitigation layer | Residual |
 |------|-----------------|----------|
-| Guard binary itself is replaced | `chattr +i` on guard? No: the guard is 0755, not immutable. | Partial: AIDE detects the change. |
+| Guard binary itself is replaced | `chattr +i` on guard? No: the guard is 0755 and lacks the immutable flag. | Partial: AIDE detects the change. |
 | `.real` binary page-cache corruption (Copy Fail) | seccomp block `AF_ALG` | Full: See SPEC-SANDBOX. |
 | New SUID binary added by apt upgrade | dpkg-divert + apt hook | Partial: hook warns but does not auto-contain. |
 | SGID binaries not contained | drift checker monitors | Documented: future extension. |

@@ -88,10 +88,15 @@ else
 fi
 
 if [[ -e /usr/lib/git-core/git ]]; then
-    if [[ -L /usr/lib/git-core/git && "$(readlink /usr/lib/git-core/git)" == "/usr/bin/git" ]]; then
-        ok "/usr/lib/git-core/git is the guard symlink"
+    if [[ -f /usr/lib/git-core/git && ! -L /usr/lib/git-core/git ]]; then
+        ok "/usr/lib/git-core/git is the capless exec client"
+        if [[ -z "$(getcap /usr/lib/git-core/git)" ]]; then
+            ok "/usr/lib/git-core/git carries no file capability"
+        else
+            bad "/usr/lib/git-core/git carries a file capability"
+        fi
     else
-        bad "/usr/lib/git-core/git is not the guard symlink to /usr/bin/git"
+        bad "/usr/lib/git-core/git is not the capless exec client regular file"
     fi
     if dpkg-divert --list /usr/lib/git-core/git | grep -q 'sealed/pkg/git-core/git$'; then
         ok "dpkg diversion active for /usr/lib/git-core/git"

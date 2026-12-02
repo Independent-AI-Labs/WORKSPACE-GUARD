@@ -129,7 +129,7 @@ When built with `root-only`, the guard:
 ## Security Recommendation
 
 Root-only mode is a **soft barrier**: it prevents accidental damage and
-raises the bar for adversarial agents, but it is NOT a security boundary.
+raises the bar for adversarial agents, but it provides no security boundary.
 For production environments with non-root users, always use capability mode.
 
 ## Authoritative E2E (capability mode)

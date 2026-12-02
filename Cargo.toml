@@ -32,9 +32,13 @@ path = "src/shell_guard/main.rs"
 name = "workspace-hook-client"
 path = "src/hook_client/main.rs"
 
+[[bin]]
+name = "workspace-exec-client"
+path = "src/exec_client/main.rs"
+
 [dependencies]
 libc = "0.2"
-nix = { version = "0.29", default-features = false, features = ["user", "process", "signal", "resource", "fs"] }
+nix = { version = "0.29", default-features = false, features = ["user", "process", "signal", "resource", "fs", "socket", "uio", "net"] }
 rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

@@ -73,7 +73,7 @@ The threat this defends against, taken from the CI incident:
 The in-repo `.git/config` lock cannot cover step 4 because the
 injection lives in `~/.gitconfig`, outside the repo. The `git config`
 command intercept cannot cover step 2 because the write is a direct
-file write, not a `git config` invocation.
+file write rather than a `git config` invocation.
 
 **Mitigation**: After `make install-home-lock` runs, the file
 `~/.gitconfig` is owned by `root:root` with mode 0644. The agent

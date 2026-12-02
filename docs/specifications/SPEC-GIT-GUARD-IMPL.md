@@ -24,7 +24,7 @@ loan referenced in this file are superseded by
 
 The threat-model rows that rely on "Permission denied (0700 root:root)" remain
 valid in substance (a non-`wsgit` uid still cannot execute real Git), but the
-mechanism is the ACL, not the mode word.
+mechanism is the ACL rather than the mode word.
 
 New modules: `wsgit.rs` (identity and the child transition), `gitacl.rs` (POSIX
 ACL xattrs), `gitown.rs` (the ownership split). `linux_ffi.rs` gains the no-follow
@@ -49,7 +49,7 @@ WORKSPACE-GUARD/
 │   │                        #   emit, engine, install, ops, query, schema,
 │   │                        #   shape, splice, target, unset (+ tests)
 │   └── git_ssh.rs           # bin root: git SSH transport wrapper
-└── git-guard/               # standalone privileged package; not a workspace member
+└── git-guard/               # standalone privileged package; outside the workspace member set
     ├── Cargo.toml
     ├── Cargo.lock
     ├── dependency-closure.json
@@ -346,7 +346,7 @@ denial.
 
 | Threat | Reason |
 |--------|--------|
-| User has root access | Root can remove file capabilities, reinstall git, remove diversion, etc. The guard protects against workspace users, not root. Root access is a security boundary violation and root actions are audited. |
+| User has root access | Root can remove file capabilities, reinstall git, remove diversion, etc. The guard protects against workspace users rather than root. Root access is a security boundary violation and root actions are audited. |
 | Kernel exploit | Out of scope. If the kernel is compromised, no user-space mechanism helps. |
 | Hardware-level attack | Out of scope. |
 
@@ -378,7 +378,7 @@ If the guard binary has a bug that allows arbitrary code execution with its four
 - The only privileged operation is `execve()` of a known-good binary
 
 The worst-case guard RCE receives `CAP_SETPCAP`, `CAP_CHOWN`,
-`CAP_DAC_OVERRIDE`, and `CAP_FOWNER`, not UID 0. This remains a severe local
+`CAP_DAC_OVERRIDE`, and `CAP_FOWNER` rather than UID 0. This remains a severe local
 privilege boundary failure, but its authority is bounded by the capability set.
 
 ---

@@ -27,8 +27,8 @@ confusion, empty-item injection, circular self-verification, silent
 value reclassification, escape interpretation, Makefile word
 splitting). The replacement:
 
-1. Is **generic**: it edits any guard-locked YAML policy file, not
-   just exemption lists. Quality gates, content filters, thresholds,
+1. Is **generic**: it edits any guard-locked YAML policy file
+   beyond exemption lists alone. Quality gates, content filters, thresholds,
    allowlists, and nested guard configs are all in scope.
 2. Is **Rust-native** (`workspace-yaml-edit`, `noyalib`): all
    semantic decisions come from a real YAML parser; line scanning is
@@ -45,7 +45,7 @@ splitting). The replacement:
 - **REQ-YE-001**: A single tool, the `workspace-yaml-edit` binary,
   shall be the only supported mechanism for scripted edits to
   guard-locked YAML policy files. It shall operate on any YAML file
-  path given to it (repo-agnostic), not on a hardcoded repo or
+  path given to it (repo-agnostic) rather than on a hardcoded repo or
   directory glob.
 
 - **REQ-YE-002**: The tool shall support these intents:
@@ -134,7 +134,7 @@ splitting). The replacement:
   - a symlink (canonical path must equal the given path),
   - a path containing a parent-directory (`..`) traversal component,
   - a file not owned by `root:root` for mutations (the tool exists to
-    edit guard-locked policy files, not user-owned YAML),
+    edit guard-locked policy files rather than user-owned YAML),
   - a symlink for reads as well (`list`/`get`/`validate`),
   - any mutation target whose canonical path is `/opt` or below `/opt`,
   - input it cannot parse (exit 1 with a diagnostic).
@@ -298,7 +298,7 @@ splitting). The replacement:
   ownership flip, timer, or state file) shall be performed as part of
   editing a YAML policy file. The `root:root` ownership lock applied
   by the guard is the only gating mechanism; chattr `+i` is preserved
-  per REQ-YE-800, not removed.
+  per REQ-YE-800 and retained.
 
 ---
 

@@ -20,7 +20,7 @@ rows of the design summary below are superseded:
 | Git → SSH transport | wrapper with file-cap `cap_dac_override` | wrapper with **no** file capability, euid `wsgit` |
 | Key access | wrapper reads root `0600` keys via `CAP_DAC_OVERRIDE` | wrapper **cannot** read key material at all |
 
-The second row is the consequence that must be designed for, not glossed over.
+The second row is the consequence that must be designed for rather than glossed over.
 The wrapper-spawned `ssh-agent` flow in section 5.2 loads the key with
 `ssh-add -` on stdin. That requires reading the root-owned `0600` key. An
 uncapped `wsgit` wrapper cannot do it.
@@ -43,7 +43,7 @@ below):
    passes `-o IdentityAgent=<provisioned sock>`, with `IdentityFile` naming the
    key pair so ssh reads the adjacent world-readable `.pub`.
 4. `UserKnownHostsFile` moves to the persistent `wsgit`-owned `0o700` directory
-   under `/var/lib/workspace-guard-wsgit`, not tmpfs `/run`.
+   under `/var/lib/workspace-guard-wsgit` rather than tmpfs `/run`.
 
 **Correction 2026-12-01.** Step 1 originally specified a **root-owned** agent.
 That is unimplementable with stock OpenSSH: `ssh-agent` checks the connecting
@@ -252,10 +252,10 @@ carries no argv, so the origin user travels in the guard-owned variable above.
   non-`wsgit` caller, keep the load-into-agent path for its own uid
 - `exec` `/usr/bin/ssh` with `-F /dev/null -o IdentitiesOnly=yes
   -o IdentityFile=<key pair> -o IdentityAgent=<sock>` plus the validated args.
-  `IdentityFile` names the pair, not the `.pub`: ssh reads the adjacent
+  `IdentityFile` names the pair rather than the `.pub`: ssh reads the adjacent
   world-readable public half and takes the private operation from the agent
 - Installed with **no** file capability. `/usr/bin/ssh` is contained under
-  `git-identity-only` so the allowlist is enforced, not merely asserted
+  `git-identity-only` so the allowlist is enforced rather than merely asserted
   (REQ-GGUARD-218)
 
 `core.sshCommand` remains blocked for non-root ([config/git_guard_config_keys.yaml](../../config/git_guard_config_keys.yaml)).
@@ -268,10 +268,10 @@ carries no argv, so the origin user travels in the guard-owned variable above.
   `-C`/`--reuse-message`, `-c`/`--reedit-message`, and `--date` (sudo-gated,
   REQ-GGUARD-056)
 - Set `GIT_SSH` / `GIT_SSH_COMMAND` / `GIT_AUTHOR_*` / `GIT_COMMITTER_*` /
-  `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` (removed before real Git, not merely
+  `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` (removed before real Git rather than merely
   warned about, REQ-GGUARD-070)
 - Run `ssh-keygen` (binary lock `deny-non-root`)
-- Create `~/.ssh/id_*` (`.ssh` directory root-owned `0755`, not user-writable)
+- Create `~/.ssh/id_*` (`.ssh` directory root-owned `0755`, with user write denied)
 
 ### 5.4 Nested guard invocations
 

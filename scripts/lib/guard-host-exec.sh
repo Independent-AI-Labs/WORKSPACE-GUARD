@@ -268,15 +268,15 @@ guard_verify_user_run_runuser() {
 }
 
 # Git prepends its exec path (/usr/lib/git-core) to PATH when running
-# hooks and child processes, so a hook's `git` resolves to
-# /usr/lib/git-core/git ahead of the guarded /usr/bin/git. Point that
-# path at the guard itself: relocate the real apt binary behind a
-# dpkg-divert (0700, root-only) and symlink the exec-path name to
-# /usr/bin/git. Every reachable git frontend is then guarded, and the
-# multi-call git-* helpers route through the guard's argv normalisation.
-# This replaces the prior inheritable-only setcap on the real binary,
-# which delivered capabilities but not the guard's safe.directory/env
-# hardening (observed: unsandboxed callers saw "dubious ownership").
+# hooks and child processes, and every git-* helper there is a symlink to
+# `git`. The confined Git identity has an empty capability bounding set, so
+# the kernel refuses execve of the capability-bearing guard from that domain
+# (capabilities(7), capability-dumb safety check). The exec path therefore
+# holds the CAPLESS exec client, which forwards argv and its actual 0/1/2 over
+# an inherited socket to the caller-domain guard parent; the parent runs the
+# full engine, including multi-call normalisation, and execs real Git. Every
+# reachable git frontend is still guarded, and no helper can bypass the
+# subcommand rules by being named directly (REQ-GGUARD-220, SPEC-GIT-WSGIT 7.2).
 install_guard_git_core_frontend() {
     local core="$GUARD_GIT_CORE_PATH" distrib="$GUARD_GIT_CORE_PKG"
     local setcap_path="/usr/sbin/setcap"
@@ -293,13 +293,8 @@ install_guard_git_core_frontend() {
     chown root:root "$distrib"
     chmod 0700 "$distrib"
     guard_strip_file_caps "$distrib" || return 1
-    ln -sfn /usr/bin/git "$core"
-    chown -h root:root "$core"
-    if [[ "$(readlink "$core")" != "/usr/bin/git" ]]; then
-        log_error "Failed to guard git exec path (expected symlink to /usr/bin/git): $core"
-        return 1
-    fi
-    log_info "Guarded git exec path: $core -> /usr/bin/git"
+    guard_install_exec_client || return 1
+    log_info "Guarded git exec path: $core is the capless exec client"
 }
 
 install_guard_host_exec() {

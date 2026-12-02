@@ -60,6 +60,31 @@ impl std::fmt::Display for GuardError {
     }
 }
 
+/// Deliver a guard result and never return. The single owner of the
+/// error-to-exit mapping, shared by `main` and by the exec broker's policy
+/// child so a brokered refusal lands in the same exit class as a typed one.
+pub(crate) fn terminate(result: Result<(), GuardError>, argv: &[std::ffi::OsString]) -> ! {
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(GuardError::Blocked { reason, hint }) => {
+            let cmd = argv
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::log::block(&reason, &hint, &cmd)
+        }
+        Err(GuardError::ContractFailed(msg)) => {
+            eprintln!("{}", msg);
+            std::process::exit(4);
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(e.exit_code());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::GuardError;

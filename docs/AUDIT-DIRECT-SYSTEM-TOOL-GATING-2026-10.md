@@ -82,11 +82,11 @@ the active command contract until that lane is armed.
   the launcher set, matching the existing `podman-command` behavior; they
   are a documented residual.
 - Read-only manager subcommands remain available by design. Tightening them
-  to operator-only is a policy choice, not a scanner limitation.
+  to operator-only is a policy choice rather than a scanner limitation.
 - Script bodies remain a permitted channel for these tools, consistent with
   `alt-interp` and `podman-command`. An agent-authored script can therefore
-  still reach them; closing that path is the exec lane's binary-hash deny,
-  not the shell scanner. The rule's job is to stop the direct inline command
+  still reach them; closing that path is the exec lane's binary-hash deny
+  rather than the shell scanner. The rule's job is to stop the direct inline command
   that caused this incident.
 
 ## Verification

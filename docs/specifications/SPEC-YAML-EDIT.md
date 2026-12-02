@@ -106,7 +106,7 @@ workspace-yaml-edit format   <file> [--dry-run]                   (ROOT)
 ```
 
 Flags: `--dry-run` (mutations, add-block, and format; print unified
-diff, no install, not root-gated), `--allow-no-match` (remove only; no-match
+diff, no install, no root gate), `--allow-no-match` (remove only; no-match
 exits 0 instead of 3), `--string` (set only; force string typing),
 `--create` (set only; insert an absent leaf key under an existing
 block-mapping parent, REQ-YE-205), and `--expected-sha256` (delete
@@ -120,7 +120,7 @@ sequence's dash items must sit strictly deeper than their parent key
 indent, section 4.1). A target with an indentless block sequence is
 refused with exit 2, one precise error per offending key (key name,
 line, both indents), and the instruction
-`run: workspace-yaml-edit format <file>`; no mutation, not even
+`run: workspace-yaml-edit format <file>`; no mutation, including
 `--dry-run`, proceeds on an unformatted target. Formatting is its own
 audited command (`format`), never a side effect of an edit.
 
@@ -222,7 +222,7 @@ elsewhere.
 |---|---|
 | 0 | ok |
 | 1 | transform, parse, or validation failure |
-| 2 | usage error, preflight failure, not-root, wrong key kind |
+| 2 | usage error, preflight failure, non-root caller, wrong key kind |
 | 3 | remove matched nothing |
 | 4 | add would duplicate an existing entry |
 
@@ -552,7 +552,7 @@ root-owned CI repo.
 | 14 | duplicate list values round-trip asymmetry | duplicate spec items rejected (3.1) |
 | 15 | empty-list entries unremovable | `name=[]` spec (3.1) |
 | 16 | tabs/CRLF mis-parse | noyalib parse fails closed (4.1 step 1) |
-| 17 | inline comments parsed into values | semantics from parse, not line text (REQ-YE-006) |
+| 17 | inline comments parsed into values | semantics from parse rather than line text (REQ-YE-006) |
 | 18 | multi-line flow lists | handled by the parser |
 | 19 | cannot add to inline flow list | `key: [a]` region spliced like block form |
 | 20 | dotted-key ambiguity | literal-first resolution (3.3) |

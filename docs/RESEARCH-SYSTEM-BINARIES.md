@@ -245,7 +245,7 @@ is next executed.
 
 ## 4. Sandbox isolation tiers
 
-The sandbox-default answer is decided per workload, not per program. The
+The sandbox-default answer is decided per workload rather than per program. The
 catalogue of runtimes ground in the cached research (references/sandlock-arxiv.html,
 references/systemshardening-cap-hardening.html, RESEARCH.md section 5) is:
 

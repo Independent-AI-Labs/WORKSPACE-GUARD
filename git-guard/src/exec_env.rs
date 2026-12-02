@@ -30,6 +30,33 @@ pub(crate) fn needs_display(subcommand: Option<&str>) -> bool {
     subcommand.is_some_and(|s| DISPLAY_SUBCOMMANDS.contains(&s))
 }
 
+/// Context for a brokered exec (SPEC-GIT-WSGIT 7.2). Carries the client's
+/// forwarded Git variables and the requesting client pid, so the allow record
+/// written before real Git runs names the process that asked for it.
+/// Root-only builds have no broker, so the type does not exist there.
+#[cfg(feature = "capability-mode")]
+pub(crate) struct BrokeredExec<'a> {
+    pub env: &'a [(String, String)],
+    pub client: i32,
+}
+
+/// HOME for a broker-run hook. The client forwards only Git's own variables, so
+/// a hook would otherwise see no HOME and `set -u` scripts die before running.
+/// Derived from the caller's passwd entry, never from the request payload.
+#[cfg(feature = "capability-mode")]
+pub(crate) fn hook_home() -> Result<std::path::PathBuf, String> {
+    match crate::agent_identity::resolve_unix_user() {
+        Some((_, dir)) => Ok(dir),
+        None => Err("cannot resolve the caller home directory".into()),
+    }
+}
+
+/// stderr payload for a broker failure. Every refusal is reported to Git.
+#[cfg(feature = "capability-mode")]
+pub(crate) fn broker_err(reason: &str) -> Vec<u8> {
+    format!("hook broker: {reason}\n").into_bytes()
+}
+
 /// Build the `execve` environment for `sealed/git`.
 ///
 /// `wsgit_drop` is true when real Git will run as the dedicated Git identity.
@@ -116,6 +143,14 @@ where
         env_map.insert(
             OsString::from("PATH"),
             OsString::from(crate::hookbroker::HOOK_CLIENT_PATH),
+        );
+        // Guard-owned exec path. The caller's GIT_EXEC_PATH is dropped above
+        // because it selects a program directory; this value is the guard's own,
+        // so Git dispatches its subcommands through the capless exec-path client
+        // instead of deriving a path from the sealed binary's own directory.
+        env_map.insert(
+            OsString::from("GIT_EXEC_PATH"),
+            OsString::from(crate::execbroker::GIT_CORE_PATH),
         );
     }
     #[cfg(not(feature = "capability-mode"))]
@@ -240,5 +275,15 @@ mod tests {
         // Without the confined drop there is no injected PATH at all.
         let plain = envp_from(caller(), false, false, false, false);
         assert!(value(&plain, "PATH").is_none());
+    }
+
+    #[cfg(feature = "capability-mode")]
+    #[test]
+    fn broker_hook_home_matches_the_caller_passwd_entry() {
+        let (name, dir) = crate::agent_identity::resolve_unix_user().expect("caller user");
+        let got = super::hook_home().expect("hook home");
+        assert_eq!(got, dir);
+        assert!(got.is_absolute());
+        assert!(!name.is_empty());
     }
 }

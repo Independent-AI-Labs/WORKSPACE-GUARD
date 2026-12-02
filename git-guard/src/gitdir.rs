@@ -153,7 +153,7 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     // Git at all. Without a provisioned wsgit identity the tree stays
     // root-owned and the exec path refuses to run real Git.
     let wsgit = crate::wsgit::wsgit_ids();
-    if let Some((uid, gid)) = wsgit {
+    if let Some((uid, _)) = wsgit {
         let agent = fs::metadata(&toplevel)
             .map(|m| Uid::from_raw(m.st_uid()))
             .unwrap_or_else(|_| Uid::from_raw(0));
@@ -171,7 +171,7 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
         } else {
             git_dir
         };
-        let drift = crate::gitown::apply(own_target, uid, gid, agent);
+        let drift = crate::gitown::apply(own_target, uid, agent);
         if !drift.is_empty() {
             for d in &drift {
                 eprintln!("guard: git-dir ownership drift: {d}");

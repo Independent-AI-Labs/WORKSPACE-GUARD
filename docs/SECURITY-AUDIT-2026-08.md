@@ -55,7 +55,7 @@ unscanned content.
 
 **Required fix:** Treat every scan failure as a hard block. Resolve symlinks,
 scan the canonical target, and open that target with `O_NOFOLLOW`; never
-execute content that was not successfully scanned.
+execute content whose scan failed.
 
 ### HIGH-003: Privileged YAML editor resolves tools through `PATH`
 

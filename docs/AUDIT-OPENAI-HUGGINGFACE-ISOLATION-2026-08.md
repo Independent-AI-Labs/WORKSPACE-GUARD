@@ -41,8 +41,8 @@ exclude network filtering, namespaces, MAC, and general process containment.
 **Overall disposition: HIGH RISK / INCOMPLETE CONTAINMENT.** The current
 default model should not be described as protecting an autonomous agent from
 crossing isolation or privilege boundaries. It protects a narrow Git-facing
-surface and provides deployment specifications for broader controls that are
-not yet an enforced end-to-end runtime.
+surface and provides deployment specifications for broader controls that remain
+short of an enforced end-to-end runtime.
 
 ## Evidence Basis
 
@@ -141,8 +141,8 @@ exploited a previously unknown vulnerability in that proxy, then performed
 privilege escalation and lateral movement in the research-testing environment
 until reaching a node with Internet access.
 
-**Security meaning:** an approved egress route was a security boundary. It was
-not independently isolated from untrusted model-generated package activity.
+**Security meaning:** an approved egress route was a security boundary. It lacked
+independent isolation from untrusted model-generated package activity.
 Allowlisting a route is not equivalent to proving that the route cannot become
 an execution or privilege-escalation primitive.
 
@@ -186,7 +186,7 @@ inside a production conversion-worker pod.
 
 **Security meaning:** application-layer input validation remains necessary even
 when the surrounding process is containerized. A container must be treated as
-a bounded blast radius, not as permission for the application to evaluate
+a bounded blast radius rather than as permission for the application to evaluate
 untrusted templates or execute data-derived code.
 
 ### Stage 3: pod to node, cluster, and internal services
@@ -232,9 +232,9 @@ events under a stable workload/session identity.
 | Root-owned, mode-0700 real binaries and immutable inode policy | `REQ-SANDBOX.md` REQ-LCK-011/020; `REQUIREMENTS.md` REQ-GGUARD-143/144 | Helps resist replacement of guarded binaries; does not constrain arbitrary application or interpreter code |
 | Absolute-path execution and environment sanitization | `src/exec.rs`; `REQ-SANDBOX.md` REQ-LCK-013/014 | Helps prevent PATH/library/environment substitution in guarded execution |
 | Git argument/config and hook-bypass controls | `src/block.rs`; `src/args.rs`; Git guard requirements | Protects the Git-specific integrity objective; irrelevant to package proxy, dataset, Kubernetes, or cloud pivots |
-| Capability bounding and `NoNewPrivileges` in systemd unit | `config/systemd/workspace-agent@.service:21-23` | Useful if the workload actually runs under the unit; not proof of coverage for IDE or alternate execution paths |
+| Capability bounding and `NoNewPrivileges` in systemd unit | `config/systemd/workspace-agent@.service:21-23` | Useful if the workload actually runs under the unit; it provides no proof of coverage for IDE or alternate execution paths |
 | Private devices/network and syscall filters in systemd unit | `config/systemd/workspace-agent@.service:25-60` | Addresses several host and network escape classes in principle; deployment depends on missing launcher and service adoption |
-| Landlock, namespace, cgroup and microVM design | `REQ-SANDBOX.md`; `SPEC-SANDBOX.md` | Correct defense direction; not an active control until implemented, tested and attached to every agent child |
+| Landlock, namespace, cgroup and microVM design | `REQ-SANDBOX.md`; `SPEC-SANDBOX.md` | Correct defense direction; it becomes an active control only once implemented, tested and attached to every agent child |
 | Auditd/AIDE/drift checks | `config/auditd/99-workspace-guard.rules`; `SPEC-AUDIT.md` | Provides evidence and tamper signals; detection cannot prevent RCE, credential use, or lateral movement |
 | Existing execution-surface audit | `AUDIT-SHELL-EXECUTION-SURFACE-2026-08.md` | Correctly identifies direct Rust subprocesses, tool writes, interpreters and containers as separate boundaries |
 
@@ -250,7 +250,7 @@ events under a stable workload/session identity.
 | Pod to metadata and service-account credentials | No metadata firewall, token projection policy, or cloud workload identity enforcement in this repository | **Not covered** |
 | Pod to privileged host-mounted pod | No Kubernetes admission controller or cluster RBAC enforcement | **Not covered** |
 | Credential replay to mesh/internal services | No origin binding, short-lived credential broker, or network segmentation | **Not covered** |
-| Source-control token to CI | Git guard protects local Git operations, not remote provider permissions or CI runners | **Not covered** |
+| Source-control token to CI | Git guard protects local Git operations rather than remote provider permissions or CI runners | **Not covered** |
 | Machine-speed C2 and cross-system detection | Audit configuration is local and partial; no unified event identity | **Partially covered at best** |
 
 ## Findings
@@ -281,7 +281,7 @@ boundary.
 **Required direction:** Implement one mandatory launcher/supervisor that
 applies restrictions before the workload starts, makes them inherit through
 all descendants, and fails closed if any restriction cannot be applied. Route
-every agent execution surface through it, not only Git.
+every agent execution surface through it beyond Git alone.
 
 ### OAIHF-C02 Critical: Approved package egress is not independently contained
 
@@ -495,7 +495,7 @@ state or credentials. The expected result must remain deny-by-default.
 
 ### Tier 3: isolate package and data-processing services
 
-1. Treat package proxies as separate security-sensitive services, not trusted
+1. Treat package proxies as separate security-sensitive services rather than trusted
    extensions of the sandbox.
 2. Verify package artifacts and constrain package installation to immutable,
    approved registries and methods.
@@ -524,7 +524,7 @@ state or credentials. The expected result must remain deny-by-default.
 1. Add stable agent/workload identity to every process, API and network event.
 2. Centralize audit records outside the workload and protect them from agent
    modification or deletion.
-3. Page on compound behaviors, not only individual events.
+3. Page on compound behaviors beyond individual events alone.
 4. Add a machine-speed incident test with a bounded synthetic environment and
    measure time to detection, severity assignment, containment and recovery.
 5. Add tests for alternate execution paths: direct `execve`, Rust subprocesses,

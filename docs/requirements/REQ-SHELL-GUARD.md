@@ -35,7 +35,7 @@ pattern table, blocks known-destructive and output-suppression
 idioms anywhere in the text, sanitises the environment, and only
 then `execve()`s the real shell with privileges dropped. A non-root agent cannot read or execute the real shell
 directly, and cannot bypass the guard by reading its source: it is a
-compiled binary, not a script.
+compiled binary rather than a script.
 
 The installation/deployment procedure is specified in
 [SPEC-SHELL-GUARD](../specifications/SPEC-SHELL-GUARD.md) §12 and is
@@ -87,7 +87,7 @@ handled by `make deploy-guard`.
   AUDIT-RESIDUAL-COVERAGE D-04 shall be closed.
 
 - **REQ-SHG-008**: The shell guard is a content policy layer of the
-  exclusive execution posture, not the execution authority. The authority
+  exclusive execution posture rather than the execution authority. The authority
   is the kernel LSM of [SPEC-EXEC-POLICY](../specifications/SPEC-EXEC-POLICY.md).
   Each rule in `config/shell_guard_policy.yaml` shall carry a disposition
   per REQ-SHG-900.
@@ -197,8 +197,8 @@ handled by `make deploy-guard`.
 
 - **REQ-SHG-211**: Script files shall be classified into two trust
   tiers before scanning, via `open(O_NOFOLLOW)` + `fstat()`:
-  - **Trusted tier**: regular file, owned by UID 0, not group- or
-    other-writable, and one of:
+  - **Trusted tier**: regular file, owned by UID 0, with group and other
+    write denied, and one of:
     (a) every parent directory component up to the filesystem root
     likewise root-owned and not group/other-writable; or
     (b) **anchored chain** (REQ-SHG-214): every parent component from
@@ -222,15 +222,15 @@ handled by `make deploy-guard`.
   construction. Ownership provenance is the only trust boundary.
 
 - **REQ-SHG-214**: The anchored-chain trust decision shall read the
-  boundary directory's inode flags via the `FS_IOC_GETFLAGS` ioctl,
-  not by spawning `lsattr`. A chain whose topmost root-locked
+  boundary directory's inode flags via the `FS_IOC_GETFLAGS` ioctl
+  rather than by spawning `lsattr`. A chain whose topmost root-locked
   directory lacks `FS_IMMUTABLE_FL` shall be Untrusted. The QEMU E2E
   shall cover both directions: unanchored root-owned chain under an
   agent-owned parent (blocked) and immutable-anchored chain
   (blocked for policy violations).
 
 - **REQ-SHG-212**: For untrusted-tier scripts, the guard shall close
-  the scan-then-exec TOCTOU race by executing the SCANNED bytes, not
+  the scan-then-exec TOCTOU race by executing the SCANNED bytes rather than
   the path: content is written to a sealed `memfd`
   (`F_ADD_SEALS`: `SEAL_SHRINK|SEAL_WRITE|SEAL_GROW|SEAL_SEAL`), the
   fd is inherited across `execve()`, and the real shell is invoked
@@ -292,7 +292,7 @@ handled by `make deploy-guard`.
   A blocked invocation shall never reach `execve()`.
 
 - **REQ-SHG-304**: Unknown commands, unknown flags, and unrecognised
-  grammar shall pass through (deny-list, not allow-list). The shell
+  grammar shall pass through (deny-list rather than allow-list). The shell
   itself remains the authority on syntax errors.
 
 - **REQ-SHG-305**: `eval` with a static (fully literal) argument
@@ -781,7 +781,7 @@ handled by `make deploy-guard`.
   (`inline-shell`, `uv-inline-interp`, `inline-code-channel`)) shall
   remain in the guard. They have no kernel-observable effect, or depend
   on the `execve` argument vector the kernel LSM cannot reliably read.
-  Argument-vector enforcement is a later phase, not this one.
+  Argument-vector enforcement is a later phase rather than this one.
 
 - **REQ-SHG-903**: Environment sanitisation (§5), the `AT_SECURE`
   capability gate (§2), and untrusted-script memfd staging (§4.1) are
@@ -814,7 +814,7 @@ handled by `make deploy-guard`.
   shell SHALL be blocked (REQ-SHG-307). A shell binary renamed or
   copied to an unlisted name (e.g. a user-compiled zsh at
   `~/bin/mysh`) defeats basename matching; this residual is closed by
-  the content-hash allowlist of REQ-EXEC-111, not by the text scan.
+  the content-hash allowlist of REQ-EXEC-111 rather than by the text scan.
 
 - **REQ-SHG-NG-04**: The guard SHALL block or allow without prompting.
   Interactive approval flows belong to the agent's permission layer.

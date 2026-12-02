@@ -240,7 +240,7 @@ mv -f /usr/bin/git.guard /usr/bin/git   # single rename: no missing/partial wind
 
 ### 5.4 File capabilities and the post-install injection check (host-exec)
 
-The guard is delivered as a file-capability binary, not SUID:
+The guard is delivered as a file-capability binary rather than SUID:
 
 ```bash
 setcap cap_chown,cap_dac_override,cap_fowner,cap_setpcap=ep /usr/bin/git
@@ -383,7 +383,7 @@ loudly on any unmet invariant.
 
 The read-only health check (`make check-guard-host-exec`) reports registry
 owner/group/mode/immutable drift without modifying it. Rollback (§6) and
-uninstall (§7) preserve the registry: it is host policy state, not a git-install
+uninstall (§7) preserve the registry: it is host policy state rather than a git-install
 artifact.
 
 ---

@@ -1,0 +1,589 @@
+# Research: Git exec-path frontend for the confined identity (2026-12-02)
+
+Status: research complete, design chosen, implementation not started.
+Supersedes the open item in `SPEC-GIT-WSGIT` 13.6 (S16) and corrects 7 and 15.2.
+Companion to `RESEARCH-GIT-EXEC-IDENTITY-2026-11.md` (F1 to F15).
+
+## 1. Problem
+
+Real Git runs as the confined `wsgit` identity with an empty capability
+bounding set. Git dispatches its own subcommands (`rev-list`, `pack-objects`,
+`index-pack`, `maintenance`, and every other `git-*` helper) through its exec
+path. Every one of those execs fails, so `git fetch` and `git push` cannot
+complete from an agent account.
+
+The hook path was solved with a capless broker client. The subcommand path was
+never solved. This document establishes why, and chooses the design.
+
+## 2. Method
+
+1. Read the delivery code: `scripts/lib/guard-host-exec.sh`,
+   `scripts/lib/guard-install-modes.sh`, `scripts/install-git-guard`.
+2. Read the confinement code: `git-guard/src/exec.rs`, `exec_env.rs`,
+   `child_env.rs`, `linux_ffi.rs`, `main.rs`, `wsgit.rs`.
+3. Read the existing capless channel: `src/hook_client/main.rs`,
+   `git-guard/src/hookbroker/mod.rs`.
+4. Measure the live host: `getcap`, `getfacl`, `lsattr`, `stat`, and the errno
+   returned by a real agent `git fetch` before and after an ACL change.
+5. Read upstream Git source for how subcommand descriptors are wired.
+6. Read `capabilities(7)` for the exact kernel rule.
+
+No claim below rests on assumption where a measurement or a source was
+available. Anything not proven is marked as such.
+
+## 3. Platform facts observed
+
+### 3.1 The guard binary carries file capabilities with the effective bit
+
+```
+$ getcap /usr/bin/git
+/usr/bin/git cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap=ep
+```
+
+`=ep` means the file effective bit is set. By `capabilities(7)` that makes the
+guard a **capability-dumb binary** for the kernel's safety check.
+
+### 3.2 The guard is sealed and execute-restricted
+
+```
+$ lsattr /usr/bin/git            # as root
+----i---------e------- /usr/bin/git
+$ stat -c '%a %U:%G' /usr/bin/git
+710 root:root
+```
+
+ACL before the change: `user::rwx`, named `--x` entries for `agent`, `admin`
+and the `hp-*` fleet accounts, `group::--x`, `mask::--x`, `other::---`.
+**No `wsgit` entry.**
+
+### 3.3 The exec path points at the guard
+
+`scripts/lib/guard-host-exec.sh:296` installs
+`/usr/lib/git-core/git -> /usr/bin/git` after dpkg-diverting the real package
+binary to a root-only `0700` slot. Every `git-*` helper in that directory is a
+symlink to `git`, so every subcommand resolves to the guard.
+
+### 3.4 `GIT_EXEC_PATH` never reaches real Git
+
+`git-guard/src/child_env.rs:15` lists `GIT_EXEC_PATH` in
+`CHILD_EXEC_CHANNELS`, dropped for every caller including root. Real Git
+therefore always uses its compiled-in exec path. There is no environment route
+to a different frontend.
+
+### 3.5 The confined child empties its bounding set
+
+`git-guard/src/linux_ffi.rs:85` `drop_bounding_set()` issues
+`PR_CAPBSET_DROP` for every capability. `exec.rs` calls it before the uid
+switch. `exec_env.rs:110-115` already documents the consequence for the guarded
+shell.
+
+### 3.6 The errno changed when the ACL was fixed
+
+A root operator applied exactly one change: `setfacl -m u:wsgit:--x
+/usr/bin/git` (unseal, grant, reseal; mode and owner asserted unchanged).
+
+| State | agent `git fetch` result |
+|-------|--------------------------|
+| no `wsgit` ACL entry | `fatal: cannot exec 'rev-list': Permission denied` (EACCES) |
+| `wsgit:--x` granted | `fatal: cannot exec 'rev-list': Operation not permitted` (EPERM) |
+
+Same for `pack-objects` during push and `maintenance` during commit. The ACL
+was a real defect and is now fixed, but it was only the first of two barriers.
+
+### 3.7 The hook channel is buffered and bounded
+
+`src/hook_client/main.rs:33` and `git-guard/src/hookbroker/mod.rs:46` both set
+`MAX_IO = 1024 * 1024`. The broker runs the hook with
+`child::run_with_timeout`, which returns a completed `o.stdout`, then writes
+`EXIT`, `OUTLEN`, `ERRLEN` and the captured bytes back. Nothing streams.
+
+### 3.8 The capless precedent works
+
+`getcap /usr/lib/workspace-guard/hookbin/bash` returns nothing. That binary is
+exec'd by real Git as `wsgit` on every hook and succeeds. Capless executables
+are reachable from the confined domain; capability-bearing ones are not.
+
+## 4. Findings
+
+### F16. EPERM is the capability-dumb safety check rather than a policy decision
+
+`capabilities(7), "Safety checking for capability-dumb binaries"`:
+
+> When executing a capability-dumb binary, the kernel checks if the process
+> obtained all permitted capabilities that were specified in the file
+> permitted set, after the capability transformations described above have
+> been performed. (The typical reason why this might not occur is that the
+> capability bounding set masked out some of the capabilities in the file
+> permitted set.) If the process did not obtain the full set of file permitted
+> capabilities, then execve(2) fails with the error EPERM.
+
+The transformation rule is
+`P'(permitted) = (P(inheritable) & F(inheritable)) | (F(permitted) & P(bounding)) | P'(ambient)`.
+With `P(bounding)` empty, `P(inheritable)` empty and ambient empty,
+`P'(permitted)` is empty while `F(permitted)` holds six capabilities. The check
+fails. **No ACL, ownership or mode change can alter this.** It is a property of
+the file's capability set and the caller's bounding set only.
+
+This closes S16. The errno difference recorded in `SPEC-GIT-WSGIT` 13.6 is
+explained: EACCES was the missing execute ACL, EPERM is the capability check
+that sat behind it. They were two stacked barriers rather than two theories about one
+failure. The guest and the host were reporting different layers.
+
+### F17. The nested invocation path exists in code but is unreachable
+
+`main.rs:293` returns `Ok(())` from `check_privileges` for a `wsgit` caller, and
+`exec.rs:177` sets `wsgit_target = None` so real Git runs as the calling uid.
+`SPEC-GIT-WSGIT` 15.2 describes this as the nested path. It is correct code for
+a caller that can never arrive: reaching it requires exec'ing `/usr/bin/git`,
+which F16 forbids. The path is not wrong, it is unreachable.
+
+### F18. Multicall normalisation is a real control, so the frontend must stay guarded
+
+`main.rs:353-375` documents the reason: without normalisation,
+`git-commit --amend` would reach real Git as `argv[1] = --amend` and slip past
+the commit rule, and `git-upload-pack` would be misparsed as a repo path.
+`normalize_multicall` rewrites `argv[0] = git-<sub>` into `<sub>` at `argv[1]`
+before parsing.
+
+Consequence: pointing the exec path at an unguarded real Git would open a
+policy bypass for every subcommand, reachable by any caller who can name the
+path. That is a hole rather than a tuning choice.
+
+### F19. Git wires subcommand descriptors directly to the transport
+
+Upstream `send-pack.c`, `pack_objects()`:
+
+```c
+po.in = -1;
+po.out = args->stateless_rpc ? -1 : fd;
+```
+
+`fd` is the connection to the remote. `pack-objects --revs --stdout` writes the
+pack **straight to the network descriptor** while the parent feeds revision
+parameters into its stdin. The parent never holds the pack.
+
+Upstream `fetch-pack.c`, `get_pack()`:
+
+```c
+cmd.in = demux.out;
+cmd_name = "index-pack";
+strvec_push(&cmd.args, "--stdin");
+```
+
+`index-pack --stdin` reads from the sideband demultiplexer, and for keep-pack
+the parent reads `index_pack_lockfile(..., cmd.out, ...)` from the child's
+stdout **while the child is still running**.
+
+Older `send-pack.c` builds a `rev-list --stdin | pack-objects` pipeline, two
+guarded frontends connected by a pipe.
+
+Consequence: a capture-and-return broker cannot carry these. Output must reach
+the original descriptor, unbuffered, in order, and input must come from the
+original descriptor. A 1 MiB cap (3.7) is also far below a real pack.
+
+### F20. Therefore the channel must pass descriptors rather than bytes
+
+The only design that preserves Git's semantics is to hand the parent the
+client's actual stdin, stdout and stderr, and have the parent install them in
+the exec'd child. `SCM_RIGHTS` over an `AF_UNIX` socketpair does exactly this.
+The existing hook channel is `pipe2`, which cannot carry descriptors.
+
+With descriptor passing there is no relay, no buffering, no size cap, and exit
+status and signal death propagate unchanged. It also preserves the pipeline
+case: each frontend forwards to its own parent, so a `rev-list | pack-objects`
+pipeline becomes two independent brokered execs.
+
+### F21. The specification is stale in two places
+
+`SPEC-GIT-WSGIT` 7 still says a hook that invokes `git` reaches the guard
+through the exec-path symlink and the guard sees euid `wsgit`. That is the
+unreachable path of F17. The hook broker replaced it in code; the text was
+never updated. 15.2 repeats the same assumption for the nested path.
+
+Both must be corrected as part of this work rather than after it.
+
+### F22. Ordinary allows are not audited today
+
+`git-guard/src/block.rs:89`:
+
+```rust
+pub(crate) fn should_audit_allowed(subcommand: &str, privileged: bool) -> bool {
+    privileged && SUDO_GATED_SUBCOMMANDS.contains(&subcommand)
+}
+```
+
+`exec.rs:141` calls it, so an allow record is written only for a root-privileged
+sudo-gated subcommand (REQ-GGUARD-021a). Every ordinary agent allow is
+unrecorded. Blocks, sanitizes and exemptions are recorded; plain allows are not.
+
+That is tolerable while the guard only ever sees the handful of subcommands a
+user types. It is intolerable for a broker that approves arbitrary internal
+subcommands on Git's behalf. The broker would multiply the number of approved
+executions by orders of magnitude and leave no evidence for any of them.
+
+### F23. The sink is root-owned but not kernel append-only
+
+`audit_sink.rs` verifies the parent chain, opens `O_APPEND|O_NOFOLLOW|O_CREAT`
+relative to a verified directory descriptor, requires `root:root 0600`, takes an
+exclusive flock and fsyncs before close. An agent cannot read, write, truncate
+or unlink it. That is strong.
+
+It lacks immutability. Nothing sets `FS_APPEND_FL` (`chattr +a`), so a process
+with root privilege can truncate or rewrite existing records. The guard's own
+file capabilities are
+`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap`
+(3.1) and do **not** include `CAP_LINUX_IMMUTABLE`, so the guard cannot set the
+flag itself. Only the installer, running as root, can.
+
+`SPEC-AUDIT` 2.1 already installs auditd rules that watch `chattr` and `setcap`,
+so a flag change is itself detectable. That is the hook to build on.
+
+## 5. Options considered
+
+| Option | Mechanism | Policy on subcommands | Streaming | Verdict |
+|--------|-----------|-----------------------|-----------|---------|
+| A: capless multicall frontend + descriptor-passing exec broker | capless `git` at the exec path forwards argv, env and fds to the caller-domain parent, which runs the full guard engine and execs real Git | preserved, same engine as a top-level invocation | native, fds are the originals | **chosen** |
+| B: point the exec path at capless real Git | symlink `/usr/lib/git-core/git` to `sealed/git` | **lost**, F18 bypass | native | rejected: opens a policy hole |
+| C: make the guard capless, deliver privilege another way | ambient or inheritable caps | preserved | native | rejected: F4 and the prior inheritable-only delivery already showed this loses `safe.directory` and env hardening |
+| D: widen the confined bounding set | keep the caps needed to exec the guard | preserved | native | rejected: defeats the confinement that HG-01 and 3.1 exist to provide |
+| E: reuse the hook broker protocol as-is | capture stdout, return it | preserved | **broken**, F19 and 3.7 | rejected: cannot carry a pack |
+
+Option A is the only one that keeps the control intact and follows a pattern
+already proven on this host (3.8).
+
+## 6. Chosen design
+
+### 6.1 Components
+
+1. **Capless multicall client** (`src/exec_client/main.rs`), installed as
+   `/usr/lib/git-core/git`, with the `git-*` helper symlinks resolving to it.
+   Carries no file capability. The wire framing it shares with the hook client
+   lives in one module, `src/client_protocol.rs`, included by both binaries with
+   `#[path]`; the request shapes differ, the escaping and header bounds do not.
+2. **Exec channel**: an `AF_UNIX` socketpair created by the guard parent and
+   inherited into real Git, alongside the existing hook pipes. Guard-owned env
+   names the descriptor, exactly as `HookChannel::env_entries` does.
+3. **Broker dispatch** in the parent: receive argv, the allowlisted env and the
+   three descriptors; run the normal guard engine (`normalize_multicall`,
+   `parse_args`, `check_categories`, `sanitize`, subcommand rules); then exec
+   real Git with the received descriptors installed as 0, 1 and 2.
+4. **Confinement unchanged**: the exec'd child still drops to `wsgit` with an
+   empty bounding set inside a policy-protected repo, and still runs as the
+   caller outside one. The broker adds a channel and grants no privilege.
+
+### 6.2 Why the parent runs the engine rather than the client
+
+The client is capless and confined. It cannot evaluate policy: the policy tree
+is root-owned and the engine needs the caller-domain view. Keeping the engine
+in the parent means one implementation, one audit path, and no second place
+where a rule could diverge.
+
+### 6.3 Descriptor passing details
+
+- `sendmsg` with `SCM_RIGHTS` carrying exactly three descriptors. The parent
+  validates the count and refuses anything else.
+- The parent `dup2`s them onto 0, 1, 2 in the exec'd child and closes its own
+  copies. No relay thread.
+- The socketpair is anonymous. Reaching another process's descriptor still
+  requires ptrace access to it, so inheritance grants nothing beyond what Git
+  already gave the client. This is the same argument already recorded for the
+  hook pipe widening at `hookbroker/mod.rs:84-90`.
+- The child-facing socket end needs the same mode widening as the hook pipes
+  for the non-dumpable cross-uid reopen. **Resolved in implementation:** the
+  client end is `fchmod 0666` and the client reopens `/proc/self/fd/<n>`, exactly
+  as the hook client does. Both ends are `FD_CLOEXEC` in the parent so neither
+  leaks into a hook shell; the fork child clears the flag on the client end
+  immediately before `execve` (`ExecChannel::pass_to_child`).
+
+### 6.4 What is refused
+
+- No channel: the client exits nonzero. Git aborts. There is no alternate path.
+- Unknown or malformed request: refused, nonzero.
+- Any policy refusal: the same typed error and exit class as a top-level
+  invocation, so behaviour is identical whether the user typed `git commit` or
+  `git-commit`.
+
+### 6.5 Interaction with the hook broker
+
+Both channels are serviced by the same parent loop (`hookbroker::service` polls
+both descriptors). The hook protocol stays `WSGH1` and unchanged. The exec
+protocol gets its own magic (`WSGE1`) and its own request shape, because it
+carries descriptors and must not be confused with a hook request. Each channel
+keeps its own request counter: a hook flood must not exhaust the exec budget,
+and a long fetch must not exhaust the hook budget.
+
+The exec handler forks a **policy child** that installs the received descriptors
+and calls the same `run()` as a typed invocation, rather than re-implementing the
+engine inside the broker. That keeps one implementation of every rule, one audit
+path, and one exit-class mapping (`exit_class::terminate`). It is safe because
+the guard is single-threaded: no lock is held at fork, so the child may run the
+full engine before `execve`. A second service thread would break that property
+and is therefore not used.
+
+### 6.6 Mandatory audit of every brokered decision
+
+The broker approves executions the user never typed. Every one of them is
+recorded, allow and deny, before real Git runs.
+
+- **New event rather than a widened old one.** `event=exec-allow` and `event=exec-deny`
+  in the existing `git` sink, with the same `v=1|ts=...|exit=...|uid=...|cwd=...`
+  grammar and the same REQ-GGUARD-091 percent encoding. `audit_argv_fields`
+  already produces `argc`, `argN` and `subcommand`; reuse it so a brokered
+  `git-commit --amend` is byte-identical in the log to a typed one.
+- **Additional fields** distinguishing a brokered exec from a top-level one:
+  `channel=exec`, the normalized subcommand, the requesting client's pid, and
+  the parent invocation's correlation id so a whole `git push` can be
+  reconstructed from its parts.
+- **Fail-closed.** A sink failure returns `GuardUnavailable` and the exec does
+  not happen. This is the discipline `audit_sanitize`, `audit_allowed` and
+  `audit_exempt` already use, and the opposite of `log::block`, which reports a
+  sink failure but still exits. For an approval there is no "still exits"
+  option: no evidence, no execution.
+- **Denials are recorded too.** A refusal that leaves no trace cannot be
+  distinguished from a broker that never ran.
+- **No new privilege.** The record is written by the caller-domain parent,
+  which already holds the capabilities the sink needs. The capless client
+  writes nothing and cannot: it has no access to the sink at all.
+
+### 6.7 Kernel append-only enforcement
+
+F23 shows the sink is agent-proof but not root-proof. Because the broker will
+approve a high volume of executions, the log becomes the primary evidence that
+the broker did not approve something it should not have. It must survive even a
+privileged truncation.
+
+- The installer sets `chattr +a` on each sink file. With `FS_APPEND_FL` the
+  kernel permits only appends: no truncate, no overwrite of existing bytes, no
+  unlink. Even root must first clear the flag, and clearing it is caught by the
+  auditd rules `SPEC-AUDIT` 2.1 already installs.
+- The guard cannot set the flag (no `CAP_LINUX_IMMUTABLE`, F23) and must not be
+  given that capability: it would also grant `+i` on arbitrary files, which is
+  a far larger privilege than the sink needs.
+- Sink files are therefore **pre-created by the installer** for every
+  provisioned uid, using the same account enumeration
+  `guard_fleet_login_accounts` already uses, plus `wsgit`. `open_locked` then
+  takes the existing-file path and must **verify `+a` is present**, failing
+  closed when the flag is absent. A file that appears without the flag is drift rather than a
+  convenience.
+- The sink directory gets `chattr +a` as well, so log files cannot be removed or
+  renamed while new ones may still be added.
+- `guard_wsgit_drift_reasons` gains a check for the flag on the directory and on
+  each per-uid file, reported CRITICAL, matching the existing immutable-flag
+  drift class in `SPEC-AUDIT` 4.2.
+
+Open question to settle by probe during implementation rather than by assumption:
+whether `O_APPEND` plus `FS_APPEND_FL` interacts correctly with the existing
+`openat` verification path, and whether a newly provisioned uid can be given a
+flagged file before its first invocation. If it cannot, provisioning must create
+the file, and that ordering becomes a tested invariant.
+
+## 7. Acceptance gates
+
+New gates, to be added to `SPEC-GIT-WSGIT` 15:
+
+| Gate | Asserts |
+|------|---------|
+| G17 | the exec-path frontend carries no file capability (`getcap` empty) |
+| G18 | an agent `git fetch` completes against the allowed destination |
+| G19 | an agent `git push` completes end to end |
+| G20 | `git-commit --amend` invoked by path is refused by the commit rule, proving F18 is preserved |
+| G21 | a pack larger than 1 MiB transfers, proving F19 and F20 |
+| G22 | with no channel present the frontend exits nonzero and Git aborts |
+| G23 | the confined child still has an empty bounding set and runs as `wsgit` |
+| G24 | a non-fleet uid still cannot execute `/usr/bin/git` (G13 unchanged) |
+| G25 | every brokered exec writes an `event=exec-allow` record before real Git runs, with the normalized subcommand and full argv |
+| G26 | every brokered refusal writes an `event=exec-deny` record |
+| G27 | a sink failure aborts the exec with `GuardUnavailable`; no execution happens without its record |
+| G28 | each sink file and the sink directory carry `FS_APPEND_FL`; a truncate or unlink attempt fails even as root, and clearing the flag is caught by the auditd rules |
+| G29 | a sink file missing the append-only flag is reported CRITICAL by the drift checker and fails closed at open |
+
+G18 and G19 also close G12, which 15.3 re-opened.
+
+G25 to G29 are not optional additions. A broker that approves arbitrary
+subcommands without an immutable record of each approval is a wider attack
+surface than the one it replaces, because it moves executions out of the user's
+view. The audit is the control that keeps them visible.
+
+## 8. Residual risks
+
+- **R1: descriptor leak.** A leaked socket end could keep a channel open. The
+  parent must close the child ends after fork, as `HookChannel::close_child_ends`
+  already does. Covered by G22 and a dedicated test.
+- **R2: recursion depth.** A subcommand that itself spawns subcommands creates
+  one brokered exec per level. Each level is bounded by `MAX_REQUESTS`. A
+  pipeline is not recursion, it is siblings. Depth must be measured rather than
+  assumed.
+- **R3: the `wsgit` execute grant on `/usr/bin/git`.** Applied on the host on
+  2026-12-02 to break the deploy cycle. Under the chosen design the frontend is
+  capless and reached by exec, while the guard is reached by socket, so this
+  grant may be unnecessary. It is execute-only and `other::---` is preserved.
+  Decide during implementation whether to keep it; do not leave an unneeded
+  grant in place by default.
+- **R4: `maintenance` remains non-fatal.** Git treats the maintenance fork as
+  optional, so a failure there does not abort a commit. It must still succeed
+  after this work; an unreported absence is not evidence.
+- **R5: host versus guest.** All measurements here are on the host. The QEMU
+  guest has no network, so G18 and G19 cannot be proven there. That limitation
+  is already recorded in 15.3 and is not relaxed.
+- **R6: audit volume.** A single `git push` brokers several execs, and a fetch
+  brokers more. The sink grows faster than it did when only typed commands were
+  recorded. Rotation must preserve the append-only flag and must never rewrite
+  history; a rotation that truncates is exactly the attack the flag exists to
+  stop. Rotation policy is out of scope here and must be designed before the
+  volume arrives rather than after.
+- **R7: correlation.** Without a parent invocation id the log shows isolated
+  execs and cannot answer "which user action caused this approval". The
+  correlation field in 6.6 is required rather than decorative.
+
+## 9. Conclusion
+
+Two stacked barriers blocked every Git subcommand from the confined identity:
+a missing execute ACL (EACCES) and the kernel's capability-dumb safety check
+(EPERM). The first is fixed. The second cannot be fixed by any permission
+change; it requires a capless frontend.
+
+The frontend must stay guarded, because multicall normalisation is a real
+policy control. It must pass descriptors rather than capture output, because
+Git wires subcommand stdout straight to the transport. A capless multicall
+client forwarding over an `AF_UNIX` socketpair with `SCM_RIGHTS`, serviced by
+the existing caller-domain parent, satisfies both and reuses the pattern
+already proven for hooks.
+
+Because the broker approves executions the user never typed, every approval and
+every refusal is recorded in the verified root-owned sink before real Git runs,
+fail-closed, and the sink is made kernel append-only by the installer so even a
+privileged truncation cannot erase the evidence. Ordinary allows are unaudited
+today (F22); that gap is closed as part of this work.
+
+Sources: `capabilities(7)` (kernel rule, quoted in F16); upstream `send-pack.c`
+`pack_objects()` and `fetch-pack.c` `get_pack()` (descriptor wiring, quoted in
+F19); host measurements in section 3; the code paths cited throughout.
+
+## 10. Implementation outcome
+
+Landed in the checkout; deployment and the end-to-end probes are still owed.
+
+| Piece | Location |
+|-------|----------|
+| Capless exec client | `src/exec_client/main.rs` |
+| Shared wire framing | `src/client_protocol.rs` |
+| Exec channel, `SCM_RIGHTS` receive, policy child | `git-guard/src/execbroker/mod.rs` |
+| Combined hook + exec service loop | `git-guard/src/hookbroker/mod.rs` |
+| Channel creation, allow audit, inheritance | `git-guard/src/exec.rs` |
+| Capability transition, resource limits, reconcile | `git-guard/src/exec/privilege.rs` |
+| Target resolution and CI contract | `git-guard/src/exec/contract.rs` |
+| `exec-allow` / `exec-deny` records | `git-guard/src/log.rs` |
+| Append-only verification at open | `git-guard/src/audit_sink.rs` |
+| Guard-owned `GIT_EXEC_PATH` injection | `git-guard/src/exec_env.rs` |
+| Client install, capless assertion | `scripts/lib/guard-wsgit.sh` |
+| Exec-path frontend install | `scripts/lib/guard-host-exec.sh` |
+| Sink pre-creation and `chattr +a` | `scripts/lib/guard-install-audit.sh` |
+| Frontend and sink drift | `scripts/lib/guard-drift.sh` |
+| Regressions 16-19 | `tests/shell/11-regression.bats` |
+
+Decisions taken during implementation that the design above left open:
+
+- **Policy child rather than an in-parent engine call.** `execve_real_git` ends in
+  `std::process::exit`, so the broker cannot call it in the parent. Forking a
+  child that runs the same `run()` preserves every rule and the exit-class
+  mapping without a second implementation.
+- **Channel for every caller.** The frontend is capless for root too, so root's
+  own subcommands need it. Each invocation owns its socketpair; nesting is
+  recursive and bounded by Git's process tree.
+- **Repo-selecting variables are never forwarded.** The parent injects
+  `GIT_DIR` from its own resolution. A forged value cannot aim the brokered Git
+  at a repository the engine never checked.
+- **`exec.rs` split by responsibility.** It exceeded the 512-line bound once the
+  channel was added. `privilege` and `contract` are now separate modules with
+  re-exports, so callers keep one import site. No code was compacted to fit.
+
+Still owed: operator deploy, then G18/G19/G21 end-to-end probes, the G20
+`git-commit --amend` probe, and the root-side proof that truncate and unlink fail
+on the sealed sink (G28).
+
+## 11. F24: the sticky-directory `O_CREAT` refusal blocked every root commit
+
+Found while trying to land the work above. A root `git commit` passed every
+pre-commit gate (including Cargo Clippy, which the agent cannot run) and then
+failed at the final message write:
+
+```
+fatal: could not open '.git/COMMIT_EDITMSG': Permission denied
+```
+
+### 11.1 What the evidence ruled out
+
+| Observation | Ruled out |
+|-------------|-----------|
+| `EACCES` rather than `EPERM` | The S16 capability-dumb exec barrier. |
+| Root `CapEff/CapPrm/CapBnd = 000001ffffffffff`, `NoNewPrivs 0` | A confined or capability-stripped caller. |
+| AppArmor `unconfined`, no relevant denials | A MAC policy refusal. |
+| Widening the file to `0666` did not help | A mode-bit DAC denial. |
+| `lsattr` showed `--------------e-------` | A persistent `chattr +i`. |
+| Direct `touch` on the path succeeded | A blanket write refusal on the inode. |
+| The same process created `.git/index.lock` | A directory-level or filesystem-wide refusal. |
+
+`strace` isolated the failing syscall:
+
+```
+openat(AT_FDCWD, ".git/COMMIT_EDITMSG", O_WRONLY|O_CREAT|O_TRUNC, 0666) = -1 EACCES
+```
+
+`touch` uses `utimensat`, which carries no `O_CREAT`. That single difference
+explained why one worked and the other did not.
+
+### 11.2 The rule
+
+`fs.protected_regular` is `2` on this host. `.git` is `1775 root:root`: sticky,
+and group-writable because the group permission bits are the POSIX ACL mask and
+the design requires `mask::rwx`. `COMMIT_EDITMSG` was `wsgit:wsgit`.
+
+`may_create_in_sticky` returns `-EACCES` for `O_CREAT` on an existing file when
+the directory is sticky, the file owner differs from the directory owner, the
+caller's fsuid differs from the file owner, and the directory is world-writable
+or (group-writable and `protected_regular >= 2`). Capabilities and mode bits are
+irrelevant to it.
+
+Root was neither the file owner nor the directory owner, so root was refused.
+Agent commits worked because real Git runs as `wsgit`, which owned the file.
+`index.lock` worked because a newly created file is owned by its creator.
+
+This is a latent defect in the ownership split rather than a regression from the exec
+frontend. It was invisible because root commits had never been attempted: the
+agent's own commit path was blocked earlier, by the clippy toolchain resolution.
+
+### 11.3 Resolution
+
+Mutable state becomes root-owned with a named `wsgit` ACL grant. Equal file and
+directory owners exempt the check for every caller; `wsgit` keeps write access
+through the ACL. Recorded as REQ-GGUARD-224, SPEC-GIT-WSGIT 4.2/4.8, ADR-0001
+decision 5 as amended, and gate G30.
+
+| Piece | Location |
+|-------|----------|
+| Mutable file/dir ACL builders | `git-guard/src/gitacl.rs` |
+| Root ownership + grant walk, owner/mode/grant check | `git-guard/src/gitown/mod.rs` |
+| Ownership tests | `git-guard/src/gitown/tests.rs` |
+
+`gitown.rs` exceeded the 512-line bound once the check grew, so it became
+`gitown/mod.rs` plus `gitown/tests.rs`, matching the `hookbroker` and `execbroker`
+layout. No code was compacted to fit.
+
+The `gid` parameter disappeared from `gitown::apply` and `gitown::check`: mutable
+state is `root:root`, so the provisioned `wsgit` gid is no longer an input. Both
+callers (`gitdir.rs`, `reconcile.rs`) were updated.
+
+Rejected alternatives are tabulated in SPEC-GIT-WSGIT 4.8. Each weakens an
+existing control: lowering the sysctl, removing the sticky bit, dropping the
+group-write bit (impossible while the mask is `rwx`), or dropping root's Git to
+`wsgit` for mutable-only subcommands.
+
+### 11.4 Consequence for the deploy cycle
+
+The cycle was: agent commit blocked by clippy toolchain resolution; the fix
+committed upstream but undeployed; `deploy-ci` fetches as the agent, which is
+blocked by S16; `deploy-guard` needs a commit. A root commit was the one path
+that needed no push and no fetch, and F24 blocked it.
+
+With F24 resolved, a root commit can land the work, and `deploy-guard` with no
+`--rev` deploys local HEAD. That breaks the cycle without weakening any control.

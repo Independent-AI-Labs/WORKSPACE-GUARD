@@ -14,7 +14,7 @@ vm-ws `git status` fails for the `agent` user in Grok terminals and SSH while `s
 
 **Root cause:** `install_capability_delivery()` in `CI/lib/guard-pam.sh` probes `su - agent` for ambient capabilities. PAM login sets CapAmb → installer chooses pam delivery → strips file caps from `/usr/bin/git`. Grok shells never run PAM → CapAmb=0 → guard FATAL. `check-guard` uses the same `su -` probe → false HEALTHY.
 
-The repo also documents five incompatible delivery mechanisms (SUID 4555, file caps, pam_cap, systemd ambient, root-only) without explicit deployment classes. That is stacked pivots, not architecture.
+The repo also documents five incompatible delivery mechanisms (SUID 4555, file caps, pam_cap, systemd ambient, root-only) without explicit deployment classes. That is stacked pivots rather than architecture.
 
 **What this change deletes:**
 
@@ -41,7 +41,7 @@ The repo also documents five incompatible delivery mechanisms (SUID 4555, file c
 | Audit | `make install-auditd` | cap delivery |
 | CI soft barrier | `BUILD_MODE=root-only` in Podman Tier 2 / PRoot only | Framework dev hosts |
 
-`workspace-binary-guard` is **deny-non-root** on SUID/cap binaries - capability removal / root-only gate, not cap delivery to agents. One binary copied to many paths; policy by `basename(argv[0])`; real binary at `<path>.real` mode 0700. It does **not** share git deployment classes or `/usr/lib/workspace-guard/deployment-class`. Program II needs its own installed record under `/usr/lib/workspace-binary-guard/` if drift tracking is added later.
+`workspace-binary-guard` is **deny-non-root** on SUID/cap binaries - capability removal / root-only gate rather than cap delivery to agents. One binary copied to many paths; policy by `basename(argv[0])`; real binary at `<path>.real` mode 0700. It does **not** share git deployment classes or `/usr/lib/workspace-guard/deployment-class`. Program II needs its own installed record under `/usr/lib/workspace-binary-guard/` if drift tracking is added later.
 
 `BUILD_MODE=root-only` is orthogonal to deployment class - CI/PRoot only, never in `shared_host_profiles.yaml`, never on framework dev hosts.
 
@@ -101,7 +101,7 @@ Install refuses if `/usr/lib/workspace-guard/deployment-class` exists and differ
 
 `/usr/lib/workspace-guard/deployment-class` - written at end of successful install.
 
-Values: `host-exec` or `sandbox-service` (sandbox written by `install-sandbox`, not git install).
+Values: `host-exec` or `sandbox-service` (sandbox written by `install-sandbox` rather than git install).
 
 Drift, check, and runtime binary read this file. Install does not infer class from live getcap or CapAmb.
 

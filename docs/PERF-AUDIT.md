@@ -148,7 +148,7 @@ F4. `verify_git_original` reads the ENTIRE `/usr/bin/git.original`
     binary into memory and window-scans it for a sentinel string on
     every call, including `git --version`. src/exec.rs:90-122. Fix:
     replace with build-time SHA-256 comparison (hash is 32 bytes of
-    work, not a full file scan for a substring), or verify once per
+    work rather than a full file scan for a substring), or verify once per
     boot via the installer and keep only the cheap uid/mode stat at
     runtime.
 
@@ -253,7 +253,7 @@ F23. `sync-gtfobins` runs per-binary `basename`/`stat`/`sha256sum`/
 
 F24. Full-filesystem scans on every drift check: `find / -xdev -perm
     -4000` and `getcap -r /`. scripts/lib/find-suid.sh:24,
-    scripts/lib/decode-caps.sh:29. These are on-demand, not hot path;
+    scripts/lib/decode-caps.sh:29. These are on-demand off the hot path;
     noted so they are never wired into a hook.
 
 F25. `suid-drift-check` does quadratic awk cross-lookups between live
@@ -353,7 +353,7 @@ F22/F23/F25 implementation notes:
   basenames in an assoc array instead of a grep spawn per caps entry.
   The original `grep -qxP "^$bname\t"` skip probe could never match
   (whole-line -x against multi-field lines), so duplicate basenames in
-  the caps list were appended, not skipped; the assoc-array version
+  the caps list were appended and never skipped; the assoc-array version
   replicates the exact old output by only seeding the skip set from
   the SUID loop. Verified: regenerated suid-baseline.yaml,
   fcap-baseline.yaml and binary-lock.yaml are byte-identical (modulo

@@ -150,7 +150,7 @@ and [SPEC-GIT-GUARD](specifications/SPEC-GIT-GUARD.md) section 3.5.
 
 ## Deployment Drift Findings
 
-These are not residual risks. They are differences between the installed state
+These are drift findings rather than residual risks. They are differences between the installed state
 and the state the specifications describe.
 
 ### D-01 HIGH: The detection layer is absent, and most residuals name it

@@ -14,7 +14,7 @@ On agent dev hosts (`vm-ws`, `host-exec` class), fleet agents often start with
 `sudo` membership. That closes **GAP-C06** only after a verified break-glass
 operator path exists. On `vm-ws` specifically:
 
-- `agent` ∈ group `sudo` (password required; not passwordless)
+- `agent` ∈ group `sudo` (password required; passwordless access absent)
 - `su root` fails (no usable root password in interactive sessions)
 - Removing `agent` from `sudo` without a tested admin account bricks maintenance
 

@@ -127,7 +127,7 @@ pitfalls we must design for.
 
 Nix uses a root daemon plus dedicated build uids, and explicitly rejected
 setuid helpers. Gitolite uses one `git` uid, but access is remote through an
-sshd forced command, not a local uid switch.
+sshd forced command rather than a local uid switch.
 
 Sources: [Nix multi-user](https://github.com/NixOS/nix/blob/master/doc/manual/source/installation/multi-user.md),
 [Nix issue #59](https://github.com/NixOS/nix/issues/59),
@@ -158,7 +158,7 @@ Source: [chown(2)](https://man7.org/linux/man-pages/man2/chown.2.html),
 [symlink(7)](https://man7.org/linux/man-pages/man7/symlink.7.html).
 
 Consequence: the ownership split must skip symlinks or use no-follow syscalls.
-This was found by code review of the implementation, not by the platform survey.
+This was found by code review of the implementation rather than by the platform survey.
 
 ### F12. `.git` is not always a directory
 
@@ -179,8 +179,8 @@ Source: [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.h
 
 ### F14. tmpfs state does not survive reboot
 
-`systemd-tmpfiles` recreates directories declared in `tmpfiles.d` at boot, not
-their contents. A trust store placed in `/run` is therefore reset on every
+`systemd-tmpfiles` recreates directories declared in `tmpfiles.d` at boot and leaves
+their contents untouched. A trust store placed in `/run` is therefore reset on every
 reboot. For SSH `known_hosts` that means re-TOFU and a MITM window.
 
 Source: [tmpfiles.d(5)](https://man7.org/linux/man-pages/man5/tmpfiles.d.5.html).
@@ -253,8 +253,8 @@ G16 prove the neutralising controls:
 | G15 | a caller-set `HOME` does not survive; the trust store persists across a simulated reboot | S14, S15 |
 | G16 | the ten missing dangerous keys and `init --template` are blocked | S11, S12 |
 
-S5 (shared uid) and S8 (default ACL inheritance) are accepted and documented,
-not gated. S13 (fail-closed pre-exec grant) is covered by a dedicated ACL-failure
+S5 (shared uid) and S8 (default ACL inheritance) are accepted and documented
+without a gate. S13 (fail-closed pre-exec grant) is covered by a dedicated ACL-failure
 probe. S16, S17 and S18 require diagnosis probes before they can be closed.
 
 **Update 2026-12-01.** The register grew to S1..S20. S19 is the wrapper allowlist
@@ -293,6 +293,6 @@ G16. Landlock is not required and must not be relied upon. The current
 file-capability model remains the shipping baseline until every gate passes.
 
 The implementation review found four escalation-class defects (S1..S4) in the
-first working version. They are design defects, not platform limits, and each
+first working version. They are design defects rather than platform limits, and each
 has a concrete control. Adoption is blocked until those controls are proven in
 a guest.

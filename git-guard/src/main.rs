@@ -7,7 +7,6 @@ use std::ffi::OsString;
 #[cfg(all(target_os = "linux", not(feature = "root-only")))]
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::process;
 
 use nix::unistd::geteuid;
 
@@ -25,6 +24,8 @@ mod config_keys;
 mod exec;
 mod exec_env;
 mod exec_scope;
+#[cfg(feature = "capability-mode")]
+mod execbroker;
 mod exempt;
 mod exit_class;
 mod fetch;
@@ -55,8 +56,6 @@ mod gitdir {
 mod log;
 
 pub use config_keys::{is_config_key_blocked, is_dangerous_config_key};
-
-use log::block;
 
 #[derive(Debug)]
 pub enum GuardError {
@@ -136,30 +135,7 @@ pub fn push_safe_directory_env(envp: &mut Vec<std::ffi::CString>) {
 
 fn main() {
     let argv_os: Vec<OsString> = std::env::args_os().collect();
-    // cmd_str is built lazily: it is only used on the block/error paths,
-    // so the join must not run on every allowed git invocation.
-    let cmd_str = || {
-        argv_os
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-
-    let result = run(&argv_os);
-
-    match result {
-        Ok(()) => {}
-        Err(GuardError::Blocked { reason, hint }) => block(&reason, &hint, &cmd_str()),
-        Err(GuardError::ContractFailed(msg)) => {
-            eprintln!("{}", msg);
-            process::exit(4);
-        }
-        Err(e) => {
-            eprintln!("{}", e);
-            process::exit(e.exit_code());
-        }
-    }
+    exit_class::terminate(run(&argv_os, None), &argv_os)
 }
 
 #[cfg(feature = "root-only")]
@@ -171,7 +147,7 @@ fn check_privileges() -> Result<(), GuardError> {
              Build without --features root-only for capability-based mode.",
             euid
         );
-        process::exit(3);
+        std::process::exit(3);
     }
     eprintln!(
         "[workspace-guard] running in root-only mode (soft barrier). \
@@ -374,7 +350,14 @@ fn normalize_multicall(argv: &[OsString]) -> Vec<OsString> {
     out
 }
 
-fn run(argv_os: &[OsString]) -> Result<(), GuardError> {
+/// Brokered-exec context parameter. Root-only builds have no exec broker, so
+/// the context type does not exist there and the parameter carries nothing.
+#[cfg(feature = "capability-mode")]
+pub(crate) type Brokered<'a> = Option<&'a exec_env::BrokeredExec<'a>>;
+#[cfg(not(feature = "capability-mode"))]
+pub(crate) type Brokered<'a> = Option<&'a ()>;
+
+pub(crate) fn run(argv_os: &[OsString], brokered: Brokered<'_>) -> Result<(), GuardError> {
     let t = trace_start("check_privileges");
     check_privileges()?;
     trace_end(t, "check_privileges");
@@ -387,7 +370,7 @@ fn run(argv_os: &[OsString]) -> Result<(), GuardError> {
     let argv_os: &[OsString] = &normalized;
 
     if argv_os.len() <= 1 {
-        return exec::execve_real_git(argv_os, None, None);
+        return exec::execve_real_git(argv_os, None, None, brokered);
     }
 
     let argv: Vec<&[u8]> = argv_os.iter().map(|a| a.as_bytes()).collect();
@@ -458,10 +441,10 @@ fn run(argv_os: &[OsString]) -> Result<(), GuardError> {
         }
 
         #[cfg(feature = "capability-mode")]
-        return exec::execve_real_git(&argv_effective, Some(&state), git_dir.as_deref());
+        return exec::execve_real_git(&argv_effective, Some(&state), git_dir.as_deref(), brokered);
     }
 
-    exec::execve_real_git(&argv_effective, Some(&state), None)
+    exec::execve_real_git(&argv_effective, Some(&state), None, brokered)
 }
 
 #[cfg(test)]

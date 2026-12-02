@@ -115,8 +115,8 @@ pub fn run(git_dir: &Path) -> Vec<String> {
     // 0755 git dir, which blocked deploy-guard and the bootstrap candidate.
     // Config policy and locked paths above still apply to root.
     if nix::unistd::geteuid().as_raw() != 0 {
-        if let Some((uid, gid)) = crate::wsgit::wsgit_ids() {
-            drift.extend(crate::gitown::check(git_dir, uid, gid));
+        if let Some((uid, _)) = crate::wsgit::wsgit_ids() {
+            drift.extend(crate::gitown::check(git_dir, uid));
         }
     }
     warn_hooks_drift(git_dir);

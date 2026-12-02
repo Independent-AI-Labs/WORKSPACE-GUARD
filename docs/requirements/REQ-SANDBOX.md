@@ -160,7 +160,7 @@ weaken, the posture of REQ-EXEC-120-124.
 ### 2.2 Throttle Policy
 
 - **REQ-CAP-060**: The following capabilities shall be **stripped from every
-  binary** that is not in the explicit allowlist:
+  binary** outside the explicit allowlist:
   - `cap_dac_read_search` (Shocker CVE-2014-0038, never needed by agent
     workloads).
   - `cap_sys_admin` (broad privilege, only needed by mount/umount which are
@@ -187,7 +187,7 @@ weaken, the posture of REQ-EXEC-120-124.
   - `cap_setuid` for `/usr/bin/sudo`, `/usr/bin/su`, `/usr/bin/passwd`
     (identity switching, already SUID).
   - `cap_setpcap` for `/usr/bin/sudo` (transitive cap passing).
-- **REQ-CAP-062**: Any capability found on a binary that is not in the
+- **REQ-CAP-062**: Any capability found on a binary outside the
   allowlist shall be stripped via `setcap` during `make deploy-guard INSTALL_LOCK=true`. The
   pre-strip state is recorded in `res/fcap-baseline.yaml` for audit.
 - **REQ-CAP-063**: The drift checker shall detect new file capabilities
@@ -233,7 +233,7 @@ weaken, the posture of REQ-EXEC-120-124.
 - **REQ-SBX-102**: The profile selection may be stored in
   `config/sandbox/profiles.yaml` mapped by hostname pattern, so the launcher
   can auto-select based on the current hostname if `--profile auto` is passed.
-  The auto-selection logic is in the launcher script, not in a compiled
+  The auto-selection logic is in the launcher script rather than in a compiled
   binary.
 
 ### 3.2 Rootless Profile (Landlock + seccomp)
@@ -358,7 +358,7 @@ weaken, the posture of REQ-EXEC-120-124.
     binary.
   - **WARNING**: new SUID binary not on GTFOBins, removed SUID binary (may
     indicate an apt upgrade overwriting a guard), sudoers file change.
-  - **INFO**: new file in a watched directory that is not a binary.
+  - **INFO**: new non-binary file in a watched directory.
 - **REQ-AUD-172**: The drift checker shall exit non-zero if any CRITICAL
   drift is found. CI pipelines call `make drift-check` as a gate.
 - **REQ-AUD-173**: The drift checker shall output a machine-readable YAML
@@ -417,7 +417,7 @@ weaken, the posture of REQ-EXEC-120-124.
   ```
 - **REQ-SYNC-205**: The script shall emit `res/cve-catalog.yaml` from the
   hardcoded CVE list in `docs/RESEARCH-SYSTEM-BINARIES.md` section 3. The
-  catalog is maintained as a static reference, not fetched dynamically,
+  catalog is maintained as a static reference rather than fetched dynamically,
   because NVD rate-limits and the CVE list is curated.
 - **REQ-SYNC-206**: The script shall support `--dry-run` which prints the
   planned actions (what would be contained, what caps would be stripped)
@@ -503,14 +503,14 @@ weaken, the posture of REQ-EXEC-120-124.
 ## Non-Requirements
 
 - **Kernel patching**: The program does not patch the kernel. Kernel CVE
-  mitigations are via seccomp/cap drop/namespace isolation, not kernel
+  mitigations are via seccomp/cap drop/namespace isolation rather than kernel
   upgrades. Kernel patching is the operator's responsibility.
 - **Network firewall**: The program does not configure iptables/nftables.
   Network isolation is via network namespaces (no interfaces) or gVisor /
   Firecracker isolation.
 - **Container runtime replacement**: The program does not replace Docker or
-  Podman. The sandbox launcher is a separate tool for AI agent workloads,
-  not a general container runtime.
+  Podman. The sandbox launcher is a separate tool for AI agent workloads
+  rather than a general container runtime.
 - **Multi-host orchestration**: The program runs on a single host. Fleet
   management is out of scope.
   Ansible/playbook integration is a future extension.

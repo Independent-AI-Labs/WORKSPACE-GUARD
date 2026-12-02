@@ -106,6 +106,38 @@ pub fn git_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
     ]
 }
 
+/// Access ACL for a mutable git-state FILE: root owns it and `wsgit` may write.
+///
+/// Root ownership is deliberate. `.git` is sticky and group-writable (the group
+/// bits are the ACL mask), so with `fs.protected_regular=2` the kernel's
+/// `may_create_in_sticky` refuses `O_CREAT` on an existing file whose owner
+/// differs from both the directory owner and the caller, returning EACCES
+/// regardless of mode bits or capabilities. Making the file owner equal the
+/// directory owner exempts the check for every caller; `wsgit` keeps write
+/// access through the named entry, bounded by the mask.
+pub fn mutable_file_entries(wsgit: Uid) -> Vec<AclEntry> {
+    vec![
+        AclEntry::new(TAG_USER_OBJ, PERM_READ | PERM_WRITE, NO_ID),
+        AclEntry::new(TAG_USER, PERM_READ | PERM_WRITE, wsgit.as_raw()),
+        AclEntry::new(TAG_GROUP_OBJ, PERM_READ | PERM_WRITE, NO_ID),
+        AclEntry::new(TAG_MASK, PERM_READ | PERM_WRITE, NO_ID),
+        AclEntry::new(TAG_OTHER, PERM_READ, NO_ID),
+    ]
+}
+
+/// Access ACL for a mutable git-state DIRECTORY: root owns it, `wsgit` may
+/// create and remove its own entries. Same sticky-directory reasoning as
+/// [`mutable_file_entries`].
+pub fn mutable_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
+    vec![
+        AclEntry::new(TAG_USER_OBJ, PERM_RWX, NO_ID),
+        AclEntry::new(TAG_USER, PERM_RWX, wsgit.as_raw()),
+        AclEntry::new(TAG_GROUP_OBJ, PERM_RWX, NO_ID),
+        AclEntry::new(TAG_MASK, PERM_RWX, NO_ID),
+        AclEntry::new(TAG_OTHER, PERM_RX, NO_ID),
+    ]
+}
+
 /// Access ACL that adds `wsgit` rwx while preserving the existing owner,
 /// group and other permission bits. Used for trees the guard does not own.
 pub fn access_entries_preserving(mode: u32, wsgit: Uid) -> Vec<AclEntry> {

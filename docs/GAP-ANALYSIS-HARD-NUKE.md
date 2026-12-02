@@ -29,7 +29,7 @@ The four-layer design in [RESEARCH-SYSTEM-BINARIES.md](RESEARCH-SYSTEM-BINARIES.
 
 - **Program I** is installed (`host-exec`, file caps on `/usr/bin/git`).
 - **Programs II-A, II-B, III** are optional and **not deployed** on this host.
-- **`workspace-sandbox-launcher` is spec-only** ,  not implemented in the repo.
+- **`workspace-sandbox-launcher` is spec-only**  and remains unimplemented in the repo.
 
 The `/dev/sda` incident is therefore **outside Program I's threat model** ([REQUIREMENTS.md](../REQUIREMENTS.md) §Non-Requirements: no namespace isolation, no MAC) and **inside the residual risk** that Programs II-III were designed to close but have not been rolled out.
 
@@ -49,7 +49,7 @@ The `/dev/sda` incident is therefore **outside Program I's threat model** ([REQU
 
 Git Guard does not parse `make`, `cargo`, `bash`, or child processes of those tools. Only invocations of `/usr/bin/git` are policy-checked.
 
-### 2.2 OS permissions (incidental, not guard)
+### 2.2 OS permissions (incidental rather than guard)
 
 On `vm-ws` at time of writing:
 
@@ -64,7 +64,7 @@ Block nodes are `root:disk` mode `660`. User `agent` is **not** in group `disk`,
 
 ### 2.3 What Git Guard would have blocked
 
-If the agent had tried to destroy work **via git** (`git reset --hard`, `git push --force`, hook bypass env vars, dangerous `-c` keys), Program I would have blocked it. The incident used the **unguarded shell/build path**, not git.
+If the agent had tried to destroy work **via git** (`git reset --hard`, `git push --force`, hook bypass env vars, dangerous `-c` keys), Program I would have blocked it. The incident used the **unguarded shell/build path** rather than git.
 
 ---
 
@@ -236,7 +236,7 @@ Gaps are numbered for traceability. Severity: **C** = critical (OS destruction o
 | ID | Gap | Evidence |
 |----|-----|----------|
 | **GAP-M01** | `workspace-sandbox-launcher` not implemented | [SPEC-SANDBOX.md](specifications/SPEC-SANDBOX.md); glob finds 0 files |
-| **GAP-M02** | `install-lock` / `install-home-lock` optional, not in default vm-ws stack | [PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md](PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md) |
+| **GAP-M02** | `install-lock` / `install-home-lock` optional absent from the default vm-ws stack | [PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md](PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md) |
 | **GAP-M03** | auditd has no block-device write rules | [config/auditd/99-workspace-guard.rules](../config/auditd/99-workspace-guard.rules) |
 | **GAP-M04** | `chattr +i` lock failure does not abort install | [SPEC-GIT-GUARD-HARDENING.md](specifications/SPEC-GIT-GUARD-HARDENING.md) |
 | **GAP-M05** | Network exfil / remote destructive pulls out of scope | [REQUIREMENTS.md](../REQUIREMENTS.md) |
@@ -283,7 +283,7 @@ From [RESEARCH-SYSTEM-BINARIES.md](RESEARCH-SYSTEM-BINARIES.md) §5:
 > standard Docker/runc isolation is **insufficient** for untrusted code execution  
 > **Consensus:** Default to Firecracker/Kata for untrusted code; gVisor for compute-heavy workloads
 
-Gemini CLI (Mar 2026) and Agent Sandbox SIG are cited as industry movement toward **per-command sandboxing**, not single-binary git wrapping.
+Gemini CLI (Mar 2026) and Agent Sandbox SIG are cited as industry movement toward **per-command sandboxing** rather than single-binary git wrapping.
 
 **WORKSPACE-GUARD today:** git-only wrap on host-exec = **below** the research consensus for untrusted agent code execution.
 
@@ -291,7 +291,7 @@ Gemini CLI (Mar 2026) and Agent Sandbox SIG are cited as industry movement towar
 
 [REQ-HOME-LOCK.md](requirements/REQ-HOME-LOCK.md): rootless agent wrote `~/.gitconfig` via editor subprocess ,  bypassed git intercept. Response: Program III.
 
-The `/dev/sda` incident is the **same structural failure**: agent used an **unguarded execution path** (build/shell, not `git`) to cause host-wide harm. Program III does not help; Program II-B would.
+The `/dev/sda` incident is the **same structural failure**: agent used an **unguarded execution path** (build/shell rather than `git`) to cause host-wide harm. Program III does not help; Program II-B would.
 
 ### 6.5 Defense-in-depth status table
 
@@ -348,7 +348,7 @@ Sources are cached in [docs/references/](references/SOURCES.md) (offline-verifia
 |----------|----------------------------|-----------------|-----|
 | MicroVM (Firecracker/Kata) for untrusted agents | Zylos Research, Agent Sandbox SIG | Tier listed in SPEC-SANDBOX | Not offered to IDE path |
 | gVisor for syscall interception | gVisor MAGI, Gemini CLI PR | Tier listed | Not deployed |
-| Per-command sandbox, not repo-tool-only wrap | Gemini CLI, Sandlock | Git-only on host-exec | **GAP-C01, GAP-C05** |
+| Per-command sandbox rather than repo-tool-only wrap | Gemini CLI, Sandlock | Git-only on host-exec | **GAP-C01, GAP-C05** |
 | seccomp `AF_ALG` block | Copy Fail mitigations | In systemd unit only | IDE shells exposed (**GAP-C09**) |
 
 ### 7.6 Industry vs WORKSPACE-GUARD positioning
@@ -400,7 +400,7 @@ Agent
 
 **Guards encountered:** none until `install-lock`. Copy Fail path: corrupt unwrapped SUID via `AF_ALG` → root → wipe.
 
-### Path D ,  sandboxed agent (designed, not deployed)
+### Path D ,  sandboxed agent (designed and undeployed)
 
 ```
 Agent
@@ -432,7 +432,7 @@ Agent
 |--------|----------------------------|
 | `dd of=/dev/sda` via build/shell | **No** |
 | `mkfs` / `wipefs` on block devices | **No** |
-| Raw `open("/dev/nvme0n1","wb")` | **No** (EACCES without root/disk; not guard) |
+| Raw `open("/dev/nvme0n1","wb")` | **No** (EACCES without root/disk; rather than guard) |
 | `sudo dd ...` (agent in sudo group) | **No** |
 | `git reset --hard` via `/usr/bin/git` | **Yes** |
 | Hook bypass env on guarded git | **Yes** |
@@ -496,7 +496,7 @@ sudo make install-home-lock
 sudo make install-auditd
 ```
 
-Update [PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md](PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md) to make these **required** for `vm-ws`, not optional.
+Update [PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md](PLAN-GUARD-DEPLOYMENT-RECONCILIATION.md) to make these **required** for `vm-ws` and mandatory.
 
 *Aligns with:* CIS SUID audit, REQ-HOME-LOCK incident response.
 
@@ -528,7 +528,7 @@ From [RESEARCH-SYSTEM-BINARIES.md](RESEARCH-SYSTEM-BINARIES.md) §5 "unsupported
 
 ## 12. Conclusion
 
-WORKSPACE-GUARD **correctly protects git abuse** on `vm-ws` but **does not protect the host from agent build/shell actions**, including the `/dev/sda` wipe incident class. The research and specifications **already identify** the required layers (sandbox Landlock, `PrivateDevices`, seccomp, binary lock, home lock); the gap is **deployment and implementation**, not threat-model ignorance.
+WORKSPACE-GUARD **correctly protects git abuse** on `vm-ws` but **does not protect the host from agent build/shell actions**, including the `/dev/sda` wipe incident class. The research and specifications **already identify** the required layers (sandbox Landlock, `PrivateDevices`, seccomp, binary lock, home lock); the gap is **deployment and implementation** rather than threat-model ignorance.
 
 **Single sentence:** *Program I is doing its job; Programs II and III were designed to stop exactly this class of harm and are not live on the agent path that ran the build.*
 

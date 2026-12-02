@@ -15,7 +15,8 @@ The replacement is a **Rust binary** installed as a **capability-enabled** execu
 
 1. The real git at `/usr/bin/git.original` is mode 700 root:root: unreadable and unexecutable by non-root.
 2. No sudoers rule allows direct execution of git.original.
-3. The guard itself is a compiled Rust binary, not a readable script.
+3. The guard itself ships as a compiled Rust binary. No readable script is
+   installed.
 
 For environments where file capabilities are unavailable (PRoot, containers running as root), a **root-only mode** (`--features root-only`) provides a soft barrier with the same policy engine.
 
@@ -70,7 +71,8 @@ This document specifies the requirements for the Rust binary. The installation/d
   original argument vector shall be forwarded unchanged. A blocked subcommand
   identified before its separator remains blocked.
 - **REQ-GGUARD-011**: The binary shall identify the Git subcommand by parsing
-  Git's global-option grammar, not by selecting the first non-dash token. It
+  Git's global-option grammar. Selecting the first non-dash token is
+  insufficient. It
   shall classify leading global options as: terminal query options that admit
   no subcommand, modifier options with no operand, and value-taking options
   whose separate or attached operand must be consumed. At minimum, operand
@@ -146,7 +148,8 @@ This document specifies the requirements for the Rust binary. The installation/d
   hint. The guard shall always attempt stderr delivery and shall also attempt
   `/dev/tty` delivery when a controlling terminal exists and is not the same
   terminal as stderr. Sameness shall be established from terminal/session
-  identity, not pathname, inode, or ordinary file-device identity: `/dev/tty`
+  identity. Pathname, inode, and ordinary file-device identity are
+  insufficient: `/dev/tty`
   may alias the same pseudoterminal through different filesystem metadata. It
   shall not print the report twice to the same terminal. Failure to open,
   identify, or completely write either destination shall be surfaced through
@@ -333,8 +336,8 @@ This document specifies the requirements for the Rust binary. The installation/d
   operator to `sudo git stash`; agents shall keep using the sanctioned
   `AGENTS.md` alternatives (a temporary worktree for baseline comparisons, or
   `git diff` output for snapshots).
-- **REQ-GGUARD-051**: The `branch` command shall block branch-force semantics,
-  not only the literal `-D` spelling. Block forced deletion (`-D` and every
+- **REQ-GGUARD-051**: The `branch` command shall block branch-force semantics
+  beyond the literal `-D` spelling. Block forced deletion (`-D` and every
   delete-plus-force combination), forced create/reset (`-f` or `--force`),
   forced rename (`-M` and move-plus-force), and forced copy (`-C` and
   copy-plus-force). Short-option clusters and every equivalent long-option form
@@ -343,7 +346,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   absent. Branch option interpretation shall stop at its applicable `--`, and
   post-separator operands shall not be classified as force options.
 - **REQ-GGUARD-052**: The `push` command shall block force-push semantics for
-  every user, not only literal force flags. Block `-f` in every valid short
+  every user, covering forms beyond literal force flags. Block `-f` in every valid short
   cluster, `--force`, bare and value-bearing `--force-with-lease`, refspecs whose
   force marker is a leading `+`, and `--mirror`. Equivalent option spellings
   accepted by the pinned Git parser shall produce the same decision. The guard
@@ -370,7 +373,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   ancestry: every actual amend option accepted by the pinned commit parser shall
   exit 1 for non-root users, while the verified root operator path may proceed
   through the normal commit contract checks. Parsing shall follow commit's
-  option grammar and applicable `--`; prefixes or operands that are not amend
+  option grammar and applicable `--`; prefixes or operands other than amend
   options shall not block. The decision shall not depend on branch state,
   upstream naming, remote-tracking freshness, detached-HEAD state, a subprocess,
   or network access.
@@ -389,11 +392,11 @@ This document specifies the requirements for the Rust binary. The installation/d
   `--reset-author`), author date (`--date[=]`), and the authorship-reusing forms
   `-C <commit>`/`--reuse-message[=]` and `-c <commit>`/`--reedit-message[=]`,
   distinguished byte-exactly from the global `-c`/`-C` options that precede the
-  subcommand. Prefixes or operands that are not these options shall not block.
+  subcommand. Prefixes or operands other than these options shall not block.
   The guard-injected per-UID identity remains the only authorship a non-root
   commit may carry; cataloged identity and editor environment names that could
-  override it shall be removed before real Git, per REQ-GGUARD-070, not merely
-  reported. The decision shall not depend on
+  override it shall be removed before real Git, per REQ-GGUARD-070. Merely
+  reporting them is insufficient. The decision shall not depend on
   branch state, upstream naming, remote-tracking freshness, detached-HEAD
   state, a subprocess, or network access.
 
@@ -459,7 +462,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   executable and command line, which only the guard can launch) and its own
   subcommand verb is `create` or `apply`. No caller-settable environment
   variable or argument shall authorize a `stash` invocation, and a
-  caller-issued `git stash` (whose parent is a shell, not a running porcelain)
+  caller-issued `git stash` (whose parent is a shell rather than a running porcelain)
   shall stay blocked. This mirrors the structural authorization of
   REQ-GGUARD-064.
 - **REQ-GGUARD-184**: A direct `checkout -f` / `--force` and a direct `fetch`
@@ -746,8 +749,8 @@ This document specifies the requirements for the Rust binary. The installation/d
   not live under `/var/log`, which is `root:syslog 0775` on Debian/Ubuntu and
   therefore group-writable. The fixed
   directory shall be verified through a trusted parent-chain directory fd as
-  `root:root` exact mode `0750`, not group/other-writable, and every ancestor
-  shall likewise be `root:root`, not group/other-writable, and not a symlink. The decimal filename
+  `root:root` exact mode `0750`, with group and other write denied, and every ancestor
+  shall likewise be `root:root` with group and other write denied and no symlink. The decimal filename
   shall derive only from kernel real UID. The opened target shall be a no-follow
   regular file, `root:root`, exact mode `0600`, with no special bits; a newly
   created file shall be secured before use. The guard shall lock the file, append
@@ -771,7 +774,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   under REQ-GGUARD-112 and shall not create audit records. Raw byte values shall
   be percent-encoded before insertion: preserve only the approved unreserved
   ASCII set and encode every `%`, `|`, `=`, space, CR/LF, control byte, and byte
-  `>=0x7f` as uppercase `%HH`. Encoding is reversible framing, not redaction;
+  `>=0x7f` as uppercase `%HH`. Encoding is reversible framing and preserves every byte;
   decoding shall recover the exact original bytes.
   `argc` and contiguous indexed argument fields shall preserve boundaries and
   empty arguments; joined command strings are forbidden. Field names/order,
@@ -793,7 +796,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   workspace/caller paths, world-writable files, or any unverified alternate
   logger. Only interrupted syscalls may be safely retried. An `audit-failure`
   record may be persisted only through a separate already-verified authoritative
-  channel; otherwise it is a delivered diagnostic, not a stored audit event.
+  channel; otherwise it remains a delivered diagnostic and is never stored as an audit event.
 - **REQ-GGUARD-093**: The guard shall not redact, mask, omit, hash, or truncate
   caller input, environment evidence, helper output, reasons, or hints from any
   destination where another requirement requires that evidence to be delivered
@@ -807,13 +810,13 @@ This document specifies the requirements for the Rust binary. The installation/d
 
 ### 11. Exit Codes
 
-- **REQ-GGUARD-100**: Policy allowance shall preserve real Git's process outcome,
-  not force success. After required relock/reconciliation, normal Git exit `0`
+- **REQ-GGUARD-100**: Policy allowance shall preserve real Git's process outcome
+  and never force success. After required relock/reconciliation, normal Git exit `0`
   shall produce guard exit `0`, every other normal Git exit shall preserve the
   exact code, and signal termination shall terminate the guard with the same
   signal so callers observe signaled status rather than a synthetic normal exit.
   Because the guard forks and waits to perform post-exec policy work, the outcome
-  is propagated after `wait`, not returned “via exec.” A documented post-exec
+  is propagated after `wait`. Returning it “via exec” is impossible. A documented post-exec
   invariant/reconciliation failure may override Git's outcome with `EX_IOERR`
   (`74`) after reporting that Git's operation already stands. Fork, capability-
   loan, exec, wait, and other supervision failures shall use their typed guard
@@ -936,8 +939,8 @@ This document specifies the requirements for the Rust binary. The installation/d
   or failed stderr write shall not be ignored: before Git starts it becomes typed
   exit-3 `GuardUnavailable { stage=warning-stderr, ... }` and executes no Git;
   after Git starts it becomes exit 3 and states that Git's operation may already
-  stand. The resulting guard-unavailable report, not the warning, follows
-  REQ-GGUARD-110. Expected trace output, helper stderr, contract streams,
+  stand. The resulting guard-unavailable report follows
+  REQ-GGUARD-110; the warning class does not apply. Expected trace output, helper stderr, contract streams,
   validation/integrity/audit failures, and installer diagnostics retain their
   own classes. A background-push detection failure is not a warning;
   REQ-GGUARD-053 requires an exit-1 fail-closed block.
@@ -970,7 +973,7 @@ This document specifies the requirements for the Rust binary. The installation/d
 ### 13. Security Hardening (Rust-Specific)
 
 - **REQ-GGUARD-120**: Hardening shall be a verified property of the exact
-  privileged `workspace-guard` ELF, not an assumed Cargo setting. The release and
+  privileged `workspace-guard` ELF. An assumed Cargo setting is insufficient. The release and
   development profiles shall use `panic = "abort"` and
   `overflow-checks = true`; release shall additionally use `opt-level = "z"`,
   `lto = true`, `codegen-units = 1`, and `strip = true`. The pinned
@@ -1098,7 +1101,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   3. Running `git --version` as the current user and confirming it succeeds
   4. Running `git reset --hard` as the current user and confirming it is blocked
 - **REQ-GGUARD-147**: If any step of the installation fails, the script shall attempt to restore the original state: copy `/usr/bin/git.original` back to `/usr/bin/git` and set permissions to 0755. A clear error message shall be displayed.
-- **REQ-GGUARD-148**: `make deploy-guard` shall be idempotent for the host-exec class: it reconciles drift when `deployment-class` is `host-exec` or missing after legacy uninstall, including stale guard binary hash, stale `git-ssh-wrapper` or `agent-git-identity` hash, wrong file caps on `/usr/bin/git` or `git-ssh-wrapper`, pam artifacts, missing `dpkg-divert` (for `/usr/bin/git` or `/usr/lib/git-core/git`), a missing or incorrect `/usr/lib/git-core/git` guard symlink, apt hook, or immutable flags. Drift detection shall read `/usr/lib/workspace-guard/deployment-class` only (not infer from CapAmb or pam state). Functional verify shall use `runuser`, not `su -`. The script shall skip re-installation only when **fully healthy**. `make deploy-guard` sets `GUARD_FORCE_RECONCILE=1` and shall always reconcile.
+- **REQ-GGUARD-148**: `make deploy-guard` shall be idempotent for the host-exec class: it reconciles drift when `deployment-class` is `host-exec` or missing after legacy uninstall, including stale guard binary hash, stale `git-ssh-wrapper` or `agent-git-identity` hash, wrong file caps on `/usr/bin/git` or `git-ssh-wrapper`, pam artifacts, missing `dpkg-divert` (for `/usr/bin/git` or `/usr/lib/git-core/git`), a missing or incorrect `/usr/lib/git-core/git` guard symlink, apt hook, or immutable flags. Drift detection shall read `/usr/lib/workspace-guard/deployment-class` only (not infer from CapAmb or pam state). Functional verify shall use `runuser`; `su -` is forbidden. The script shall skip re-installation only when **fully healthy**. `make deploy-guard` sets `GUARD_FORCE_RECONCILE=1` and shall always reconcile.
 - **REQ-GGUARD-149**: An uninstall procedure shall be available via `make uninstall-guard` which:
   1. Removes `/usr/bin/git` (the guard)
   2. Restores `/usr/bin/git.original` to `/usr/bin/git` with mode 0755
@@ -1144,7 +1147,7 @@ This document specifies the requirements for the Rust binary. The installation/d
   │   ├── binary_guard/main.rs      # bin root; policy_types.rs, tests.rs
   │   ├── yaml_edit/main.rs         # bin root; engine, schema, splice, ...
   │   └── git_ssh.rs                # bin root
-  └── git-guard/                    # standalone; not a workspace member
+  └── git-guard/                    # standalone; outside the workspace member set
       ├── Cargo.toml
       ├── Cargo.lock
       ├── dependency-closure.json
@@ -1200,7 +1203,7 @@ unlink+recreate needs only directory write permission. Git operations
 and tampering are the same syscalls; only the actor differs. The
 guard is the one trusted channel through which git runs privileged
 (cap loan, REQ-GGUARD-15x), so the lock lifecycle belongs inside the
-guard, not in operator discipline.
+guard. Operator discipline alone is insufficient.
 
 - **REQ-GGUARD-174**: Policy files and their directories shall be
   root-owned: `config/` in guarded repos `root:root 0755`, tracked
@@ -1237,7 +1240,7 @@ guard, not in operator discipline.
   `reconcile-protected-path-drift` REQ-GGUARD-112 warning
   when reconcile finds these missing root ownership or the immutable
   flag; re-applying `+i` remains a root-run repair action
-  (`install-hooks-recursive`), not a guard duty.
+  (`install-hooks-recursive`) and stays outside guard duties.
 
 ---
 
@@ -1265,6 +1268,32 @@ OpenSSH admits only its own uid or root as a peer, and `/usr/bin/ssh` is
 contained so the wrapper's allowlist is backed by an enforced control rather
 than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
 
+REQ-GGUARD-219 .. REQ-GGUARD-223 were added 2026-12-02 after S16 was diagnosed.
+Agent-side `git fetch` and `git push` failed on every internal subcommand. Two
+barriers were stacked: the guard execute ACL omitted `wsgit` (EACCES), and behind
+it the kernel's capability-dumb safety check refused execve of the
+capability-bearing guard from an empty bounding set (EPERM). REQ-GGUARD-219
+closes the first. REQ-GGUARD-220 closes the second with a capless exec-path
+frontend that passes descriptors rather than capturing output. REQ-GGUARD-221
+and REQ-GGUARD-222 make every brokered approval and refusal auditable in a
+kernel append-only sink, because the broker approves executions the user never
+typed. REQ-GGUARD-223 holds confinement unchanged. They amend REQ-GGUARD-211
+(the execute grant now includes `wsgit`) and REQ-GGUARD-021a (allow evidence is
+no longer limited to root sudo-gated subcommands). See SPEC-GIT-WSGIT 7 and 13.6,
+SPEC-AUDIT 6, and `docs/research/RESEARCH-GIT-EXEC-PATH-2026-12.md`.
+
+REQ-GGUARD-224 was added 2026-12-02 after a root `git commit` passed every
+pre-commit gate and then failed at the final message write. The refusal was
+`EACCES` rather than `EPERM`, and survived widening the file to `0666`; root held full
+capabilities and was AppArmor-unconfined. `strace` showed
+`openat(".git/COMMIT_EDITMSG", O_WRONLY|O_CREAT|O_TRUNC, 0666) = -1 EACCES` while
+the same process created `.git/index.lock` successfully, and `touch` on the same
+file succeeded because `utimensat` carries no `O_CREAT`. The cause was
+`fs.protected_regular=2` acting on the sticky, group-writable `.git` directory
+against a `wsgit`-owned file. It amends REQ-GGUARD-188 (mutable state is root-owned
+with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPEC-GIT-WSGIT
+4.8 and `docs/research/RESEARCH-GIT-EXEC-PATH-2026-12.md` 11.
+
 - **REQ-GGUARD-185**: The deployment shall provision a dedicated system identity
   `wsgit` (user and group) with no login shell, no writable home, no
   supplementary groups, and no capability in any set. The guard shall resolve
@@ -1286,14 +1315,18 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   `CHILD_SETUP_CAP_FAIL` status byte and exit; the parent shall map it to
   `MissingCap` (exit 3). After exec, real Git shall have empty permitted,
   effective, inheritable, ambient and bounding sets.
-- **REQ-GGUARD-188**: Ownership of the git dir shall be split. Root shall own
-  the policy paths: `.git` itself, `config`, `config.worktree`, `hooks/` and its
-  contents, `info/` and its contents, `commondir`, `gitdir`, and `.gitmodules`.
-  The `wsgit` identity shall own all other git-dir state, including `objects/`,
-  `refs/`, `logs/`, `index`, `HEAD`, `packed-refs`, and every transient file Git
-  creates. The policy set shall be an allowlist of names; any unnamed entry is
-  mutable. Mutable files shall be `0o664` and mutable directories `0o775` so the
-  agent can read but not write Git state.
+- **REQ-GGUARD-188**: Ownership of the git dir shall be split by **lock state**
+  rather than by owner. Root shall own every path under the git dir. The policy paths
+  (`.git` itself, `config`, `config.worktree`, `hooks/` and its contents, `info/`
+  and its contents, `commondir`, `gitdir`, and `.gitmodules`) shall additionally
+  carry the filesystem immutable flag. All other git-dir state, including
+  `objects/`, `refs/`, `logs/`, `index`, `HEAD`, `packed-refs`, and every transient
+  file Git creates, shall be mutable: root-owned, unlocked, and carrying a POSIX
+  access ACL granting `wsgit` write (REQ-GGUARD-224). The policy set shall be an
+  allowlist of names; any unnamed entry is mutable. Mutable files shall be `0o664`
+  and mutable directories `0o775` so the agent can read but not write Git state.
+  Mutable state shall **not** be `wsgit`-owned: see REQ-GGUARD-224 for the kernel
+  rule that makes `wsgit` ownership fatal for root callers.
 - **REQ-GGUARD-189**: The `.git` directory shall remain root-owned with the
   sticky bit set (mode `0o1775`) and shall carry a POSIX access ACL granting
   `wsgit` `rwx` with mask `rwx`. `wsgit` shall thereby be able to create and
@@ -1306,7 +1339,7 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   owner, group and other permission bits** and adds `wsgit` `rwX` with an
   explicit `mask::rwx`. A default ACL granting `wsgit` `rwX`, the invoking agent
   `rwX` and an explicit `mask::rwx` shall be set **only on the worktree root and
-  the git dir**, not on every directory: a default ACL is a permanent grant and
+  the git dir**. Every other directory is excluded: a default ACL is a permanent grant and
   every file created later inherits it. The explicit mask is required so a file
   created with a restrictive mode does not remove `wsgit` access. The walk shall
   prune `.git`, `.venv`, `node_modules` and `target`.
@@ -1335,8 +1368,8 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   origin user and shall not use the caller's `SSH_AUTH_SOCK`, which lives in a
   `0700` per-user runtime directory `wsgit` cannot traverse.
   `SSH_AUTH_SOCK` shall be forwarded only for `fetch`, `push` and `ls-remote`
-  and stripped otherwise. `IdentityFile` shall name the provisioned key pair,
-  not the public half.
+  and stripped otherwise. `IdentityFile` shall name the provisioned key pair
+  rather than the public half.
   `UserKnownHostsFile` shall live in a **persistent** `wsgit`-owned `0o700`
   directory under `/var/lib/workspace-guard-wsgit`; `/run/workspace-guard-wsgit`
   shall hold per-boot ephemeral state only. The agent shall reach neither. The
@@ -1355,11 +1388,12 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   root-deployed artifact. `WORKSPACE_ROOT` shall be resolved physically so a
   symlinked checkout path cannot widen the walk to `/`.
 - **REQ-GGUARD-196**: Rollback shall restore the `sealed/git` file capability,
-  restore root ownership of mutable git-dir state, remove the `wsgit` ACL
-  entries, and restore the recorded delivery mode. The `wsgit` account may
+  remove the `wsgit` ACL entries from the git dir and from mutable git-dir state,
+  and restore the recorded delivery mode. Mutable state is already root-owned
+  (REQ-GGUARD-224), so rollback shall not re-own it. The `wsgit` account may
   remain provisioned.
-- **REQ-GGUARD-197**: Post-exec reconcile shall verify REQ-GGUARD-186, 188, 189
-  and 190 and shall report drift as fatal (exit 74) with the Git result
+- **REQ-GGUARD-197**: Post-exec reconcile shall verify REQ-GGUARD-186, 188, 189,
+  190 and 224 and shall report drift as fatal (exit 74) with the Git result
   standing, as in REQ-GGUARD-176. It shall additionally verify that no private
   key is readable by `wsgit`, that the persistent trust store exists and is
   `wsgit`-owned `0o700`, and that the guard carries the REQ-GGUARD-211 execute
@@ -1388,8 +1422,8 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   directory mode `0o1775` shall never be applied to a regular file. The real
   gitdir shall be resolved from the gitfile and the ownership split applied
   there.
-- **REQ-GGUARD-213**: Scope shall select the execution identity, not permission
-  to run. The guard shall grant the Git identity access only to repositories
+- **REQ-GGUARD-213**: Scope shall select the execution identity. Permission
+  to run is decided separately. The guard shall grant the Git identity access only to repositories
   inside the recorded workspace root or clones of provisioned remotes. In those
   repositories real Git shall run as `wsgit` with the ownership split and
   worktree ACLs. In any other repository real Git shall run as the **calling
@@ -1434,6 +1468,70 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
   the same policy, since the wrapper uses it to probe the agent. The
   `git-ssh-wrapper` entry in the binary lock shall never carry a deny-non-root
   policy, because the wrapper itself executes as `wsgit`.
+- **REQ-GGUARD-219**: The guard shall grant execute access on `/usr/bin/git` to
+  the `wsgit` identity in addition to the fleet login accounts. Real Git runs as
+  `wsgit` and dispatches its subcommands through `/usr/lib/git-core`, whose
+  entries resolve to the guard. `guard_fleet_login_accounts` excludes `wsgit`
+  because it is a nologin system uid, so the grant shall be explicit. The grant
+  shall be execute-only; read and write stay root-only and `other::---` shall be
+  preserved. Drift from this state shall be reported CRITICAL. This grant is
+  necessary but not sufficient: REQ-GGUARD-220 is the remaining control.
+- **REQ-GGUARD-220**: The Git exec path shall resolve to a capless multicall
+  frontend. The capability-bearing guard is excluded from that path. The confined identity has an
+  empty capability bounding set, and a binary whose file effective capability
+  bit is set is capability-dumb, so the kernel refuses execve with EPERM
+  (capabilities(7)). No ACL, ownership or mode change can alter that. The
+  frontend shall forward argv, the allowlisted environment and its actual
+  stdin, stdout and stderr to the caller-domain guard parent over an `AF_UNIX`
+  socketpair using `SCM_RIGHTS`; the parent shall run the normal guard engine,
+  including multicall normalisation, and exec real Git with the received
+  descriptors installed as 0, 1 and 2. Descriptor passing is required because
+  Git wires subcommand stdout directly to the transport descriptor and reads a
+  child's stdout while it runs; a capture-and-return channel cannot carry a
+  pack. The frontend shall not resolve to an unguarded real Git, which would
+  bypass the subcommand rules for every caller able to name the path. With no
+  channel present the frontend shall exit nonzero so Git aborts; there shall be
+  no alternate path.
+- **REQ-GGUARD-221**: Every brokered execution shall be recorded in the verified
+  root-owned audit sink before real Git runs, as `event=exec-allow` or
+  `event=exec-deny`, using the existing `v=1` grammar and REQ-GGUARD-091 percent
+  encoding, with `argc`, `argN` and `subcommand` so a brokered invocation is
+  byte-identical in the log to a typed one. Records shall additionally carry
+  `channel=exec`, the requesting client pid and a correlation id tying the exec
+  to its parent invocation. A sink failure shall yield `GuardUnavailable` and
+  the execution shall not happen. Denials shall be recorded too. The existing
+  `should_audit_allowed` gate, which records only root-privileged sudo-gated
+  subcommands, shall not be the control for brokered execs.
+- **REQ-GGUARD-222**: The audit sink shall be kernel append-only. The installer
+  shall set `FS_APPEND_FL` (`chattr +a`) on each per-uid sink file and on the
+  sink directory, and shall pre-create the files for every provisioned uid using
+  the same account enumeration as the fleet grant, plus `wsgit`. `open_locked`
+  shall verify the flag on an existing file and fail closed when it is absent.
+  The drift checker shall report a missing flag CRITICAL. The guard shall not be
+  given `CAP_LINUX_IMMUTABLE`, which would also grant `+i` on arbitrary files.
+  Rotation shall preserve the flag and shall never rewrite history.
+- **REQ-GGUARD-223**: The broker shall not widen confinement. The exec'd child
+  shall still drop to `wsgit` with an empty capability bounding set inside a
+  policy-protected repository, and shall still run as the calling uid outside
+   one. The frontend adds a channel and grants no privilege. A non-fleet uid shall still
+  be unable to execute `/usr/bin/git`.
+- **REQ-GGUARD-224**: Mutable git-dir state shall be root-owned and shall grant
+  `wsgit` access through a named POSIX ACL entry, never through `wsgit`
+  ownership. `.git` is sticky **and** group-writable, because the group permission
+  bits are the ACL mask and REQ-GGUARD-189 requires `mask::rwx`. With
+  `fs.protected_regular=2` the kernel's `may_create_in_sticky` returns `EACCES`
+  for `O_CREAT` on an existing file whose owner differs from both the directory
+  owner and the caller. Mode bits and capabilities do not affect that check. A
+  `wsgit`-owned `COMMIT_EDITMSG` therefore made every root `git commit` fail with
+  `could not open '.git/COMMIT_EDITMSG': Permission denied`, while agent commits
+  succeeded because real Git runs as `wsgit` and owns the file. Equal file and
+  directory owners exempt the check for every caller. Mutable files shall carry
+  `user:wsgit:rw-` and mutable directories `user:wsgit:rwx`, both bounded by
+  `mask::rw-`/`mask::rwx`; a mutable file shall never grant `wsgit` execute.
+  `gitown::check` shall verify owner, mode **and** the named grant, because root
+  ownership without the grant locks the Git identity out. The guard shall not
+  lower `fs.protected_regular`, remove the sticky bit, or drop the ACL mask to
+  make a root write pass.
 
 ---
 
@@ -1457,10 +1555,10 @@ than relied on alone. See SPEC-GIT-WSGIT 6.1 and attack surfaces S19 and S20.
 
 - **Contract check logic**: the WORKSPACE-CI contract checks remain in shell (`checks_quality.sh`). The guard only invokes them; it does not re-implement them.
 - **Pre-commit hook generation**: hook installation is handled by WORKSPACE-CI's `make install-hooks`.
-- **Tier/enforcement resolution**: `project_enforcement.yaml` parsing is done by the WORKSPACE-CI shell script, not by the guard binary.
+- **Tier/enforcement resolution**: `project_enforcement.yaml` parsing is done by the WORKSPACE-CI shell script. The guard binary performs no such parsing.
 - **Exempt-registry parsing**: the guard reads only the `path` scalars of the exempt-project registry with a bounded, byte-oriented line scan (REQ-GGUARD-179). It does not parse that registry as YAML at runtime. The registry is not the WORKSPACE-CI tier registry: tier and quality-gate resolution remain delegated to WORKSPACE-CI (REQ-GGUARD-083).
 - **Interactive prompts**: the guard never prompts the user. It blocks or allows. User interaction is the responsibility of pre-commit hooks.
 - **Network operations**: the guard does not make any network requests. All checks are local.
 - **Windows/macOS support**: this binary is Linux-only. SUID has no equivalent on Windows, and macOS has different security semantics.
 - **Subcommand aliasing**: the guard does not support git aliases. Aliases are resolved by real git after the guard passes through.
-- **Custom block lists**: the destructive command list is hardcoded in the binary, not configurable at runtime. Configuration lives in WORKSPACE-CI's shell-based pre-commit hooks, not in the guard.
+- **Custom block lists**: the destructive command list is hardcoded in the binary and fixed at runtime. Configuration lives in WORKSPACE-CI's shell-based pre-commit hooks and stays outside the guard.

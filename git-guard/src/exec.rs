@@ -1,11 +1,26 @@
+//! Real-Git execution: argv conversion, the transport channels, the fork and
+//! execve, and the post-exec relock. Responsibility is split three ways:
+//! `privilege` owns the capability transition and resource limits, `contract`
+//! owns target-repo resolution and the WORKSPACE-CI check, and this module owns
+//! the exec itself. Callers keep one import site through the re-exports below.
+
+mod contract;
+mod privilege;
+
+pub use contract::check_workspace_ci_contract;
+#[cfg(test)]
+pub use contract::resolve_toplevel;
+pub(crate) use privilege::clear_child_inheritable;
+#[cfg(feature = "capability-mode")]
+pub(crate) use privilege::post_exec_reconcile;
+pub use privilege::{raise_ambient_caps, set_resource_limits};
+
 use std::ffi::{CStr, CString, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use nix::fcntl::OFlag;
-use nix::sys::resource::{setrlimit, Resource};
-use nix::sys::signal::{kill, Signal};
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::Pid;
 
 use crate::child_env::collect_sudo_gated_env_warnings;
@@ -13,85 +28,18 @@ pub(crate) use crate::child_env::is_nested_session;
 use crate::child_status::{
     read_child_status, ChildStatus, CHILD_SETUP_CAP_FAIL, CHILD_SETUP_EXEC_FAIL, CHILD_SETUP_EXIT,
 };
-use crate::{
-    args::ArgState,
-    remote::repo_targets_provisioned_host,
-    wsroot::{classify_workspace_root, WorkspaceRoot},
-    GuardError, CONTRACT_POLL_MS, CONTRACT_SCRIPT, CONTRACT_TIMEOUT_MS, CORE_LIMIT, GIT_ORIGINAL,
-    NOFILE_LIMIT,
-};
+use crate::{args::ArgState, GuardError, GIT_ORIGINAL};
 
 #[cfg(test)]
 use crate::child_env::should_drop_child_env;
 #[cfg(test)]
-use crate::ALLOWED_VARS;
+use crate::{ALLOWED_VARS, CONTRACT_SCRIPT};
 
 // Re-exported so callers keep one import site for the real-Git
 // verification contract (REQ-GGUARD-006); the inode probe is test-only.
 #[cfg(test)]
 pub(crate) use crate::git_binary::is_guard_binary;
 pub(crate) use crate::git_binary::verify_git_original;
-#[cfg(feature = "capability-mode")]
-pub fn raise_ambient_caps() -> Result<(), GuardError> {
-    // sealed/git receives CAP_DAC_OVERRIDE from its own file capability.
-    // No capability is loaned through Inheritable or Ambient state.
-    caps::clear(None, caps::CapSet::Inheritable).map_err(|_| GuardError::MissingCap)?;
-    caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)
-}
-
-/// Called in the child process after fork, just before execve(sealed/git).
-/// Real Git carries no file capability and runs as the dedicated `wsgit`
-/// identity (REQ-GGUARD-187). Clearing inheritable and ambient state is the
-/// first step of that transition; `wsgit::drop_to_wsgit` performs the rest.
-#[cfg(feature = "capability-mode")]
-pub(crate) fn clear_child_inheritable() -> Result<(), GuardError> {
-    caps::clear(None, caps::CapSet::Inheritable).map_err(|_| GuardError::MissingCap)?;
-    caps::clear(None, caps::CapSet::Ambient).map_err(|_| GuardError::MissingCap)
-}
-
-#[cfg(not(feature = "capability-mode"))]
-pub fn raise_ambient_caps() -> Result<(), GuardError> {
-    Ok(())
-}
-
-#[cfg(not(feature = "capability-mode"))]
-pub(crate) fn clear_child_inheritable() -> Result<(), GuardError> {
-    Ok(())
-}
-
-/// Post-exec policy reconcile (REQ-GGUARD-176, SPEC-GIT-GUARD section
-/// 8). Runs only for mutating porcelains and only when a git dir was
-/// resolved. Drift is fatal to the guard invocation (EX_IOERR 74):
-/// the git result stands, the invariant does not. Root-only builds
-/// pass no git dir, so reconcile stays inert there.
-#[cfg(feature = "capability-mode")]
-fn post_exec_reconcile(git_dir: Option<&Path>, mutating: bool, git_code: i32) {
-    if !mutating || crate::wsgit::is_wsgit_caller() {
-        return;
-    }
-    let gd = match git_dir {
-        Some(g) => g,
-        None => return,
-    };
-    let drift = crate::reconcile::run(gd);
-    if !drift.is_empty() {
-        eprintln!(
-            "FATAL: guard policy reconcile failed after git exited {}; \
-             the git operation stands but the policy-file invariant is broken. \
-             Repair via the operator relock path (see AGENTS.md):",
-            git_code
-        );
-        for d in &drift {
-            eprintln!("  {}", d);
-        }
-        std::process::exit(74);
-    }
-}
-
-pub fn set_resource_limits() {
-    let _ = setrlimit(Resource::RLIMIT_NOFILE, NOFILE_LIMIT, NOFILE_LIMIT);
-    let _ = setrlimit(Resource::RLIMIT_CORE, CORE_LIMIT, CORE_LIMIT);
-}
 
 /// Convert caller arguments into NUL-terminated C strings, preserving every
 /// byte (including non-UTF-8) and the argument order.
@@ -117,11 +65,14 @@ pub fn execve_real_git(
     argv_os: &[OsString],
     state: Option<&ArgState>,
     git_dir: Option<&Path>,
+    brokered: crate::Brokered<'_>,
 ) -> Result<(), GuardError> {
     #[cfg(not(feature = "capability-mode"))]
     let _ = git_dir;
     #[cfg(not(feature = "capability-mode"))]
     let _ = state;
+    #[cfg(not(feature = "capability-mode"))]
+    let _ = brokered;
     // Dangerous `-c` config decisions happen in the engine (step 3,
     // sanitize::decide) before this point; argv arriving here is either
     // clean or the invocation was blocked (SPEC-GIT-GUARD section 4).
@@ -143,6 +94,17 @@ pub fn execve_real_git(
             crate::log::audit_allowed(&fields)
                 .map_err(|e| GuardError::GuardUnavailable(format!("allow audit: {}", e)))?;
         }
+    }
+
+    // REQ-GGUARD-221: a brokered exec is approved by the guard, not typed by the
+    // user, so it is recorded whatever the caller's privilege. Fail closed.
+    #[cfg(feature = "capability-mode")]
+    if let Some(b) = brokered {
+        crate::execbroker::audit_allow(
+            state.and_then(|s| s.subcommand.as_deref()),
+            argv_os,
+            b.client,
+        )?;
     }
 
     for msg in collect_sudo_gated_env_warnings(privileged) {
@@ -224,6 +186,11 @@ pub fn execve_real_git(
         envp.extend(ch.env_entries());
     }
 
+    // Exec-path channel (SPEC-GIT-WSGIT 7.2). The exec path holds a capless
+    // client, so every caller's Git subcommands reach this parent over it.
+    #[cfg(feature = "capability-mode")]
+    let mut exec_channel = crate::execbroker::prepare(&mut envp, brokered, git_dir)?;
+
     #[cfg(feature = "capability-mode")]
     let mutating = state
         .and_then(|s| s.subcommand.as_deref())
@@ -251,6 +218,11 @@ pub fn execve_real_git(
                 None => clear_child_inheritable(),
             };
             if setup.is_err() {
+                let _ = nix::unistd::write(&status_write, &[CHILD_SETUP_CAP_FAIL]);
+                crate::linux_ffi::exit_now(CHILD_SETUP_EXIT);
+            }
+            #[cfg(feature = "capability-mode")]
+            if exec_channel.pass_to_child().is_err() {
                 let _ = nix::unistd::write(&status_write, &[CHILD_SETUP_CAP_FAIL]);
                 crate::linux_ffi::exit_now(CHILD_SETUP_EXIT);
             }
@@ -287,14 +259,20 @@ pub fn execve_real_git(
                     }
                 }
             };
-            // Serve hook requests for the whole life of the Git child so its
-            // dispatch ordering, message file and abort semantics are intact.
+            // Serve hook and exec requests for the whole life of the Git child
+            // so its dispatch ordering, message file and abort semantics stay
+            // intact.
             #[cfg(feature = "capability-mode")]
-            if let Some(ch) = hook_channel.as_mut() {
-                ch.close_child_ends();
-                if let Some(gd) = git_dir {
-                    crate::hookbroker::service(ch, child_pid, gd);
+            {
+                if let Some(ch) = hook_channel.as_mut() {
+                    ch.close_child_ends();
                 }
+                crate::hookbroker::service(
+                    hook_channel.as_mut(),
+                    Some(&mut exec_channel),
+                    child_pid,
+                    git_dir,
+                );
             }
             let t = crate::trace_start("sealed/git exec+wait");
             let waited = waitpid(child_pid, None);
@@ -327,150 +305,6 @@ pub fn execve_real_git(
             }
         }
     }
-}
-
-/// Resolve the toplevel of the repo this invocation actually targets.
-/// Mirrors exactly what the exec'd sealed/git will see: -C,
-/// --git-dir/--work-tree argv pass through to it verbatim, so they are
-/// honored here; GIT_DIR/GIT_WORK_TREE are NOT in ALLOWED_VARS and are
-/// stripped by execve_real_git, so they must NOT be honored here (doing
-/// so would re-open a dodge: env points the check at an innocent repo
-/// while the real commit lands in the workspace repo).
-/// The guard's own cwd is intentionally irrelevant, so running from a
-/// directory outside any repo cannot dodge the contract check.
-/// Bounded by a timeout so a wedged resolver can never stall a commit.
-pub fn resolve_toplevel(location: &[OsString], git_bin: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new(git_bin);
-    cmd.args(location);
-    crate::apply_safe_directory(&mut cmd);
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    match crate::child::run_with_timeout(&mut cmd, None, std::time::Duration::from_secs(20)) {
-        Ok(o) if o.success() => {
-            let t = o.stdout_string();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t)
-            }
-        }
-        _ => None,
-    }
-}
-
-pub fn check_workspace_ci_contract(
-    subcommand: &str,
-    location: &[OsString],
-) -> Result<(), GuardError> {
-    // Fail closed: if the target repo cannot be resolved we cannot know
-    // whether this commit/push is subject to the workspace contract, so
-    // the safe default is to block. (git would reject the operation
-    // outside a work tree anyway.)
-    let toplevel = match resolve_toplevel(location, crate::GIT_ORIGINAL_PATH) {
-        Some(t) => t,
-        None => {
-            return Err(GuardError::ContractFailed(format!(
-                "could not resolve the target repository for '{subcommand}'; \
-                 failing closed (cannot verify the workspace CI contract). \
-                 Run inside a valid work tree."
-            )))
-        }
-    };
-
-    let wsroot = match classify_workspace_root(&toplevel) {
-        WorkspaceRoot::Full(w) => w,
-        WorkspaceRoot::None => {
-            if repo_targets_provisioned_host(&toplevel) {
-                return Err(GuardError::ContractFailed(format!(
-                    "{} is a clone of a provisioned remote but sits outside the workspace: \
-                     committing or pushing here bypasses every quality gate (H4). \
-                     Work inside the workspace tree instead.",
-                    toplevel
-                )));
-            }
-            return Ok(());
-        }
-    };
-
-    if crate::vendored::check_vendored_tier_bypass(&wsroot, &toplevel) {
-        return Err(GuardError::ContractFailed(
-            "Project tier is set to 'vendored' in project_enforcement.yaml: \
-             quality gates are disabled. Restore 'strict' tier before committing."
-                .into(),
-        ));
-    }
-
-    // REQ-GGUARD-179/180/181: verified exempt path skips the CI hook/contract layer.
-    if crate::exempt::honor(&toplevel)? {
-        return Ok(());
-    }
-
-    crate::ci_integrity::check_ci_integrity(&toplevel, &wsroot)?;
-
-    let ci_script = CONTRACT_SCRIPT;
-    if !Path::new(ci_script).exists() {
-        return Err(GuardError::ContractFailed(format!(
-            "WORKSPACE-CI contract check script not found at {}: \
-             failing closed (contract cannot be verified)",
-            ci_script
-        )));
-    }
-
-    let child = std::process::Command::new("/bin/bash")
-        .arg(ci_script)
-        .env("WORKSPACE_GGUARD_CMD", subcommand)
-        .env("WORKSPACE_GGUARD_REPO_ROOT", &toplevel)
-        .env("WORKSPACE_GGUARD_WORKSPACE_ROOT", &wsroot)
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| GuardError::ContractFailed(format!("Failed to run contract check: {}", e)))?;
-
-    let pid = Pid::from_raw(child.id() as i32);
-    let mut stderr_pipe = child.stderr;
-
-    let mut final_status: WaitStatus = WaitStatus::StillAlive;
-    let timeout_ms = CONTRACT_TIMEOUT_MS;
-    {
-        let mut elapsed: u64 = 0;
-        loop {
-            match waitpid(Some(pid), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::StillAlive) => {}
-                Ok(s) => {
-                    final_status = s;
-                    break;
-                }
-                Err(_) => break,
-            }
-            if elapsed >= timeout_ms {
-                let _ = kill(pid, Some(Signal::SIGKILL));
-                let _ = waitpid(Some(pid), None);
-                return Err(GuardError::ContractFailed(format!(
-                    "WORKSPACE-CI contract check timed out after {}ms: \
-                     failing closed (contract cannot be verified)",
-                    timeout_ms
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(CONTRACT_POLL_MS));
-            elapsed += CONTRACT_POLL_MS;
-        }
-    }
-
-    if let WaitStatus::Exited(_, 0) = final_status {
-        return Ok(());
-    }
-
-    let stderr_msg = if let Some(mut pipe) = stderr_pipe.take() {
-        use std::io::Read;
-        let mut buf = String::new();
-        let _ = pipe.read_to_string(&mut buf);
-        buf
-    } else {
-        String::new()
-    };
-
-    Err(GuardError::ContractFailed(format!(
-        "WORKSPACE-CI contract violation:\n{}",
-        stderr_msg
-    )))
 }
 
 /// True when `path` is a regular, non-symlink file owned by uid 0.

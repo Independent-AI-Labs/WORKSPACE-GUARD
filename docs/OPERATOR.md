@@ -77,7 +77,7 @@ build uses the sealed CI toolchain).
 
 Agent `git push` depends on three things being true at once:
 
-1. The per-user agent runs as `wsgit`, not root. OpenSSH admits only its own uid
+1. The per-user agent runs as `wsgit` rather than root. OpenSSH admits only its own uid
    or root as a peer, so a root-owned agent refuses `wsgit` with
    `uid mismatch: peer euid 997 != uid 0` and no ACL fixes it. Check with
    `journalctl -u workspace-guard-ssh-agent@<user>.service` (REQ-GGUARD-217).
@@ -121,7 +121,7 @@ sudo bash scripts/uninstall-shell-guard  # restore stock bash byte-identical
 While the guard is live, root and non-root automation use guarded `/bin/bash`.
 Command strings and untrusted scripts are scanned for both. The backing
 sealed `/usr/lib/workspace-guard/sealed/bash` interpreter is a guard
-implementation detail, not an automation interface. Runs through the guard use
+implementation detail rather than an automation interface. Runs through the guard use
 environment scrubbing and sealed-memfd staging:
 the check resolves the repo root explicitly from its first argument,
 `SHG_REPO_ROOT`, or its own script path (under memfd staging `$0` is
@@ -130,7 +130,7 @@ a `/proc/self/fd/<n>` path; the guard publishes the original as
 regardless; cwd is never consulted),
 resolves `getcap` from `/usr/sbin` by absolute path, and treats an
 unreadable 0700 `/usr/lib/workspace-guard/sealed/bash` as the installed
-posture (OK-with-note), not drift.
+posture (OK-with-note) rather than drift.
 
 Blocked `-c` text and untrusted script bodies include general-purpose
 interpreters (`python*`, `perl`, `ruby`, `node`, `php`, `lua`, `awk`, ...;
@@ -139,7 +139,7 @@ heredocs, nested shell payloads, `eval`, and dynamic `source`.
 
 Use `uv` only with an explicit, reviewed, extension-qualified script file,
 for example `uv run python tools/check.py`. `uv run python -c` is blocked;
-`uv` is a sanctioned launcher, not permission to execute inline code.
+`uv` is a sanctioned launcher rather than permission to execute inline code.
 Detection-only arguments such as `command -v python3` are not execution, but
 they do not authorize a subsequent interpreter invocation.
 

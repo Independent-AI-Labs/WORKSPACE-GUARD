@@ -147,7 +147,7 @@ unconfined. Satisfies REQ-SBX-141.
 ## 4. Policy configuration
 
 All framework-specific rules live in YAML under `config/sandbox/`. Engines
-consume translated forms; policy is reviewed in git, not hardcoded in the
+consume translated forms; policy is reviewed in git rather than hardcoded in the
 launcher.
 
 ### 4.1 `config/sandbox/agent-workspace.yaml`
@@ -414,7 +414,7 @@ Program I logs blocks only to its guard-specific root-owned per-UID file under
 ## 10. Defense-in-depth map
 
 Sandbox row from [RESEARCH-SYSTEM-BINARIES](../RESEARCH-SYSTEM-BINARIES.md) section 5.
-Engine column shows **who enforces**, not WORKSPACE-GUARD code.
+Engine column shows **who enforces** rather than WORKSPACE-GUARD code.
 
 | Vector | rootless (Sandlock) | gvisor (runsc) | firecracker |
 |--------|---------------------|----------------|-------------|

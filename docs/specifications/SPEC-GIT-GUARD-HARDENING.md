@@ -65,7 +65,7 @@ install-ci: ... install-hooks ...
 
 ### 9.2 Keep `install-git-guard` as a No-op for Migration Support
 
-The `install-git-guard` target definition remains in the Makefile (as a no-op with a deprecation warning) to support existing scripts that still invoke it, but it is NOT called by any install flow:
+The `install-git-guard` target definition remains in the Makefile (as a no-op with a deprecation warning) to support existing scripts that still invoke it, but no install flow calls it:
 
 ```makefile
 .PHONY: install-git-guard
@@ -82,7 +82,7 @@ During the transition period, the old bash guard at `ami/scripts/utils/git-guard
 
 - `/usr/bin/git` → SUID Rust guard (active)
 - `/usr/bin/git.original` → real git (restricted)
-- `.boot-linux/bin/git` → older bash wrapper (inactive, not in PATH)
+- `.boot-linux/bin/git` → older bash wrapper (inactive absent from PATH)
 - `ami/scripts/utils/git-guard` → source script (kept for reference)
 
 The older wrapper can be removed after all machines have migrated to the SUID guard.

@@ -193,6 +193,37 @@ pub fn audit_allowed(record_fields: &str) -> std::io::Result<()> {
     crate::audit_sink::append("git", &record)
 }
 
+/// Append the brokered-exec audit record (REQ-GGUARD-221, SPEC-GIT-WSGIT 7.3).
+/// The exec broker approves Git subcommands the user never typed, so every
+/// approval AND every refusal is evidence. Written before real Git runs for an
+/// allow; the caller turns a persistence failure into `GuardUnavailable` so an
+/// unrecorded approval can never execute. `channel=exec` plus the client and
+/// parent pids tie the record to the invocation that requested it.
+#[cfg(feature = "capability-mode")]
+pub fn audit_exec(record_fields: &str, allowed: bool, client_pid: i32) -> std::io::Result<()> {
+    let uid = getuid().as_raw();
+    let cwd = std::env::current_dir()
+        .map(|p| pct_encode(p.as_os_str().as_bytes()))
+        .unwrap_or_else(|_| "?".to_string());
+    let (event, reason) = if allowed {
+        ("exec-allow", "brokered%20git%20exec")
+    } else {
+        ("exec-deny", "brokered%20git%20exec%20refused")
+    };
+    let record = format!(
+        "v=1|ts={}|event={}|exit=0|uid={}|cwd={}|channel=exec|client={}|parent={}|{}|reason={}",
+        timestamp_utc_z(),
+        event,
+        uid,
+        cwd,
+        client_pid,
+        process::id(),
+        record_fields,
+        reason
+    );
+    crate::audit_sink::append("git", &record)
+}
+
 /// Append the exempt-project audit record to the home log sink (same
 /// sink and O_NOFOLLOW discipline as block/warn/allow). Written for
 /// every invocation the verified exempt-project registry matches,

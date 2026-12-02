@@ -36,6 +36,11 @@ pub const SINK_DIR: &str = "/var/lib/workspace-guard/audit";
 const DIR_MODE: u32 = 0o750;
 /// Required exact file mode: root:root, no special bits.
 const FILE_MODE: u32 = 0o600;
+/// Linux inode flag: append-only (`chattr +a`). Same ABI as `linux/fs.h`.
+/// The installer sets it; the guard only verifies it, because the guard is
+/// deliberately not given `CAP_LINUX_IMMUTABLE` (REQ-GGUARD-222, SPEC-AUDIT 6.2).
+#[cfg(feature = "capability-mode")]
+const FS_APPEND_FL: u32 = 0x0000_0020;
 
 fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
@@ -178,6 +183,22 @@ pub fn open_locked(prefix: &str) -> io::Result<SinkFile> {
         }
         fchmod(fd.as_raw_fd(), Mode::from_bits_truncate(FILE_MODE))
             .map_err(|e| err(format!("audit sink fchmod: {e}")))?;
+    }
+
+    // REQ-GGUARD-222: the sink must be kernel append-only, so a privileged
+    // process cannot truncate or rewrite existing records. The installer sets
+    // the flag and pre-creates one file per uid; a file appearing without it is
+    // drift, and the guard fails closed rather than write unprotected evidence.
+    #[cfg(feature = "capability-mode")]
+    {
+        use std::os::fd::AsFd;
+        let flags = crate::linux_ffi::immutable_flags(fd.as_fd())
+            .map_err(|e| err(format!("audit sink flags: {e}")))?;
+        if flags & FS_APPEND_FL == 0 {
+            return Err(err(
+                "audit sink file is not append-only; run sudo make deploy-guard",
+            ));
+        }
     }
 
     let lock = Flock::lock(fd, FlockArg::LockExclusive)

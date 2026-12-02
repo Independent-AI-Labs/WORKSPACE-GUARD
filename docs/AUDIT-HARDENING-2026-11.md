@@ -351,7 +351,7 @@ Implemented:
   inline-interpreter and `unsafe` payloads that the repo hooks reject by
   design. The repo e2e no longer calls them, so E2E-1 regression coverage
   is not in CI.
-- HG-09 (reporting): a skipped gitdir lock now prints `SKIP`, not `PASS`.
+- HG-09 (reporting): a skipped gitdir lock now prints `SKIP` rather than `PASS`.
 - Drift detection now requires `cap_dac_override=ep` on
   `/usr/lib/workspace-guard/sealed/git`.
 - HG-10: e2e `safe.directory` failure is now fatal with captured stderr.
@@ -427,7 +427,7 @@ Covered by the fixed-state matrix:
 - `0711` sealed-root exploit (baseline) versus `0700` denial (fixed).
 
 Remaining:
-- HG-01 is mitigated, not fully redesigned. Real Git itself still carries
+- HG-01 is mitigated; the full redesign remains open. Real Git itself still carries
   `CAP_DAC_OVERRIDE`; the capability bounding set is not cleared. The
   dedicated-uid design remains the Gate 1 target if the real-Git process
   itself must hold no capability.
@@ -463,7 +463,7 @@ Remaining:
 ## Open items
 
 - HG-01 Gate 1 is decided: B1, dedicated `wsgit` uid (ADR-0001). Adoption is
-  blocked on the attack-surface controls below, not on the architecture choice.
+  blocked on the attack-surface controls below rather than on the architecture choice.
 - Close S1..S4 (escalation class): DONE, proven by G9, G10, G11, G11b.
 - Implement the three operator decisions: DONE. Single-operator isolation
   documented, agent-socket-only SSH, persistent `/var/lib` host-key trust store.
@@ -563,7 +563,7 @@ feature modes. Probe: `scripts/podman/e2e-wsgit-surfaces.sh`.
 | S13 | CODE-VERIFIED: `gitdir::lock` returns `GuardUnavailable` on any ownership drift and real Git is not run; `exit_class` maps that to 3 (unit-tested). No guest probe forces a grant failure |
 | S6 | PASS: no provisioned private key grants `wsgit` access |
 | G12 (S6, S7) | **FAIL, re-opened 2026-12-01.** The key is unreadable, but no agent fetch or push ever succeeded. The earlier PASS rested on a DNS-failure assertion that could not distinguish "ssh ran" from "ssh never ran". Four defects sat behind it; see SPEC-GIT-WSGIT 15.3 |
-| S18 | PARTIAL: wrapper requires uid **and** session marker, unit-tested. The guest probe cited previously never reached the transport, so it is not evidence for this row |
+| S18 | PARTIAL: wrapper requires uid **and** session marker, unit-tested. The guest probe cited previously never reached the transport, so it provides no evidence for this row |
 | S19 | OPEN: `/usr/bin/ssh` uncontained, so a `wsgit` process could bypass the wrapper allowlist. Dormant only because the agent refused `wsgit`. REQ-GGUARD-218 |
 | S20 | OPEN: key material will reside in a `wsgit`-owned agent address space. Bounded by Yama; see SPEC-GIT-WSGIT 6.1 residual |
 | S7 restriction | PASS: unit test, socket forwarded only for fetch/push/ls-remote |
@@ -579,7 +579,7 @@ S16 was recorded as resolved on the grounds that
 in the guest after the scope-selects-identity correction. **That closure was
 premature and is withdrawn.** On 2026-12-01 the same class of failure reproduced
 on the host during a successful agent commit, as
-`fatal: cannot exec 'maintenance': Permission denied` (EACCES, not EPERM). The
+`fatal: cannot exec 'maintenance': Permission denied` (EACCES rather than EPERM). The
 commit succeeded, so Git treats the maintenance fork as non-fatal. The likely
 mechanism is the confined child exec'ing a capability-bearing binary through the
 exec-path frontend with an empty bounding set, the same cause as the
@@ -594,7 +594,7 @@ owned because `rev-parse --absolute-git-dir` resolves it to its target. See
 [SPEC-GIT-WSGIT](specifications/SPEC-GIT-WSGIT.md) section 15.1.
 
 A fourth, more serious defect was found by reading the env path against its own
-spec: **the child environment was a drop-list, not the documented allowlist.**
+spec: **the child environment was a drop-list rather than the documented allowlist.**
 `ALLOWED_VARS` was compiled from `config/git_guard_environment.yaml` but
 referenced only from `#[cfg(test)]` code. Production filtered solely by
 `should_drop_child_env`, so `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `PATH`
@@ -609,7 +609,7 @@ protection. The allowlist is now enforced in production
 caller environment.
 
 Two further registered controls were documented but unimplemented and are now
-implemented: S7 (`SSH_AUTH_SOCK` was forwarded for every subcommand, not just
+implemented: S7 (`SSH_AUTH_SOCK` was forwarded for every subcommand rather than only
 fetch/push/ls-remote) and S12 (`init`/`clone --template` was not blocked at all).
 S17 (display vars) is now stripped for non-interactive subcommands.
 
@@ -728,7 +728,7 @@ R1-R4 implemented in the working tree. Gates green: `make lint`, `make check`,
 - R4 prepared. `/tmp/opencode/hardening-audit/operator-clean-root-exec-residue.sh`
   removes the staged `scripts/` tree, checkout-pointing symlinks and the three
   stale staged installers. It refuses to touch `audit/` or `deploy/`. Operator
-  action; not run by the agent.
+  action; the agent never runs it.
 
 ### Constraint on landing
 
@@ -748,7 +748,7 @@ requires execve to fail `EPERM` when a capability-dumb binary's file permitted
 set is masked by the bounding set. `/usr/bin/bash` carries
 `cap_dac_override=ep`, so it is capability-dumb.
 
-Proven by operator probe, not inference:
+Proven by operator probe rather than inference:
 
 | Probe | Condition | Result |
 |---|---|---|
@@ -761,7 +761,7 @@ Proven by operator probe, not inference:
 | P6/P7 | `/usr/bin/git`, `/usr/lib/git-core/git` | rc=126 |
 
 Live commit attempt reproduces it: `/usr/bin/env: 'bash': Operation not permitted`.
-The bounding drop is irreversible and correct; it was not weakened.
+The bounding drop is irreversible and correct; it stayed intact.
 
 ### Why the obvious fixes are compromises
 
@@ -862,7 +862,7 @@ landed `wsgit:crontab` (gid 997 is the crontab group) instead of `wsgit:wsgit`
 - Prune removed. `own_wsgit_tree` owns the whole mutable subtree, still refusing
   symlinks and still leaving policy names root-owned.
 - `check()` descends via `check_mutable_tree` and reports both a foreign uid and
-  a gid that is not the provisioned one. Root ownership stays tolerated.
+  a gid other than the provisioned one. Root ownership stays tolerated.
 - Regressions: `apply_owns_object_store_descendants_not_just_the_directory`,
   `check_descends_into_the_object_store`,
   `check_reports_a_gid_that_is_not_the_provisioned_one`.
@@ -984,7 +984,7 @@ This needs an operator decision. The agent cannot resolve it.
 ### Why the hooks cannot be rewired
 
 The first proposal was to point the guard's cargo hooks at repo-local `make`
-targets, which resolve cargo absolutely. That is not permitted.
+targets, which resolve cargo absolutely. That is forbidden.
 `required_hooks.yaml:288-317` marks `cargo-fmt`, `cargo-clippy` and `cargo-deny`
 `mandatory: true` with `entry: ci_check_cargo_*`, and
 `ci/hook_entry_rules.py:112-118` requires every applicable mandatory shell hook
@@ -1044,7 +1044,7 @@ The artifact is in scope: its `.git/config` names `origin` as the provisioned
 GitHub host, so `lock_in_scope` is true and the split is attempted. No exemption
 is available: the hook is mandatory and non-exemptible, and the deployed config
 is immutable. `GUARD_PREFLIGHT_OVERRIDE` covers only the path-drop preflight
-(OPERATOR.md:62-67), not the revision pin.
+(OPERATOR.md:62-67) rather than the revision pin.
 
 ### Operator decision
 
@@ -1056,7 +1056,7 @@ The handoff builds from a pinned reviewed delta on the reviewed upstream tip,
 base `f46e34f73a34730289ed6d4d0315f629fb1e4e29`. The base and the patch sha256
 are hard-coded in the handoff and verified before the build, and the working
 tree is re-checked against the patch digest so it cannot drift after review.
-The digest is recorded in the audit sink and in `deployed-release`, not here,
+The digest is recorded in the audit sink and in `deployed-release` rather than here,
 because this document is part of the delta it would describe. The patch is
 applied to a root-owned candidate clone and committed there only; that commit
 is never pushed. `origin/main` is untouched by the handoff.
@@ -1089,7 +1089,7 @@ fatal: unable to fork
 ```
 
 The wrapper is installed correctly: `root:root 0755`, no file capability
-(`getcap -v` reports none), not immutable, on a `rw,relatime` mount, in a
+(`getcap -v` reports none), without the immutable flag, on a `rw,relatime` mount, in a
 world-traversable directory. The agent can exec it directly and gets the
 expected argv refusal. So the binary and its permissions are not the cause.
 
@@ -1121,7 +1121,7 @@ verification now uses `ls-remote`, which is read-only and writes no `FETCH_HEAD`
 (`scripts/guard-deploy-stage`, `scripts/deploy-guard`). `SSH_AUTH_SOCK` is
 recovered from the ancestor chain because sudo strips it. Root push is not a
 sanctioned path: plain ssh is meant to fail, and the provisioned key is loaded
-by the wrapper, not by the caller's agent.
+by the wrapper rather than by the caller's agent.
 
 ## Git identity forwarded an unreachable agent socket 2026-12-01
 
@@ -1199,7 +1199,7 @@ $ git rev-parse --absolute-git-dir
 ```
 
 The two never matched, so every hook was refused and no commit could run. This
-is a defect in the broker introduced with it, not in the hooks: the earlier
+is a defect in the broker introduced with it rather than in the hooks: the earlier
 root commits succeeded because a privileged caller takes no hook channel.
 
 Fix: `resolved_hook_path` anchors a relative request at the client's real
@@ -1221,7 +1221,7 @@ Load key "/usr/lib/workspace-guard/ssh-keys/agent/id_ed25519": Permission denied
 git@github.com: Permission denied (publickey).
 ```
 
-The cause is in the provisioned agent's own log, not in the wrapper:
+The cause is in the provisioned agent's own log rather than in the wrapper:
 
 ```
 $ journalctl -u workspace-guard-ssh-agent@agent.service
@@ -1238,7 +1238,7 @@ kernel permission check and then fails the application-level uid check. With no
 agent key available, ssh falls back to reading `IdentityFile` as a private key,
 which `0600 root:root` correctly denies.
 
-This is a defect in the credential model of SPEC-GIT-WSGIT 6.1 step 3, not in
+This is a defect in the credential model of SPEC-GIT-WSGIT 6.1 step 3 rather than in
 the wrapper. "Root-owned agent, `wsgit` connects by ACL" cannot work with stock
 OpenSSH. Every earlier layer masked it: the shell exec failure, the unreachable
 socket, and the public-half `IdentityFile` each failed before the peer check was
@@ -1256,7 +1256,7 @@ change is made.
 The operator rejected sequencing the containment as a later follow-up and
 directed that it land in the same piece of work. Recorded so the reasoning is
 not lost: shipping the agent fix alone would leave a known-open bypass live and
-call it progress. Rule 13 requires every gap to be surfaced and closed, not
+call it progress. Rule 13 requires every gap to be surfaced and closed rather than
 carried forward as an accepted partial delivery.
 
 ### What containment has to overcome
@@ -1309,7 +1309,7 @@ The policy therefore constrains only the Git identity:
 | any other uid | allow |
 
 Inbound ssh is unaffected in every case: containment applies to the `ssh`
-client, not to `sshd`.
+client rather than to `sshd`.
 
 ### Residual accepted
 

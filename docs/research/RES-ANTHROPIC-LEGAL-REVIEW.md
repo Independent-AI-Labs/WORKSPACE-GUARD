@@ -109,13 +109,13 @@ abstraction, agents, and model serving. Building and operating it
 while consuming Anthropic services places that development use in the
 restricted category by the plain text of D.4(a): WORKSPACE is a
 competing product or service in the sense of that clause, or at
-minimum cannot prove it is not. A license under which the project's
+minimum cannot prove otherwise. A license under which the project's
 own existence is presumptively restricted is disqualified for
 sovereign infrastructure; there is no review-friendly interpretation
 worth betting the project on.
 
 Scope note: proxying requests to Anthropic (the WORKSPACE-GATEWAY
-provider layer) is ordinary customer use of the services, not
+provider layer) is ordinary customer use of the services rather than
 building a product with them, and is therefore not restricted by
 D.4(a). The restriction bears on development use, which is what the
 statement prohibits.
@@ -158,4 +158,4 @@ resulting decision is recorded in
 [STATEMENT-ON-CLAUDE.md](https://github.com/Independent-AI-Labs/WORKSPACE-GUARD/blob/main/docs/statements/STATEMENT-ON-CLAUDE.md)
 and its Bulgarian counterpart. Guard hardening work (REQ-GGUARD-043..046)
 proceeds independently of this decision because the hook-bypass threat
-is general to third-party agent tools, not specific to Claude Code.
+is general to third-party agent tools and applies beyond Claude Code alone.

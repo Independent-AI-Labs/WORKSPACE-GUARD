@@ -149,7 +149,7 @@ targets, scan/open/read races, memfd seals and execution, AT_SECURE parsing,
 argv preservation, hostile environment values, audit redaction, and capability
 state after exec.
 
-### TA-013: YAML tests cover transformations, not the protected mutation boundary
+### TA-013: YAML tests cover transformations rather than the protected mutation boundary
 
 **Locations:** `src/yaml_edit_engine_tests.rs`,
 `src/yaml_edit_schema_tests.rs`.
@@ -189,7 +189,7 @@ Examples include checking only absence of `BLOCKED`, accepting any `NOFILE` valu
 below the limit, testing a nonexistent path as “unreadable,” and checking only
 idempotency output instead of inode/capability/diversion state.
 
-### TA-018: Fake binaries validate choreography, not behavior
+### TA-018: Fake binaries validate choreography rather than behavior
 
 **Locations:** `tests/shell/lib/fake_repo.bash:50-59`,
 `tests/shell/10-binary-guard-build.bats:65-91`,
@@ -247,4 +247,4 @@ Tier 3 can be skipped while the harness still ends with a generic success banner
 9. Separate Podman tiers into clean containers and verify cleanup state after
    every E2E run.
 10. Make the Linux pre-push gate invoke the authoritative shell-guard runtime
-    suite, not only provisioning checks.
+    suite beyond provisioning checks alone.

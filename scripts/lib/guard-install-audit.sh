@@ -19,9 +19,28 @@ GUARD_LEGACY_LOG_DIR="/var/log/workspace-guard"
 
 guard_install_audit_sinks() {
     mkdir -p "$GUARD_AUDIT_SINK_DIR"
-    chown root:root "$GUARD_AUDIT_SINK_PARENT" "$GUARD_AUDIT_SINK_DIR"
-    chmod 0700 "$GUARD_AUDIT_SINK_PARENT"
-    chmod 0750 "$GUARD_AUDIT_SINK_DIR"
+    # The directory is sealed append-only at the end of this function. The
+    # kernel refuses chown/chmod on an append-only inode, so correct ownership
+    # and mode only when they actually drift, clearing the flag transiently and
+    # restoring it below. A reconcile is idempotent and never weakens the
+    # guarantee.
+    local dir_owner dir_mode dir_attrs dir_had_append=0
+    dir_owner="$(stat -c '%U:%G' "$GUARD_AUDIT_SINK_DIR")"
+    dir_mode="$(stat -c '%a' "$GUARD_AUDIT_SINK_DIR")"
+    if [[ "$dir_owner" != "root:root" || "$dir_mode" != "750" ]]; then
+        dir_attrs="$(lsattr -d "$GUARD_AUDIT_SINK_DIR")"
+        dir_attrs="${dir_attrs%% *}"
+        if [[ "$dir_attrs" == *a* ]]; then
+            chattr -a "$GUARD_AUDIT_SINK_DIR"
+            dir_had_append=1
+        fi
+        chown root:root "$GUARD_AUDIT_SINK_PARENT" "$GUARD_AUDIT_SINK_DIR"
+        chmod 0700 "$GUARD_AUDIT_SINK_PARENT"
+        chmod 0750 "$GUARD_AUDIT_SINK_DIR"
+        if [[ "$dir_had_append" -eq 1 ]]; then
+            chattr +a "$GUARD_AUDIT_SINK_DIR"
+        fi
+    fi
 
     # Per-UID sink files (root and every fleet login uid) must pre-exist at
     # the exact verified mode: deploy-guard and guard-preflight append
@@ -46,6 +65,13 @@ guard_install_audit_sinks() {
             sinks+=("${prefix}-${uid}.log")
         done
     done < <(guard_fleet_login_accounts)
+    # REQ-GGUARD-222: the confined Git identity writes its own records too, and
+    # it is a nologin system uid the fleet enumeration excludes.
+    local wsgit_uid
+    wsgit_uid="$(id -u "$GUARD_WSGIT_USER")"
+    for prefix in shell git; do
+        sinks+=("${prefix}-${wsgit_uid}.log")
+    done
     for sink in "${sinks[@]}"; do
         target="$GUARD_AUDIT_SINK_DIR/$sink"
         if [[ ! -e "$target" ]]; then
@@ -72,6 +98,29 @@ guard_install_audit_sinks() {
             chattr +a "$target"
         fi
     done
+
+    # REQ-GGUARD-222 / SPEC-AUDIT 6.1: the git sink is kernel append-only, so a
+    # privileged process cannot truncate or rewrite an existing record. The
+    # guard verifies the flag and fails closed without it, and is deliberately
+    # not given CAP_LINUX_IMMUTABLE, so only this installer may set it. The
+    # directory flag permits adding entries but never removing them.
+    if [[ -z "$(command -v chattr)" ]]; then
+        printf 'audit sink: chattr is required to seal the sink append-only\n' >&2
+        return 1
+    fi
+    for sink in "${sinks[@]}"; do
+        target="$GUARD_AUDIT_SINK_DIR/$sink"
+        attrs="$(lsattr -d "$target")"
+        attrs="${attrs%% *}"
+        if [[ "$attrs" != *a* ]]; then
+            chattr +a "$target"
+        fi
+    done
+    attrs="$(lsattr -d "$GUARD_AUDIT_SINK_DIR")"
+    attrs="${attrs%% *}"
+    if [[ "$attrs" != *a* ]]; then
+        chattr +a "$GUARD_AUDIT_SINK_DIR"
+    fi
 
     mkdir -p "$GUARD_LEGACY_LOG_DIR"
     chown root:root "$GUARD_LEGACY_LOG_DIR"

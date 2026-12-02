@@ -39,7 +39,10 @@ identity `wsgit`, which holds no capabilities.
 3. `sealed/git` and `git-ssh-wrapper` carry **no** file capability.
 4. The child exec path drops the bounding set, clears inheritable and ambient
    sets, switches group and user, sets `no_new_privs`, then execs real Git.
-5. Root owns policy-bearing paths. `wsgit` owns mutable Git state.
+5. Root owns every path under the git dir. Policy paths are additionally locked
+   immutable; mutable Git state is unlocked and grants `wsgit` write through a
+   named POSIX ACL entry. See the 2026-12-02 amendment: `wsgit` ownership of
+   mutable state was fatal for root callers.
 6. `.git` stays root-owned and sticky, with an ACL granting `wsgit` `rwx`.
    `wsgit` therefore cannot remove the sticky bit or unlink root-owned files.
 7. The agent-owned worktree is shared with `wsgit` through POSIX ACLs with an
@@ -59,8 +62,8 @@ ownership grant applied before the repository scope check.
 Three operator decisions resolve the design forks the review exposed:
 
 1. **Isolation: single-operator, documented.** One shared `wsgit` uid is kept.
-   Cross-repository read of Git mutable state is accepted and written down, not
-   hidden. Guard execute access is restricted to the fleet group by ACL.
+   Cross-repository read of Git mutable state is accepted and written down
+   openly. Guard execute access is restricted to the fleet group by ACL.
    Per-user Git identities and per-repo groups were rejected for this iteration
    and remain the upgrade path if the host becomes multi-tenant.
 2. **SSH credentials: agent socket only.** The `user:wsgit:r--` private-key ACL
@@ -68,8 +71,8 @@ Three operator decisions resolve the design forks the review exposed:
    which is exfiltration rather than authentication. `wsgit` gets connect access
    to the agent socket instead, forwarded only for `fetch`, `push` and
    `ls-remote`. The grant is narrow and revocable; the key file never becomes
-   `wsgit`-readable. **Corrected 2026-12-01:** the agent must run as `wsgit`,
-   not root, and the socket alone is not a sufficient boundary. See the
+   `wsgit`-readable. **Corrected 2026-12-01:** the agent must run as `wsgit`
+   rather than root, and the socket alone provides an insufficient boundary. See the
    amendment below.
 3. **Host-key trust: persistent.** `UserKnownHostsFile` moves from tmpfs `/run`
    to a `wsgit`-owned `0o700` directory under `/var/lib`. A tmpfs trust store
@@ -148,7 +151,7 @@ it reproduces on the host as EACCES during a successful agent commit.
 | B2: root daemon spawns `wsgit` | Moves attack surface into a root socket service; larger; kept as future hardening |
 | Idmapped mounts | Requires `CAP_SYS_ADMIN` in the initial user namespace (F6) |
 | AppArmor profile | Confinement is partly advisory with `CAP_DAC_OVERRIDE`; root-managed; transition blocked by `no_new_privs` (F7) |
-| Interim `chattr +i` on policy files | Explicitly rejected by the operator. Deliver the final solution, not a partial hardening step |
+| Interim `chattr +i` on policy files | Explicitly rejected by the operator. Deliver the final solution rather than a partial hardening step |
 
 ## Consequences
 
@@ -161,8 +164,8 @@ Positive:
 - Host-key pinning survives reboot (amendment decision 3).
 
 Negative and accepted:
-- `wsgit` owns refs and objects, so a compromised Git can still rewrite
-  history. The guard remains the command gate.
+- `wsgit` can write refs and objects through its ACL grant, so a compromised Git
+  can still rewrite history. The guard remains the command gate.
 - POSIX ACLs add a failure mode. A file created with mode `600` collapses the
   mask and removes `wsgit` access. An operator repair path is required.
 - **One shared uid means no per-repository or per-user confidentiality of Git
@@ -191,10 +194,53 @@ runs in a disposable QEMU guest. The host is not changed until the operator
 reviews the evidence and runs the deployment.
 
 S16 (`git maintenance` exec `EPERM`) is an open item. It shall be diagnosed with
-a guest probe before adoption, not assumed benign.
+a guest probe before adoption; assuming it benign is forbidden.
 
 ## Rollback
 
 The installer keeps the previous delivery mode. Rollback restores the file
-capability on `sealed/git`, restores root ownership of mutable Git state, and
-removes the `wsgit` ACL entries. The `wsgit` account may remain provisioned.
+capability on `sealed/git` and removes the `wsgit` ACL entries from the git dir
+and from mutable Git state. Mutable state is already root-owned, so rollback does
+not re-own it. The `wsgit` account may remain provisioned.
+
+## Amendment 2026-12-02: mutable state is root-owned rather than `wsgit`-owned
+
+Decision 5 originally gave `wsgit` ownership of mutable Git state. A root
+`git commit` passed every pre-commit gate and then failed at the final message
+write:
+
+```
+fatal: could not open '.git/COMMIT_EDITMSG': Permission denied
+```
+
+The refusal was `EACCES` rather than `EPERM`. Root held full capabilities, was
+AppArmor-unconfined, and widening the file to `0666` did not help. `strace` showed
+`openat(".git/COMMIT_EDITMSG", O_WRONLY|O_CREAT|O_TRUNC, 0666) = -1 EACCES` while
+the same process created `.git/index.lock` successfully. `touch` on the same file
+succeeded, because `utimensat` carries no `O_CREAT`.
+
+The cause is `fs.protected_regular=2`. `.git` is sticky (decision 6) **and**
+group-writable, because the group permission bits are the ACL mask and decision 6
+requires `mask::rwx`. The kernel's `may_create_in_sticky` then refuses `O_CREAT`
+on an existing file whose owner differs from both the directory owner and the
+caller. `COMMIT_EDITMSG` was `wsgit`-owned inside a root-owned directory, so root
+was refused. Agent commits worked only because real Git runs as `wsgit` and owns
+the file. New files such as `index.lock` are created by the caller and are exempt.
+
+Decision: mutable state stays root-owned and grants `wsgit` write through a named
+ACL entry (`user:wsgit:rw-` on files, `user:wsgit:rwx` on directories). Equal file
+and directory owners exempt the sticky check for every caller, and `wsgit` keeps
+the access it needs. REQ-GGUARD-224 records the rule; REQ-GGUARD-188, 196 and 197
+are amended.
+
+Rejected alternatives, each of which weakens an existing control:
+- Lowering `fs.protected_regular` weakens system-wide hardening.
+- Removing the sticky bit lets `wsgit` unlink root-owned policy files.
+- Dropping the group-write bit is impossible while the ACL mask is `rwx`.
+- Dropping root's Git to `wsgit` for mutable-only subcommands removes the
+  root-run maintenance path that writes root-owned policy files directly.
+
+Consequence: the ownership split is now a **lock-state** split rather than an owner
+split. Root owns everything under the git dir; policy paths are immutable and
+mutable paths are not. `gitown::check` must verify the named grant as well as the
+owner, because root ownership without the grant locks the Git identity out.

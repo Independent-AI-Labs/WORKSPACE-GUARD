@@ -18,9 +18,14 @@
 //! There is no alternate path: with no channel, or on any refusal, the client
 //! exits nonzero so Git aborts the operation.
 
+#[path = "../client_protocol.rs"]
+mod client_protocol;
+
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+
+use client_protocol::{field, pct, read_line, MAX_TEXT};
 
 /// Protocol version. Both ends must agree exactly.
 const MAGIC: &str = "WSGH1";
@@ -31,25 +36,12 @@ const RESP_FD_ENV: &str = "WORKSPACE_GUARD_HOOK_RESP_FD";
 const MAX_ARGS: usize = 64;
 const MAX_ENV: usize = 64;
 const MAX_IO: usize = 1024 * 1024;
-const MAX_TEXT: usize = 4096;
 /// Exit code Git treats as hook failure. Also used for every refusal.
 const REFUSED: u8 = 126;
 
 /// Hooks whose stdin carries protocol data from Git. Everything else gets an
 /// empty stdin, matching Git, so a hook never blocks reading a terminal.
 const STDIN_HOOKS: [&str; 1] = ["pre-push"];
-
-fn pct(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if (0x21..=0x7e).contains(&b) && b != b'%' && b != b'\n' && b != b'=' {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
 
 fn fail(msg: &str) -> ExitCode {
     eprintln!("hook client: {msg}");
@@ -132,24 +124,6 @@ fn fd_from_env(key: &str) -> Result<u32, String> {
     Ok(n)
 }
 
-fn read_line<R: Read>(r: &mut R) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = r.read(&mut byte).map_err(|e| format!("header read: {e}"))?;
-        if n == 0 {
-            return Err("channel closed mid-header".into());
-        }
-        if byte[0] == b'\n' {
-            return String::from_utf8(out).map_err(|_| "non-UTF-8 header".to_string());
-        }
-        if out.len() >= MAX_TEXT {
-            return Err("header line exceeds the protocol limit".into());
-        }
-        out.push(byte[0]);
-    }
-}
-
 fn read_exact<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>, String> {
     if len > MAX_IO {
         return Err("blob exceeds the protocol limit".into());
@@ -158,12 +132,6 @@ fn read_exact<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>, String> {
     r.read_exact(&mut buf)
         .map_err(|e| format!("body read: {e}"))?;
     Ok(buf)
-}
-
-fn field(line: &str, prefix: &str) -> Result<String, String> {
-    line.strip_prefix(prefix)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("expected {prefix:?}, got {line:?}"))
 }
 
 fn run() -> Result<u8, String> {
@@ -261,36 +229,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_hook_env, field, pct, read_line, read_stdin, STDIN_HOOKS};
-    use std::io;
-
-    #[test]
-    fn pct_escapes_separators_and_newlines() {
-        assert_eq!(pct(b"a=b"), "a%3Db");
-        assert_eq!(pct(b"a\nb"), "a%0Ab");
-        assert_eq!(pct(b"a%b"), "a%25b");
-        assert_eq!(pct(b"plain"), "plain");
-    }
-
-    #[test]
-    fn field_strips_only_the_exact_prefix() {
-        assert_eq!(field("EXIT 3", "EXIT ").expect("field"), "3");
-        assert!(field("OUTLEN 3", "EXIT ").is_err());
-    }
-
-    #[test]
-    fn read_line_stops_at_newline_and_keeps_the_rest() {
-        let mut cur = io::Cursor::new(b"first\nsecond\n".to_vec());
-        assert_eq!(read_line(&mut cur).expect("line"), "first");
-        assert_eq!(read_line(&mut cur).expect("line"), "second");
-        assert!(read_line(&mut cur).is_err());
-    }
-
-    #[test]
-    fn read_line_rejects_an_unterminated_header() {
-        let mut cur = io::Cursor::new(b"no-newline".to_vec());
-        assert!(read_line(&mut cur).is_err());
-    }
+    use super::{collect_hook_env, read_stdin, STDIN_HOOKS};
 
     #[test]
     fn only_pre_push_forwards_stdin() {

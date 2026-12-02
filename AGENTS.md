@@ -64,8 +64,9 @@ ways to incorporate upstream work are:
   for `--continue`/`--abort`/`--skip` recovery.
 - The rebase Git itself forks for an allowed `git pull --rebase` is
   authorized internally (REQ-GGUARD-064) by its parent process being the
-  sealed real Git running that pull, not by any environment variable. Do
-  not try to run `git rebase --onto ...` directly, and do not set
+  sealed real Git running that pull. Environment variables grant no
+  authorization. Do not try to run `git rebase --onto ...` directly, and
+  do not set
   `WORKSPACE_GUARD_APPROVED_REBASE`/`WORKSPACE_GUARD_SESSION`: forging
   them grants nothing.
 
