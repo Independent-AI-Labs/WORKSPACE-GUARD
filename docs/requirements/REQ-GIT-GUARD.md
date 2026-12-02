@@ -1542,6 +1542,25 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   require it, carrying no duplicated default. An executing regression shall
   exercise the standalone source path under `set -u`; a source-text assertion
   alone is insufficient.
+- **REQ-GGUARD-226**: The audit sink directory shall be secured by exactly one
+  helper, `guard_secure_audit_dir` in `scripts/lib/guard-install-audit.sh`. Every
+  installer that touches the directory shall call it and shall not chown or chmod
+  the directory itself. Because `deploy-guard` seals the directory append-only
+  before `install-shell-guard` runs, and the kernel refuses chown/chmod on an
+  append-only inode, the helper shall correct ownership and mode only on observed
+  drift, clearing the flag transiently and restoring it. The mode comparison shall
+  normalize the caller's octal spelling against the `stat` form, so `0750` and
+  `750` are the same state and a reconcile never toggles the flag without drift.
+  An executing regression shall cover both the drift and the no-drift path on a
+  sealed directory.
+- **REQ-GGUARD-227**: A guard script shall resolve its own location with the
+  `case`-guarded form required by SPEC-SHELL-GUARD 9, never the blanket
+  `${SHG_SCRIPT_PATH:-${BASH_SOURCE[0]}}`. The variable is inherited by children,
+  so a script exec'd by path would otherwise adopt its parent's directory.
+  `deploy-guard` hashes `$SELF` for the reviewed-sha provenance check, so the
+  blanket form there verifies the wrong file. A regression shall reject the
+  blanket form anywhere under `scripts/` and shall prove by execution that a
+  nested script keeps its own location.
 
 ---
 

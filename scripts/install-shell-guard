@@ -42,7 +42,9 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${SHG_SCRIPT_PATH:-${BASH_SOURCE[0]}}")" && pwd)"
+_SELF="${BASH_SOURCE[0]:-$0}"
+case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}" ;; esac
+SCRIPT_DIR="$(cd "$(dirname "$_SELF")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEVNULL=/dev/null
 SETCAP="${SHG_SETCAP:-/usr/sbin/setcap}"
@@ -98,6 +100,8 @@ is_immutable() {
 # release, never from a staged copy of the checkout (HG-16).
 # shellcheck source=lib/guard-release-provenance.sh
 source "$SCRIPT_DIR/lib/guard-release-provenance.sh" || exit 1
+# shellcheck source=lib/guard-install-audit.sh
+source "$SCRIPT_DIR/lib/guard-install-audit.sh" || exit 1
 
 BASH_LINK="$SHG_ROOT/bin/bash"
 [ -e "$BASH_LINK" ] || die "no bash at $BASH_LINK"
@@ -422,9 +426,11 @@ write_apt_hook
 # that is root:syslog 0775 on Debian/Ubuntu and fails the parent-chain rule.
 LOG_DIR="$SHG_ROOT/var/lib/workspace-guard/audit"
 LOG_FILE="$LOG_DIR/shell-0.log"
-install -d -m 0750 -o root -g root "$LOG_DIR"
-chown root:root "$LOG_DIR"
-chmod 0750 "$LOG_DIR"
+# deploy-guard already ran guard_install_audit_sinks, which seals this
+# directory append-only. An unconditional chown/chmod here fails with EPERM on
+# that inode and aborts the deploy after /usr/bin/bash was replaced. The shared
+# helper corrects ownership and mode only on drift, restoring the flag.
+guard_secure_audit_dir "$LOG_DIR" 0750
 if [ ! -e "$LOG_FILE" ]; then
     install -m 0600 -o root -g root /dev/null "$LOG_FILE"
 fi

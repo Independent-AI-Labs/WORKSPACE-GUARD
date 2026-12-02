@@ -290,28 +290,6 @@ teardown() { guard_teardown; }
     rg -qF 'is not the capless exec client regular file' "$d" 2>"$DEVNULL"
 }
 
-# --- Regression 17: the audit sink is kernel append-only ---
-
-@test "regression: audit sink provisioning seals every uid append-only" {
-    # The broker approves executions the user never typed, so the log is the
-    # primary evidence. Without FS_APPEND_FL a privileged process can truncate
-    # it. The guard lacks CAP_LINUX_IMMUTABLE, so only the installer sets it.
-    local f="$GUARD_ROOT/scripts/lib/guard-install-audit.sh"
-    rg -qF 'chattr +a "$target"' "$f" 2>"$DEVNULL"
-    rg -qF 'chattr +a "$GUARD_AUDIT_SINK_DIR"' "$f" 2>"$DEVNULL"
-    # wsgit is a nologin uid the fleet enumeration excludes; its sink must still
-    # pre-exist, because open_locked fails closed on a file without the flag.
-    rg -qF 'wsgit_uid="$(id -u "$GUARD_WSGIT_USER")"' "$f" 2>"$DEVNULL"
-    local s="$GUARD_ROOT/git-guard/src/audit_sink.rs"
-    rg -qF 'audit sink file is not append-only' "$s" 2>"$DEVNULL"
-    rg -qF 'FS_APPEND_FL' "$s" 2>"$DEVNULL"
-    # The drift checker must report a missing flag on the directory and on every
-    # per-uid git sink, not only on the sealed binaries.
-    local d="$GUARD_ROOT/scripts/lib/guard-drift.sh"
-    rg -qF 'append-only flag not set on $_sink' "$d" 2>"$DEVNULL"
-    rg -qF "git-*.log" "$d" 2>"$DEVNULL"
-}
-
 # --- Regression 18: every brokered exec is recorded before real Git runs ---
 
 @test "regression: brokered execs are audited fail-closed on allow and deny" {
@@ -420,58 +398,46 @@ teardown() { guard_teardown; }
     assert_success
 }
 
-# --- Regression 22: deploy-guard's standalone audit-sink source path ---
+# --- Regression 24: self-location must not adopt an inherited parent path ---
 
-@test "regression: deploy-guard provisions audit sinks without guard-drift.sh" {
-    # deploy-guard sources lib/guard-install-audit.sh alone and calls
-    # guard_install_audit_sinks before any installer runs. The identity
-    # constants must resolve from guard-wsgit.sh. A dependency on
-    # guard-drift.sh aborts the whole deploy under set -u, which is how the
-    # exec-client install was skipped and every clone kept failing with EPERM.
-    local bin="$TEST_TMPDIR/bin" runner="$TEST_TMPDIR/run-sinks.sh"
-    mkdir -p "$bin"
-    # The harness id stub always answers 0, which would hide the wsgit sink
-    # behind the root one. Answer a distinct uid for the Git identity.
-    {
-        printf '%s\n' '#!/bin/bash'
-        printf '%s\n' 'if [ "${1:-}" = "-u" ] && [ "${2:-}" = "wsgit" ]; then'
-        printf '%s\n' '    echo 997'
-        printf '%s\n' '    exit 0'
-        printf '%s\n' 'fi'
-        printf '%s\n' 'echo 0'
-    } > "$bin/id"
-    # Real install -o root needs root; the suite runs unprivileged.
-    {
-        printf '%s\n' '#!/bin/bash'
-        printf '%s\n' 'mode=""'
-        printf '%s\n' 'while [ $# -gt 0 ]; do'
-        printf '%s\n' '    case "$1" in'
-        printf '%s\n' '        -m) mode="$2"; shift 2 ;;'
-        printf '%s\n' '        -o|-g) shift 2 ;;'
-        printf '%s\n' '        *) break ;;'
-        printf '%s\n' '    esac'
-        printf '%s\n' 'done'
-        printf '%s\n' 'cp "$1" "$2"'
-        printf '%s\n' 'if [ -n "$mode" ]; then chmod "$mode" "$2"; fi'
-        printf '%s\n' 'exit 0'
-    } > "$bin/install"
-    chmod +x "$bin/id" "$bin/install"
-    {
-        printf '%s\n' 'set -euo pipefail'
-        printf 'export PATH="%s:$PATH"\n' "$bin"
-        printf 'source "%s/scripts/lib/guard-install-audit.sh" || exit 90\n' "$GUARD_ROOT"
-        printf 'GUARD_AUDIT_SINK_DIR="%s/audit"\n' "$TEST_TMPDIR"
-        printf 'GUARD_AUDIT_SINK_PARENT="%s"\n' "$TEST_TMPDIR"
-        printf 'GUARD_LEGACY_LOG_DIR="%s/legacy"\n' "$TEST_TMPDIR"
-        printf '%s\n' 'guard_install_audit_sinks'
-    } > "$runner"
-    run bash "$runner"
+@test "regression: scripts resolve their own path, not an inherited SHG_SCRIPT_PATH" {
+    # SPEC-SHELL-GUARD 9 requires the case guard. The variable is inherited by
+    # children, so a script exec'd by path that uses the blanket form resolves
+    # its parent's directory. run-shell-tests.sh then mounted the wrong root and
+    # the suite could not start; deploy-guard hashes $SELF for its reviewed-sha
+    # provenance check, so the blanket form there checks the wrong file.
+    local blanket="$TEST_TMPDIR/blanket-self-loc.txt" line
+    : > "$blanket"
+    run rg -n '\$\{SHG_SCRIPT_PATH:-' "$GUARD_ROOT/scripts"
     assert_success
-    # wsgit is a nologin system uid the fleet enumeration excludes, so its
-    # sinks only exist if the identity constant resolved.
-    [[ -f "$TEST_TMPDIR/audit/git-997.log" ]]
-    [[ -f "$TEST_TMPDIR/audit/shell-997.log" ]]
-    # Single source: the drift lib must no longer carry its own copy.
-    run rg -n '^GUARD_WSGIT_USER=' "$GUARD_ROOT/scripts/lib/guard-drift.sh"
-    assert_failure
+    while IFS= read -r line; do
+        case "$line" in
+            *'/proc/self/fd/*'*) ;;
+            *) printf '%s\n' "$line" >> "$blanket" ;;
+        esac
+    done < <(rg -n '\$\{SHG_SCRIPT_PATH:-' "$GUARD_ROOT/scripts")
+    [[ ! -s "$blanket" ]]
+
+    # Executing proof of the contract: a parent publishes its own path, then
+    # execs a child BY PATH. The child must keep its own directory.
+    local parent="$TEST_TMPDIR/parent.sh" child="$TEST_TMPDIR/child.sh"
+    {
+        printf '%s\n' '#!/bin/bash'
+        printf '%s\n' 'set -euo pipefail'
+        printf '%s\n' '_SELF="${BASH_SOURCE[0]:-$0}"'
+        printf '%s\n' 'case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}" ;; esac'
+        printf '%s\n' 'export SHG_SCRIPT_PATH="$_SELF"'
+        printf 'exec bash "%s"\n' "$child"
+    } > "$parent"
+    {
+        printf '%s\n' '#!/bin/bash'
+        printf '%s\n' 'set -euo pipefail'
+        printf '%s\n' '_SELF="${BASH_SOURCE[0]:-$0}"'
+        printf '%s\n' 'case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}" ;; esac'
+        printf '%s\n' 'cd "$(dirname "$_SELF")" && pwd'
+    } > "$child"
+    chmod +x "$parent" "$child"
+    run bash "$parent"
+    assert_success
+    assert_output "$TEST_TMPDIR"
 }

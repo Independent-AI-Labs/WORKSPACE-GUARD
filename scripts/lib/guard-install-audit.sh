@@ -1,8 +1,9 @@
 # lib/guard-install-audit.sh - authoritative audit sink provisioning
 #
-# Sourced by scripts/install-git-guard before lib/guard-install.sh. NOT a
-# standalone script. Inherits `set -euo pipefail` from the sourcing shell; do
-# not add a shebang or `set` here.
+# Sourced by scripts/install-git-guard before lib/guard-install.sh, standalone
+# by scripts/deploy-guard, and by scripts/install-shell-guard for
+# guard_secure_audit_dir. NOT a standalone script. Inherits `set -euo pipefail`
+# from the sourcing shell; do not add a shebang or `set` here.
 #
 # REQ-GGUARD-090 / REQ-SHG-500. The sink is deliberately NOT under /var/log:
 # that directory is root:syslog 0775 on Debian/Ubuntu, so it is group-writable
@@ -17,29 +18,47 @@ GUARD_AUDIT_SINK_PARENT="/var/lib/workspace-guard"
 # Legacy directory, still used by the yaml-edit and binary-guard sinks.
 GUARD_LEGACY_LOG_DIR="/var/log/workspace-guard"
 
+# Secure one audit directory to root:root at the given mode. Every installer
+# that touches the sink directory calls this, so there is exactly one place
+# that knows the append-only rule. The kernel refuses chown/chmod on an
+# append-only inode, so ownership and mode are corrected only when they
+# actually drift, clearing the flag transiently and restoring it. A reconcile
+# is idempotent and never weakens the guarantee.
+guard_secure_audit_dir() {
+    local dir="$1" mode="$2"
+    local owner actual want attrs had_append=0
+    mkdir -p "$dir"
+    # stat prints 750 while chmod accepts 0750. Compare in one canonical form,
+    # otherwise every caller passing a leading zero sees permanent drift and
+    # toggles the append-only flag on each reconcile.
+    want="$(printf '%o' "$((8#$mode))")"
+    owner="$(stat -c '%U:%G' "$dir")"
+    actual="$(stat -c '%a' "$dir")"
+    if [[ "$owner" == "root:root" && "$actual" == "$want" ]]; then
+        return 0
+    fi
+    attrs="$(lsattr -d "$dir")"
+    attrs="${attrs%% *}"
+    if [[ "$attrs" == *a* ]]; then
+        chattr -a "$dir"
+        had_append=1
+    fi
+    chown root:root "$dir"
+    chmod "$mode" "$dir"
+    if [[ "$had_append" -eq 1 ]]; then
+        chattr +a "$dir"
+    fi
+    return 0
+}
+
 guard_install_audit_sinks() {
-    mkdir -p "$GUARD_AUDIT_SINK_DIR"
-    # The directory is sealed append-only at the end of this function. The
-    # kernel refuses chown/chmod on an append-only inode, so correct ownership
-    # and mode only when they actually drift, clearing the flag transiently and
-    # restoring it below. A reconcile is idempotent and never weakens the
-    # guarantee.
-    local dir_owner dir_mode dir_attrs dir_had_append=0
-    dir_owner="$(stat -c '%U:%G' "$GUARD_AUDIT_SINK_DIR")"
-    dir_mode="$(stat -c '%a' "$GUARD_AUDIT_SINK_DIR")"
-    if [[ "$dir_owner" != "root:root" || "$dir_mode" != "750" ]]; then
-        dir_attrs="$(lsattr -d "$GUARD_AUDIT_SINK_DIR")"
-        dir_attrs="${dir_attrs%% *}"
-        if [[ "$dir_attrs" == *a* ]]; then
-            chattr -a "$GUARD_AUDIT_SINK_DIR"
-            dir_had_append=1
-        fi
-        chown root:root "$GUARD_AUDIT_SINK_PARENT" "$GUARD_AUDIT_SINK_DIR"
+    guard_secure_audit_dir "$GUARD_AUDIT_SINK_DIR" 750
+    local parent_owner parent_mode
+    parent_owner="$(stat -c '%U:%G' "$GUARD_AUDIT_SINK_PARENT")"
+    parent_mode="$(stat -c '%a' "$GUARD_AUDIT_SINK_PARENT")"
+    if [[ "$parent_owner" != "root:root" || "$parent_mode" != "700" ]]; then
+        chown root:root "$GUARD_AUDIT_SINK_PARENT"
         chmod 0700 "$GUARD_AUDIT_SINK_PARENT"
-        chmod 0750 "$GUARD_AUDIT_SINK_DIR"
-        if [[ "$dir_had_append" -eq 1 ]]; then
-            chattr +a "$GUARD_AUDIT_SINK_DIR"
-        fi
     fi
 
     # Per-UID sink files (root and every fleet login uid) must pre-exist at

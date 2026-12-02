@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# chattr stub: records `chattr +i`/`chattr -i` invocations to
-# $GUARD_STUB_LOG (one line per call) so install/uninstall tests can
-# assert the immutable flag was toggled for the right <path>.real.
+# chattr stub: records `chattr +i`/`chattr -i`/`chattr +a`/`chattr -a`
+# invocations to $GUARD_STUB_LOG (one line per call) so install/uninstall
+# tests can assert the flag was toggled for the right <path>.real.
 # When $GUARD_LSATTR_DB is set, also persists the flag state (one
 # "path|flags" line per file) so the lsattr stub can answer the
-# installer's own post-checks. Exits 0 by default. Set
-# GUARD_CHATTR_FAIL=1 to simulate a host whose filesystem rejects
-# immutability (install-lock-runtime should then exit 3).
+# installer's own post-checks. Other recorded flags are preserved.
+# Exits 0 by default. Set GUARD_CHATTR_FAIL=1 to simulate a host whose
+# filesystem rejects immutability (install-lock-runtime should then exit 3).
 log="${GUARD_STUB_LOG:-}"
 if [ -n "$log" ]; then
     printf 'chattr %s\n' "$*" >> "$log"
@@ -19,11 +19,25 @@ db="${GUARD_LSATTR_DB:-}"
 if [ -n "$db" ] && [ $# -eq 2 ]; then
     mode="$1"
     path="$2"
-    flags="-------------"
-    case "$mode" in
-        +i) flags="-i-----------" ;;
-        -i) flags="-------------" ;;
+    prev="-------------"
+    if [ -f "$db" ]; then
+        got="$(awk -F'|' -v p="$path" '$1 == p {print $2}' "$db")"
+        [ -n "$got" ] && prev="$got"
+    fi
+    # Flip one flag letter, preserving every other flag already recorded, so a
+    # path can carry both immutability and append-only across installers.
+    op="${mode:0:1}"
+    letter="${mode:1:1}"
+    case "$letter" in
+        i) pos=1 ;;
+        a) pos=2 ;;
+        *) pos=-1 ;;
     esac
+    flags="$prev"
+    if [ "$pos" -ge 0 ]; then
+        if [ "$op" = "+" ]; then set_to="$letter"; else set_to="-"; fi
+        flags="${prev:0:pos}${set_to}${prev:pos+1}"
+    fi
     tmp="$db.tmp.$$"
     if [ -f "$db" ]; then
         awk -F'|' -v p="$path" '$1 != p' "$db" > "$tmp"

@@ -332,7 +332,11 @@ fn build_envp(staged_script: Option<&Path>) -> Vec<CString> {
     // $0/BASH_SOURCE no longer name the real file and $0-relative
     // sourcing (dirname "$0"/../lib/...) breaks. Publish the canonical
     // original path so scripts can resolve their true location:
-    //   _SELF="${SHG_SCRIPT_PATH:-${BASH_SOURCE[0]}}"
+    //   _SELF="${BASH_SOURCE[0]:-$0}"
+    //   case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}";; esac
+    // The case guard is required (SPEC-SHELL-GUARD 9): the variable is
+    // inherited, so a nested script exec'd by path must keep its own location
+    // rather than adopt its parent's.
     // Inserted post-scrub (SHG_ is not a preserved prefix), so only the
     // guard can set it; a caller-supplied value is dropped above.
     if let Some(orig) = staged_script {

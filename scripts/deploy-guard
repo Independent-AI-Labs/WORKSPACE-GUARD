@@ -33,7 +33,9 @@ done
 
 readonly SOURCE_ROOT=${WORKSPACE_GUARD_ROOT:-}
 [[ -n $SOURCE_ROOT && -d $SOURCE_ROOT/.git ]] || die "invoke through: sudo make deploy-guard"
-readonly SELF=${SHG_SCRIPT_PATH:-${BASH_SOURCE[0]}}
+_SELF="${BASH_SOURCE[0]:-$0}"
+case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}" ;; esac
+readonly SELF="$_SELF"
 readonly CI_ROOT=${CI_DIR:-/opt/workspace-ci}
 readonly BRANCH=main
 readonly DEPLOY_DIR=/var/lib/workspace-guard/deploy

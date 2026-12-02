@@ -479,7 +479,8 @@ Landed in the checkout; deployment and the end-to-end probes are still owed.
 | Exec-path frontend install | `scripts/lib/guard-host-exec.sh` |
 | Sink pre-creation and `chattr +a` | `scripts/lib/guard-install-audit.sh` |
 | Frontend and sink drift | `scripts/lib/guard-drift.sh` |
-| Regressions 16-19 | `tests/shell/11-regression.bats` |
+| Regressions 16, 18, 19 | `tests/shell/11-regression.bats` |
+| Regressions 17, 22, 23 (audit sink provisioning) | `tests/shell/31-audit-sink-provisioning.bats` |
 
 Decisions taken during implementation that the design above left open:
 
@@ -627,7 +628,7 @@ invisible to the suite.
 | Drift lib sources them instead of copying | `scripts/lib/guard-drift.sh` |
 | Standalone agent helper requires the unit-supplied identity | `scripts/lib/guard-ssh-agent.sh` |
 | Installer writes the identity into the systemd unit | `guard_provision_wsgit_agents` |
-| Executing regression for the standalone path | `tests/shell/11-regression.bats` regression 22 |
+| Executing regression for the standalone path | `tests/shell/31-audit-sink-provisioning.bats` regression 22 |
 
 `guard-ssh-agent.sh` is installed as a standalone copy at
 `/usr/lib/workspace-guard/guard-ssh-agent`, so it sources no repo lib at runtime.
@@ -658,3 +659,124 @@ capless client and closes S16.
 with no installed artifacts. The re-run reconciles:
 `guard_install_audit_sinks` clears and restores the append-only flag transiently,
 and REQ-GGUARD-148 requires the deploy to be idempotent.
+
+---
+
+## 13. F26: a second installer chowned the sealed audit directory
+
+### 13.1 Symptom
+
+With F25 fixed, the deploy reached the shell-guard install and then aborted:
+
+```
+==> installing dash guard at /usr/bin/dash (real: /usr/lib/workspace-guard/sealed/dash)
+chown: changing ownership of '/var/lib/workspace-guard/audit': Operation not permitted
+WARN: rolling back: restoring /usr/bin/bash from /usr/lib/workspace-guard/sealed/bash
+make: *** [Makefile:366: deploy-guard] Error 1
+```
+
+The abort landed after `/usr/bin/bash` had been replaced, so the rollback path ran
+and the host kept a published release with a partially installed shell guard.
+
+### 13.2 Cause
+
+Two installers owned the same directory invariant.
+
+| Step | Location | Effect |
+|------|----------|--------|
+| Sink provisioning | `scripts/deploy-guard:315` | `guard_install_audit_sinks` seals the directory `chattr +a` |
+| Shell install | `scripts/install-shell-guard:425-427` | `install -d`, `chown root:root`, `chmod 0750` on that same directory |
+
+The kernel refuses `chown` and `chmod` on an append-only inode, even for a caller
+holding `CAP_CHOWN` and `CAP_FOWNER`. Clearing the flag requires
+`CAP_LINUX_IMMUTABLE`, which the installer has and the guard deliberately lacks.
+The second installer never cleared it, so the reconcile returned EPERM.
+
+The authoritative lib already handled the rule for its own directory and for every
+per-UID sink file. `install-shell-guard` carried a separate copy of the directory
+step that predated the sealing, and the per-file loop below it did clear the flag.
+Only the directory step was wrong.
+
+### 13.3 Why the gates missed it
+
+The suite exercises `install-shell-guard` against a fresh `SHG_ROOT` tree, where
+the directory carries no flag. No test ran the two installers in the deploy order
+against an already-sealed directory, so the second owner of the invariant was
+never observed in the state that breaks it.
+
+### 13.4 Fix
+
+| Change | Location |
+|--------|----------|
+| One shared directory helper | `guard_secure_audit_dir` in `scripts/lib/guard-install-audit.sh` |
+| Sink provisioning calls the helper | `guard_install_audit_sinks` |
+| Shell install calls the helper | `scripts/install-shell-guard` |
+| Executing regression, drift and no-drift | `tests/shell/31-audit-sink-provisioning.bats` regression 23 |
+| Single-boundary assertion | regression 23 companion test |
+| Append-only flag modelling in the `chattr` fixture | shell test harness |
+
+The helper creates the directory, compares ownership and mode, and returns without
+touching anything when both already match. On drift it clears `+a`, corrects
+ownership and mode, then restores `+a`. The parent directory is reconciled
+independently, so a parent that drifts while the sink directory does not is still
+corrected.
+
+The mode comparison normalizes the octal spelling: `stat` reports `750` while
+`install-shell-guard` passes `0750`. A literal string comparison treats those as
+permanent drift and toggles the flag on every redeploy, which is the failure mode
+the helper exists to prevent. Regression 23 asserts both spellings are idempotent.
+
+The `chattr` fixture previously modelled only `i`. It now flips one flag letter and
+preserves every other recorded flag, so a path can carry both immutability and
+append-only across installers.
+
+### 13.5 Test-file split
+
+`tests/shell/11-regression.bats` reached 477 lines and regression 23 pushed it past
+the 512-line gate. Regressions 17, 22 and 23 moved to
+`tests/shell/31-audit-sink-provisioning.bats`, which owns the audit sink
+provisioning boundary. The remaining file stays at 443 lines. Regression numbers
+are preserved so the requirement traceability holds.
+
+---
+
+## 14. F27: an inherited parent path hijacked script self-location
+
+### 14.1 Symptom
+
+`make test-shell` could not start:
+
+```
+bash: /projects/WORKSPACE-GUARD/scripts/podman/run-shell-tests-in-container.sh: No such file or directory
+make: *** [Makefile:278: test-shell] Error 127
+```
+
+### 14.2 Cause
+
+`SHG_SCRIPT_PATH` is injected by the shell guard for a memfd-staged script and is
+inherited by every child. SPEC-SHELL-GUARD 9 requires the `case`-guarded form:
+
+```bash
+_SELF="${BASH_SOURCE[0]:-$0}"
+case "$_SELF" in /proc/self/fd/*) _SELF="${SHG_SCRIPT_PATH:-$_SELF}";; esac
+```
+
+Three scripts used the blanket form instead, so a script exec'd by path adopted
+the ambient value:
+
+| Script | Consequence |
+|--------|-------------|
+| `scripts/podman/run-shell-tests.sh:4` | `PROJECTS_ROOT` resolved one level too high, mounting the wrong tree at `/projects` |
+| `scripts/install-shell-guard:45` | `SCRIPT_DIR` wrong, so every `lib/` source resolves against the parent's directory |
+| `scripts/deploy-guard:36` | `$SELF` feeds the reviewed-sha provenance check at `:196`, so the check hashes the wrong file |
+
+The third is the security-relevant one: a provenance gate that verifies a
+different file than the one being deployed grants nothing.
+
+### 14.3 Fix
+
+All three now use the `case`-guarded form. The contract comment in
+`src/shell_guard/main.rs` taught the blanket form and was corrected to match the
+spec. Regression 24 rejects the blanket form anywhere under `scripts/` and proves
+by execution that a parent publishing its own path leaves a child exec'd by path
+resolving its own directory.
