@@ -3,7 +3,15 @@
 # Sourced by scripts/install-git-guard. NOT a standalone script.
 # Implements REQ-GGUARD-185/190/193/195 and SPEC-GIT-WSGIT sections 2, 4.4, 6, 8.
 # Depends on parent helpers: log_info, log_warn, log_error, _guard_capture,
-# _guard_attempt, guard_state_dir, GUARD_WSGIT_USER, GUARD_WSGIT_RUNTIME.
+# _guard_attempt, guard_state_dir.
+#
+# Defines the identity constants below. This module is their single source:
+# deploy-guard sources lib/guard-install-audit.sh standalone, which sources this
+# file, so the constants must resolve here without lib/guard-drift.sh.
+
+GUARD_WSGIT_USER='wsgit'
+GUARD_WSGIT_RUNTIME='/run/workspace-guard-wsgit'
+GUARD_WSGIT_STATE='/var/lib/workspace-guard-wsgit'
 
 guard_wsgit_require_acl_tools() {
     local tool
@@ -193,13 +201,14 @@ guard_provision_wsgit_agents() {
     install -m 0755 -o root -g root "$script_src" "$script_dst"
 
     unit_dst=/etc/systemd/system/workspace-guard-ssh-agent@.service
-    cat > "$unit_dst" <<'UNIT'
+    cat > "$unit_dst" <<UNIT
 [Unit]
 Description=WORKSPACE-GUARD provisioned ssh-agent for %i
 After=local-fs.target
 
 [Service]
 Type=simple
+Environment=GUARD_WSGIT_USER=${GUARD_WSGIT_USER}
 ExecStart=/usr/lib/workspace-guard/guard-ssh-agent %i
 Restart=on-failure
 RestartSec=2

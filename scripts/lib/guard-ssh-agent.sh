@@ -18,7 +18,9 @@
 set -euo pipefail
 
 USER_NAME="${1:?usage: guard-ssh-agent.sh <user>}"
-WSGIT_USER="${GUARD_WSGIT_USER:-wsgit}"
+# Installed as a standalone copy, so it sources no repo lib. The installer writes
+# the identity into its systemd unit from GUARD_WSGIT_USER, the single source.
+WSGIT_USER="${GUARD_WSGIT_USER:?guard-ssh-agent requires GUARD_WSGIT_USER from its systemd unit}"
 KEY_ROOT="${GUARD_SSH_KEY_ROOT:-/usr/lib/workspace-guard/ssh-keys}"
 AGENT_ROOT="/run/workspace-guard-agents"
 SOCK_DIR="$AGENT_ROOT/$USER_NAME"

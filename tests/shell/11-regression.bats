@@ -419,3 +419,59 @@ teardown() { guard_teardown; }
     run _trunc "$f"
     assert_success
 }
+
+# --- Regression 22: deploy-guard's standalone audit-sink source path ---
+
+@test "regression: deploy-guard provisions audit sinks without guard-drift.sh" {
+    # deploy-guard sources lib/guard-install-audit.sh alone and calls
+    # guard_install_audit_sinks before any installer runs. The identity
+    # constants must resolve from guard-wsgit.sh. A dependency on
+    # guard-drift.sh aborts the whole deploy under set -u, which is how the
+    # exec-client install was skipped and every clone kept failing with EPERM.
+    local bin="$TEST_TMPDIR/bin" runner="$TEST_TMPDIR/run-sinks.sh"
+    mkdir -p "$bin"
+    # The harness id stub always answers 0, which would hide the wsgit sink
+    # behind the root one. Answer a distinct uid for the Git identity.
+    {
+        printf '%s\n' '#!/bin/bash'
+        printf '%s\n' 'if [ "${1:-}" = "-u" ] && [ "${2:-}" = "wsgit" ]; then'
+        printf '%s\n' '    echo 997'
+        printf '%s\n' '    exit 0'
+        printf '%s\n' 'fi'
+        printf '%s\n' 'echo 0'
+    } > "$bin/id"
+    # Real install -o root needs root; the suite runs unprivileged.
+    {
+        printf '%s\n' '#!/bin/bash'
+        printf '%s\n' 'mode=""'
+        printf '%s\n' 'while [ $# -gt 0 ]; do'
+        printf '%s\n' '    case "$1" in'
+        printf '%s\n' '        -m) mode="$2"; shift 2 ;;'
+        printf '%s\n' '        -o|-g) shift 2 ;;'
+        printf '%s\n' '        *) break ;;'
+        printf '%s\n' '    esac'
+        printf '%s\n' 'done'
+        printf '%s\n' 'cp "$1" "$2"'
+        printf '%s\n' 'if [ -n "$mode" ]; then chmod "$mode" "$2"; fi'
+        printf '%s\n' 'exit 0'
+    } > "$bin/install"
+    chmod +x "$bin/id" "$bin/install"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf 'export PATH="%s:$PATH"\n' "$bin"
+        printf 'source "%s/scripts/lib/guard-install-audit.sh" || exit 90\n' "$GUARD_ROOT"
+        printf 'GUARD_AUDIT_SINK_DIR="%s/audit"\n' "$TEST_TMPDIR"
+        printf 'GUARD_AUDIT_SINK_PARENT="%s"\n' "$TEST_TMPDIR"
+        printf 'GUARD_LEGACY_LOG_DIR="%s/legacy"\n' "$TEST_TMPDIR"
+        printf '%s\n' 'guard_install_audit_sinks'
+    } > "$runner"
+    run bash "$runner"
+    assert_success
+    # wsgit is a nologin system uid the fleet enumeration excludes, so its
+    # sinks only exist if the identity constant resolved.
+    [[ -f "$TEST_TMPDIR/audit/git-997.log" ]]
+    [[ -f "$TEST_TMPDIR/audit/shell-997.log" ]]
+    # Single source: the drift lib must no longer carry its own copy.
+    run rg -n '^GUARD_WSGIT_USER=' "$GUARD_ROOT/scripts/lib/guard-drift.sh"
+    assert_failure
+}

@@ -30,8 +30,8 @@ _wsgit_acl() {
         printf 'log_error() { echo "ERROR: $*"; }\n'
         printf 'log_info() { echo "INFO: $*"; }\n'
         printf 'log_warn() { echo "WARN: $*"; }\n'
-        printf 'GUARD_WSGIT_USER=%s\n' "$_ACL_USER"
         printf 'source "%s/scripts/lib/guard-wsgit.sh" || exit 90\n' "$GUARD_ROOT"
+        printf 'GUARD_WSGIT_USER=%s\n' "$_ACL_USER"
         printf 'guard_migrate_worktree_acls "%s"\n' "$1"
     } > "$runner"
     run bash "$runner"

@@ -1513,7 +1513,7 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
 - **REQ-GGUARD-223**: The broker shall not widen confinement. The exec'd child
   shall still drop to `wsgit` with an empty capability bounding set inside a
   policy-protected repository, and shall still run as the calling uid outside
-   one. The frontend adds a channel and grants no privilege. A non-fleet uid shall still
+  one. The frontend adds a channel and grants no privilege. A non-fleet uid shall still
   be unable to execute `/usr/bin/git`.
 - **REQ-GGUARD-224**: Mutable git-dir state shall be root-owned and shall grant
   `wsgit` access through a named POSIX ACL entry, never through `wsgit`
@@ -1532,6 +1532,16 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   ownership without the grant locks the Git identity out. The guard shall not
   lower `fs.protected_regular`, remove the sticky bit, or drop the ACL mask to
   make a root write pass.
+- **REQ-GGUARD-225**: The Git identity constants (`GUARD_WSGIT_USER`,
+  `GUARD_WSGIT_RUNTIME`, `GUARD_WSGIT_STATE`) shall have exactly one definition,
+  in `scripts/lib/guard-wsgit.sh`. Every consumer shall resolve them through that
+  lib. `deploy-guard` sources `lib/guard-install-audit.sh` standalone and calls
+  `guard_install_audit_sinks` before any installer runs, so the constants shall
+  resolve without `lib/guard-drift.sh`. A helper installed as a standalone copy
+  shall receive the identity from its installer-written systemd unit and shall
+  require it, carrying no duplicated default. An executing regression shall
+  exercise the standalone source path under `set -u`; a source-text assertion
+  alone is insufficient.
 
 ---
 

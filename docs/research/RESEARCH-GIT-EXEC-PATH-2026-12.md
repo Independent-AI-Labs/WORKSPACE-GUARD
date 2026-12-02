@@ -587,3 +587,74 @@ that needed no push and no fetch, and F24 blocked it.
 
 With F24 resolved, a root commit can land the work, and `deploy-guard` with no
 `--rev` deploys local HEAD. That breaks the cycle without weakening any control.
+
+## 12. F25: an unbound identity constant aborted the deploy
+
+### 12.1 Symptom
+
+`make deploy-guard` published the release and then died:
+
+```
+/var/lib/workspace-guard/deploy/current/scripts/lib/guard-install-audit.sh: line 71: GUARD_WSGIT_USER: unbound variable
+make: *** [Makefile:366: deploy-guard] Error 1
+```
+
+### 12.2 Cause
+
+`scripts/deploy-guard:314` sources `lib/guard-install-audit.sh` standalone and
+calls `guard_install_audit_sinks` at `:315`, before any installer runs.
+REQ-GGUARD-222 added the `wsgit` sink at `guard-install-audit.sh:70-74`, which
+reads `$GUARD_WSGIT_USER`. That constant was defined only in
+`lib/guard-drift.sh:9-11`, which `deploy-guard` never sources.
+`lib/guard-wsgit.sh` listed it as a parent dependency at line 6 and never defined
+it. Under `set -u` the deploy aborted.
+
+`guard_fleet_login_accounts` lives in `guard-wsgit.sh:63`, so the fleet
+enumeration at line 67 succeeded. Only the constant was missing.
+
+### 12.3 Why the gates missed it
+
+Regression 17 asserted source text only. No test executed
+`guard_install_audit_sinks` through the `deploy-guard` source path, so a symbol
+that resolves under `install-git-guard` and fails under `deploy-guard` was
+invisible to the suite.
+
+### 12.4 Fix
+
+| Change | Location |
+|--------|----------|
+| Identity constants defined once | `scripts/lib/guard-wsgit.sh` |
+| Drift lib sources them instead of copying | `scripts/lib/guard-drift.sh` |
+| Standalone agent helper requires the unit-supplied identity | `scripts/lib/guard-ssh-agent.sh` |
+| Installer writes the identity into the systemd unit | `guard_provision_wsgit_agents` |
+| Executing regression for the standalone path | `tests/shell/11-regression.bats` regression 22 |
+
+`guard-ssh-agent.sh` is installed as a standalone copy at
+`/usr/lib/workspace-guard/guard-ssh-agent`, so it sources no repo lib at runtime.
+Its duplicated `${GUARD_WSGIT_USER:-wsgit}` default was removed: the installer
+writes `Environment=GUARD_WSGIT_USER=` into the unit from the single source, and
+the script requires it with `${GUARD_WSGIT_USER:?}`.
+
+Regression 22 runs the real path under `set -euo pipefail`, sources the audit lib
+alone, calls the function, and asserts the `wsgit` sinks exist. It answers a
+distinct uid for the Git identity because the harness `id` fixture always
+reports 0, which would hide the `wsgit` sink behind the root one.
+
+### 12.5 Second symptom, one cause
+
+`git clone` failed with `fatal: cannot exec 'index-pack': Operation not
+permitted`. The abort at `:315` preceded `:317 install-git-guard
+install-host-exec`, which reaches `guard_install_exec_client`
+(`guard-host-exec.sh:296`). The live exec path stayed the previous symlink
+`/usr/lib/git-core/git -> /usr/bin/git`, so `index-pack` resolved to the
+capability-bearing guard and the confined identity's empty bounding set produced
+EPERM (F16). There is no second defect. Completing the deploy installs the
+capless client and closes S16.
+
+### 12.6 Partial-deploy state
+
+`deploy-guard` publishes the candidate to `$CURRENT` and removes `$OLD` at lines
+297-307, before the installers run. An abort therefore leaves a published release
+with no installed artifacts. The re-run reconciles:
+`guard_install_audit_sinks` clears and restores the append-only flag transiently,
+and REQ-GGUARD-148 requires the deploy to be idempotent.

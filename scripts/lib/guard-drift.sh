@@ -3,12 +3,13 @@
 # Sourced by scripts/install-git-guard. NOT a standalone script.
 # Depends on parent globals: _guard_dir, divert_is_active.
 # host-exec helpers: guard-host-exec.sh (sourced after this file).
+# Identity constants come from guard-wsgit.sh, their single source.
+
+# shellcheck source=guard-wsgit.sh
+source "${BASH_SOURCE[0]%/*}/guard-wsgit.sh" || return 1
 
 GUARD_WORKLOAD_FILE_CAP_STRING='cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep'
 GUARD_GIT_SSH_WRAPPER_CAP_STRING=''
-GUARD_WSGIT_USER='wsgit'
-GUARD_WSGIT_RUNTIME='/run/workspace-guard-wsgit'
-GUARD_WSGIT_STATE='/var/lib/workspace-guard-wsgit'
 
 _guard_state_dir() {
     printf '%s\n' "${WORKSPACE_GUARD_STATE_DIR:-/usr/lib/workspace-guard}"
