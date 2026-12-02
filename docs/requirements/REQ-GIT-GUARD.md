@@ -1580,6 +1580,17 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   host after a rolled-back deploy. The `dpkg-divert` test fixture shall model the
   real refusal to rename onto an occupied path. An executing regression shall
   restore a fixture whose exec path holds a regular-file client.
+- **REQ-GGUARD-230**: Post-install structural verification shall accept the shape
+  the installer produces. The exec path holds the capless exec client under
+  REQ-GGUARD-220, so the verifier shall require a regular file at 0755 root:root
+  carrying no file capability, and shall refuse a symlink or a directory. It
+  shall report the same shape `guard-drift.sh` reports. Demanding a symlink to
+  the capability-bearing guard rejects a correct install and rolls the release
+  back, stranding the host on stock Git. An executing regression shall run the
+  verifier against a regular-file client, a symlink, and a directory, and shall
+  assert the mode and owner gate. The generated apt post-invoke hook shall apply
+  the same shape: a regular-file client behind an active diversion is guarded,
+  and a symlink, a non-file, or a missing diversion shall warn.
 
 ---
 

@@ -42,8 +42,16 @@ if [[ -f /usr/lib/workspace-guard/sealed/pkg/git-core/git ]]; then
     chmod 0700 /usr/lib/workspace-guard/sealed/pkg/git-core/git
     chown root:root /usr/lib/workspace-guard/sealed/pkg/git-core/git
 fi
-if [[ -e /usr/lib/git-core/git && ! -L /usr/lib/git-core/git ]]; then
-    echo '[WARN] Git exec path /usr/lib/git-core/git is unguarded. Re-run: sudo make deploy-guard' >&2
+if [[ -e /usr/lib/git-core/git ]]; then
+    # REQ-GGUARD-220: the exec path holds the capless exec client, a regular
+    # file. A symlink, a non-file, or a missing diversion means stock helper
+    # dispatch is reachable, so warn. Capture the list rather than piping it
+    # into grep -q, which would SIGPIPE dpkg-divert under pipefail.
+    _core_list="$(dpkg-divert --list /usr/lib/git-core/git)"
+    if [[ -L /usr/lib/git-core/git || ! -f /usr/lib/git-core/git \
+        || "$_core_list" != *sealed/pkg/git-core/git* ]]; then
+        echo '[WARN] Git exec path /usr/lib/git-core/git is unguarded. Re-run: sudo make deploy-guard' >&2
+    fi
 fi
 EOF
     chmod 755 /usr/lib/workspace-guard/apt-check.sh

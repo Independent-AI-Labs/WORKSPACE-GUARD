@@ -18,6 +18,35 @@
 # variable it writes. Bash dynamic scoping would otherwise make `printf -v`
 # assign to the local and quietly drop the caller's result.
 
+# The exec path holds the capless exec client (REQ-GGUARD-220): a regular file,
+# 0755 root:root, carrying no file capability. The confined Git identity has an
+# empty bounding set, so the kernel refuses execve of the capability-bearing
+# guard from that domain; a symlink back to /usr/bin/git cannot work at any
+# permission. Same shape guard-drift.sh reports, checked at install time.
+guard_verify_exec_client_shape() {
+    local core="$1"
+    if [[ -L "$core" || ! -f "$core" ]]; then
+        log_error "git exec path $core is not the capless exec client regular file"
+        return 1
+    fi
+    local core_mode core_owner
+    core_mode="$(_guard_capture_line stat -c '%a' "$core")"
+    core_owner="$(_guard_capture_line stat -c '%U:%G' "$core")"
+    if [[ "$core_mode" != "755" || "$core_owner" != "root:root" ]]; then
+        log_error "exec client $core wrong permissions (expected 0755 root:root, got $core_mode $core_owner)"
+        return 1
+    fi
+    if [[ -x /usr/sbin/getcap ]]; then
+        local core_caps
+        core_caps="$(_guard_capture_line /usr/sbin/getcap "$core")"
+        if [[ -n "$core_caps" ]]; then
+            log_error "exec client $core must carry no file capability (got: $core_caps)"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 guard_install_verify_structural() {
     local install_mode="$1" outvar="$2"
     local errors=0
@@ -48,8 +77,7 @@ guard_install_verify_structural() {
             fi
         fi
         if [[ -e "$GUARD_GIT_CORE_PATH" ]]; then
-            if [[ ! -L "$GUARD_GIT_CORE_PATH" || "$(readlink "$GUARD_GIT_CORE_PATH")" != "/usr/bin/git" ]]; then
-                log_error "git exec path $GUARD_GIT_CORE_PATH is not guarded (expected symlink to /usr/bin/git)"
+            if ! guard_verify_exec_client_shape "$GUARD_GIT_CORE_PATH"; then
                 errors=1
             fi
             if ! guard_git_core_divert_is_active; then
