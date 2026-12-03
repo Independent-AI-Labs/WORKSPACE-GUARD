@@ -577,9 +577,15 @@ outside one. The frontend adds a channel and grants no privilege.
   own process tree.
 - **Close-on-exec discipline.** Both socket ends are `FD_CLOEXEC` in the parent,
   so neither leaks into a hook shell. The fork child clears the flag on the
-  client end immediately before `execve` (`pass_to_child`). The child-facing end
-  is `fchmod 0666` because the confined child is a different uid and
-  non-dumpable, so reopening `/proc/self/fd/<n>` would otherwise fail EACCES.
+  client end immediately before `execve` (`pass_to_child`).
+- **The inherited socket is used directly, never reopened.** A socket inode has
+  no filesystem path: `readlink /proc/self/fd/<n>` yields `socket:[inode]` and
+  `open` of that path returns `ENXIO` (errno 6) at every mode, including 0666.
+  Mode widening therefore fixes nothing and is not performed. The client reads
+  and writes the descriptor it inherited (`exec_client/raw_fd_io.rs`), which
+  needs no inode permission check because inheritance already granted access.
+  Pipes DO reopen through procfs, which is why the hook client adopts its ends
+  that way and the exec client cannot.
 - **Guard-owned `GIT_EXEC_PATH`.** The caller's value stays dropped; the confined
   branch of `exec_env` injects `/usr/lib/git-core` so dispatch is deterministic
   and never derived from the sealed binary's own directory.

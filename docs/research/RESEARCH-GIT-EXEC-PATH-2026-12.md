@@ -286,14 +286,25 @@ where a rule could diverge.
   copies. No relay thread.
 - The socketpair is anonymous. Reaching another process's descriptor still
   requires ptrace access to it, so inheritance grants nothing beyond what Git
-  already gave the client. This is the same argument already recorded for the
-  hook pipe widening at `hookbroker/mod.rs:84-90`.
-- The child-facing socket end needs the same mode widening as the hook pipes
-  for the non-dumpable cross-uid reopen. **Resolved in implementation:** the
-  client end is `fchmod 0666` and the client reopens `/proc/self/fd/<n>`, exactly
-  as the hook client does. Both ends are `FD_CLOEXEC` in the parent so neither
-  leaks into a hook shell; the fork child clears the flag on the client end
-  immediately before `execve` (`ExecChannel::pass_to_child`).
+  already gave the client.
+- **Correction (2026-12-02, measured).** The earlier claim that the child-facing
+  socket end needs the same mode widening as the hook pipes was WRONG. A socket
+  inode has no filesystem path, so `open("/proc/self/fd/<n>")` returns `ENXIO`
+  (errno 6) at every mode. Probe evidence: `readlink` gives `socket:[200289411]`;
+  open fails errno 6 at 0600 and still fails errno 6 after `fchmod 0666`. Pipes
+  reopen fine, which is why the hook client's procfs adoption works and this one
+  never did. Symptom in production: every brokered exec died with
+  `exec client: exec channel: No such device or address (os error 6)`, so
+  `git fetch` reported `did not send all necessary objects`.
+- **Resolved in implementation:** the client uses the inherited descriptor
+  directly (`src/exec_client/raw_fd_io.rs`). `nix::unistd::read` and
+  `nix::sys::socket::sendmsg` both take a raw descriptor, so no `unsafe` and no
+  ownership transfer are needed. `unistd::write` would demand an `AsFd`, which
+  cannot be built from a raw descriptor without `unsafe`. The adapter validates
+  `S_IFSOCK` via `fstat` and refuses anything else. No `fchmod` is performed on
+  either end. Both ends are `FD_CLOEXEC` in the parent so neither leaks into a
+  hook shell; the fork child clears the flag on the client end immediately
+  before `execve` (`ExecChannel::pass_to_child`).
 
 ### 6.4 What is refused
 

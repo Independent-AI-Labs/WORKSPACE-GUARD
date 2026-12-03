@@ -27,14 +27,36 @@ fn send_with_fds(fd: &OwnedFd, head: &[u8], fds: &[i32]) {
 const HEAD: &[u8] = b"WSGE1\nCWD %2Ftmp\nARGC 2\nARG git-commit\nARG --amend\nENVC 1\nENV GIT_PROTOCOL=version%3D2\nFDS 3\n";
 
 #[test]
-fn client_end_is_reopenable_across_uids() {
-    // The confined Git child is a different uid and non-dumpable, so it can only
-    // reopen its inherited descriptor through /proc/self/fd if the socket inode
-    // grants access. socketpair creates it 0600 for the creator, which denies
-    // the child.
+fn client_end_is_a_socket_and_cannot_be_reopened_through_procfs() {
+    // The exec client must use the inherited descriptor directly. A socket
+    // inode has no filesystem path, so /proc/self/fd/N returns ENXIO (errno 6)
+    // whatever the inode mode is. Widening the mode is not a fix.
     let ch = ExecChannel::new().expect("channel");
-    let st = nix::sys::stat::fstat(ch.client.as_raw_fd()).expect("fstat");
-    assert_eq!(st.st_mode & 0o666, 0o666, "client end must be reopenable");
+    let fd = ch.client.as_raw_fd();
+    let st = nix::sys::stat::fstat(fd).expect("fstat");
+    assert_eq!(
+        st.st_mode & 0o170000,
+        0o140000,
+        "the exec channel must be a socket"
+    );
+    let path = format!("/proc/self/fd/{fd}");
+    for mode in [0o600u32, 0o666] {
+        nix::sys::stat::fchmod(fd, nix::sys::stat::Mode::from_bits_truncate(mode)).expect("fchmod");
+        let err = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect_err("a socket must not be reopenable through procfs");
+        assert_eq!(err.raw_os_error(), Some(6), "mode {mode:o}: {err}");
+    }
+    // The inherited descriptor itself carries bytes in both directions.
+    let head = b"WSGE1\n";
+    let iov = [IoSlice::new(head)];
+    sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).expect("sendmsg on the raw descriptor");
+    let mut got = [0u8; 6];
+    let n = nix::unistd::read(ch.server.as_raw_fd(), &mut got).expect("server read");
+    assert_eq!(n, 6);
+    assert_eq!(&got, head);
 }
 
 #[test]

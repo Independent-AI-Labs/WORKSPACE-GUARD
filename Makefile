@@ -228,6 +228,7 @@ type-check: ## Rust has no separate type-check; run cargo check
 test: ## Run cargo test (all feature combinations; integration gated by euid)
 	$(MAKE) test-unit
 	$(MAKE) test-hook-protocol
+	$(MAKE) test-exec-protocol
 	if [ "$(_OS)" = "Darwin" ]; then \
 		echo "SKIP: integration tests on Darwin (Linux-only; use make test-podman)"; \
 	elif [ "$$(id -u)" -ne 0 ]; then \
@@ -265,6 +266,10 @@ test-unit: ## Unit/binary tests only (both feature combinations)
 .PHONY: test-hook-protocol
 test-hook-protocol: ## Capless hook client protocol end-to-end (real binary, inherited pipes)
 	CARGO_TARGET_DIR="$(_AGENT_TARGET)" $(CARGO) test --test hook_client_protocol
+
+.PHONY: test-exec-protocol
+test-exec-protocol: ## Capless exec client protocol end-to-end (real binary, inherited socket)
+	CARGO_TARGET_DIR="$(_AGENT_TARGET)" $(CARGO) test --test exec_client_protocol
 
 test-integration-cap: ## Capability-mode integration tests (non-root)
 	cd "$(_GG_DIR)" && CARGO_TARGET_DIR="$(_GG_AGENT_TARGET)" $(CARGO) test --test integration_test

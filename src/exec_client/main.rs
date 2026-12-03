@@ -14,6 +14,10 @@
 //! straight to the transport descriptor and reads `index-pack`'s stdout while
 //! it runs, so a capture-and-return channel cannot carry a pack.
 //!
+//! The inherited socket is used directly. A socket inode has no filesystem
+//! path, so reopening it through `/proc/self/fd/N` returns `ENXIO` at every
+//! mode; see `raw_fd_io`.
+//!
 //! The parent runs the full guard engine, including multi-call normalisation,
 //! and execs real Git with the received descriptors installed as 0, 1 and 2.
 //! There is no alternate path: with no channel, or on any refusal, the client
@@ -21,16 +25,16 @@
 
 #[path = "../client_protocol.rs"]
 mod client_protocol;
+mod raw_fd_io;
 
-use std::fs::OpenOptions;
 use std::io::{self, IoSlice, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::process::ExitCode;
 
 use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags};
 
 use client_protocol::{field, pct, read_line, MAX_TEXT};
+use raw_fd_io::RawFdIo;
 
 /// Protocol version. Both ends must agree exactly.
 const MAGIC: &str = "WSGE1";
@@ -88,7 +92,7 @@ fn collect_exec_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String
     out
 }
 
-fn fd_from_env(key: &str) -> Result<u32, String> {
+fn fd_from_env(key: &str) -> Result<i32, String> {
     let raw = std::env::var(key).map_err(|_| format!("{key} is not set"))?;
     raw.parse()
         .map_err(|_| format!("{key} is not a descriptor number"))
@@ -125,11 +129,7 @@ fn run() -> Result<u8, String> {
         return Err("too many arguments".into());
     }
     let exec_fd = fd_from_env(EXEC_FD_ENV)?;
-    let mut sock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!("/proc/self/fd/{exec_fd}"))
-        .map_err(|e| format!("exec channel: {e}"))?;
+    let mut sock = RawFdIo::socket(exec_fd)?;
 
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let cwd_text = cwd

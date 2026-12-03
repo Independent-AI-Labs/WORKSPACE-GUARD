@@ -35,7 +35,6 @@ use nix::sys::socket::{
     getsockopt, recvmsg, socketpair, sockopt, AddressFamily, ControlMessageOwned, MsgFlags,
     SockFlag, SockType,
 };
-use nix::sys::stat::{fchmod, Mode};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{chdir, dup2, read, write, Pid};
 
@@ -102,14 +101,10 @@ impl ExecChannel {
                 .map_err(|e| format!("exec channel cloexec: {e}"))?;
         }
         let client_fd_num = client.as_raw_fd();
-        // The confined Git child is a different uid and non-dumpable after
-        // setresuid, so reopening its inherited descriptor through
-        // /proc/self/fd fails the inode permission check with EACCES. Widen the
-        // child-facing end. The socket is anonymous: it has no filesystem path,
-        // and reaching another process's descriptor still requires ptrace
-        // access to that process, so this grants nothing beyond inheritance.
-        fchmod(client_fd_num, Mode::from_bits_truncate(0o666))
-            .map_err(|e| format!("exec channel mode: {e}"))?;
+        // The client uses this descriptor directly. A socket inode has no
+        // filesystem path, so reopening it through /proc/self/fd returns ENXIO
+        // at every mode; widening the inode would grant nothing and fix nothing.
+        // Inheritance is the only access path, and it needs no inode permission.
         Ok(Self {
             server,
             client,

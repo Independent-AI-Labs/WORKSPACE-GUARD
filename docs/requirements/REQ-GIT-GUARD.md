@@ -1591,6 +1591,23 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   assert the mode and owner gate. The generated apt post-invoke hook shall apply
   the same shape: a regular-file client behind an active diversion is guarded,
   and a symlink, a non-file, or a missing diversion shall warn.
+- **REQ-GGUARD-231**: The exec client shall use the inherited broker descriptor
+  directly. A socket inode has no filesystem path, so `open` of
+  `/proc/self/fd/<n>` returns `ENXIO` (errno 6) at every inode mode. Reopening
+  the channel through procfs therefore fails for every brokered execution and
+  aborts Git with `did not send all necessary objects`. Widening the inode mode
+  does not change that result and shall not be performed. The client shall read
+  and write the raw descriptor through an adapter that requires no `unsafe` and
+  takes no ownership of it, shall confirm `S_IFSOCK` with `fstat` before speaking
+  the protocol, and shall retry `EINTR`. Pipes reopen through procfs correctly,
+  so the hook client's adoption path is unchanged. Executing regressions shall
+  assert that a socket refuses a procfs reopen at 0600 and at 0666, that the
+  adapter carries bytes in both directions over the inherited descriptor, that a
+  non-socket descriptor is refused, and that a closed peer reads as EOF. An
+  end-to-end regression shall drive the real client binary over a real inherited
+  socketpair, assert the request header and the three passed descriptors, and
+  relay the parent's exit code and error payload. Adapter unit tests alone do
+  not cover the client's own adoption path.
 
 ---
 
