@@ -12,11 +12,11 @@ fn is_hex_oid(s: &str) -> bool {
     (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn check_fetch_refspecs(argv_os: &[OsString]) -> Result<(), GuardError> {
+pub fn check_fetch_refspecs(argv_os: &[OsString], client: Option<i32>) -> Result<(), GuardError> {
     // REQ-GGUARD-184: Git fetches a missing submodule commit by raw OID.
     // That form stays blocked unless the immediate parent is sealed Git
     // running submodule or submodule--helper and the argv is that exact shape.
-    if crate::child::submodule_pin_fetch_allowed(argv_os) {
+    if crate::child::submodule_pin_fetch_allowed(argv_os, client) {
         return Ok(());
     }
     // Fetch flags that consume the following argv element as a value.

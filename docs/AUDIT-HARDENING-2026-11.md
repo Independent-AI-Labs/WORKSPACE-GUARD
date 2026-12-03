@@ -228,7 +228,13 @@ Selected model:
 2. Root owns the policy-bearing paths: `.git/config`, `.git/hooks/`, `.git/info/`,
    `.gitmodules`, exception YAMLs, `~/.gitconfig`, `~/.ssh/config`, `authorized_keys`.
 3. `wsgit` owns mutable git state: index, refs, logs, objects, and other transient state.
+   Superseded 2026-12-02 (REQ-GGUARD-224): mutable state is root-owned with a named
+   `wsgit` ACL grant, because `fs.protected_regular=2` refused root's `O_CREAT` on a
+   `wsgit`-owned file in the sticky, group-writable `.git`.
 4. `.git` uses sticky-directory semantics so `wsgit` cannot unlink root-owned policy files.
+   Superseded 2026-12-03 (REQ-GGUARD-234): `.git` carries no sticky bit, because
+   `check_sticky` refused the confined rename of the root-owned index and every agent
+   commit failed. Policy paths are sealed immutable by the installer instead.
 5. `wsgit` gets controlled access to the agent-owned worktree (ACLs or a dedicated group).
    Exact mechanism is validated in QEMU before adoption.
 6. A narrow, validated broker performs the rare legitimate writes to root-owned policy

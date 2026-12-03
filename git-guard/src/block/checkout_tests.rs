@@ -1,8 +1,52 @@
 use super::*;
 use crate::child::{
-    parent_argv_subcommand_in, stash_verb, submodule_pin_checkout_approved,
-    submodule_pin_checkout_shape, submodule_pin_fetch_approved, submodule_pin_fetch_shape,
+    internal_plumbing_approved, parent_argv_subcommand_in, read_ppid_of, stash_verb,
 };
+
+#[test]
+fn internal_plumbing_requires_a_sealed_porcelain_parent() {
+    // REQ-GGUARD-236: a caller typing plumbing has a shell parent, so the
+    // unconditional block stands. Under the harness the parent is cargo, and an
+    // unreadable client pid denies too.
+    for sub in [
+        "update-index",
+        "update-ref",
+        "read-tree",
+        "write-tree",
+        "commit-tree",
+        "checkout-index",
+        "merge-index",
+        "merge-file",
+    ] {
+        assert!(
+            !internal_plumbing_approved(sub, &argv(&["git", sub]), None),
+            "{sub} must stay blocked for a direct caller"
+        );
+        assert!(
+            !internal_plumbing_approved(sub, &argv(&["git", sub]), Some(i32::MAX)),
+            "{sub} must deny an unreadable client"
+        );
+    }
+    // Porcelain-equivalent verbs are never plumbing-exempt.
+    for sub in ["reset", "clean", "gc", "prune", "reflog", "symbolic-ref"] {
+        assert!(
+            !internal_plumbing_approved(sub, &argv(&["git", sub]), None),
+            "{sub} must never be plumbing-exempt"
+        );
+    }
+}
+
+#[test]
+fn read_ppid_of_selects_the_client_process() {
+    // REQ-GGUARD-237: an explicit pid reads that process's status, so a brokered
+    // policy child resolves the requesting client's parentage rather than its
+    // own. Reading self through the explicit path must agree with the implicit
+    // one, and an unreadable pid must deny rather than resolve to self.
+    let me = i32::try_from(std::process::id()).expect("pid fits i32");
+    assert_eq!(read_ppid_of(Some(me)), read_ppid_of(None));
+    assert!(read_ppid_of(None).is_some());
+    assert_eq!(read_ppid_of(Some(i32::MAX)), None);
+}
 
 #[test]
 fn checkout_dotless_existing_file_blocked() {
@@ -314,18 +358,24 @@ fn internal_stash_approved_requires_snapshot_verb_and_sealed_parent() {
     // harness (the parent is cargo, not sealed Git).
     for verb in ["push", "pop", "save", "drop", "clear", "list", "show"] {
         assert!(
-            !internal_stash_approved("stash", &argv(&["git", "stash", verb])),
+            !internal_stash_approved("stash", &argv(&["git", "stash", verb]), None),
             "git stash {verb} must not be authorized as an internal snapshot"
         );
     }
-    assert!(!internal_stash_approved("stash", &argv(&["git", "stash"])));
     assert!(!internal_stash_approved(
         "stash",
-        &argv(&["git", "stash", "create"])
+        &argv(&["git", "stash"]),
+        None
+    ));
+    assert!(!internal_stash_approved(
+        "stash",
+        &argv(&["git", "stash", "create"]),
+        None
     ));
     assert!(!internal_stash_approved(
         "commit",
-        &argv(&["git", "commit", "create"])
+        &argv(&["git", "commit", "create"]),
+        None
     ));
 }
 
@@ -423,89 +473,4 @@ fn stash_denied_for_non_root_allowed_for_root() {
             }
         }
     }
-}
-
-const OID: &str = "797ccf80825cc035508ba9b599b2a21953e7f835";
-
-#[test]
-fn submodule_pin_checkout_shape_accepts_git_forms() {
-    assert!(submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "-q", "-f", OID
-    ])));
-    assert!(submodule_pin_checkout_shape(&argv(&[
-        "git", "-C", "/tmp/sub", "checkout", "-f", "-q", OID
-    ])));
-    assert!(submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "--force", "--quiet", OID
-    ])));
-    assert!(!submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "-f", "."
-    ])));
-    assert!(!submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "-f", OID, "--", "file"
-    ])));
-    assert!(!submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "-q", OID
-    ])));
-    assert!(!submodule_pin_checkout_shape(&argv(&[
-        "git", "checkout", "-f", "main"
-    ])));
-}
-
-#[test]
-fn submodule_pin_fetch_shape_accepts_only_single_oid() {
-    assert!(submodule_pin_fetch_shape(&argv(&[
-        "git", "fetch", "origin", OID
-    ])));
-    assert!(submodule_pin_fetch_shape(&argv(&[
-        "git",
-        "-C",
-        "/tmp/sub",
-        "fetch",
-        "origin",
-        &format!("+{OID}")
-    ])));
-    assert!(!submodule_pin_fetch_shape(&argv(&[
-        "git",
-        "fetch",
-        "origin",
-        &format!("{OID}:refs/heads/x")
-    ])));
-    assert!(!submodule_pin_fetch_shape(&argv(&[
-        "git", "fetch", "origin", "main"
-    ])));
-    assert!(!submodule_pin_fetch_shape(&argv(&[
-        "git", "fetch", "--depth", "1", "origin", OID
-    ])));
-}
-
-#[test]
-fn submodule_pin_approval_requires_parent_flag() {
-    let checkout = argv(&["git", "checkout", "-q", "-f", OID]);
-    let fetch = argv(&["git", "fetch", "origin", OID]);
-    assert!(submodule_pin_checkout_approved(&checkout, true));
-    assert!(!submodule_pin_checkout_approved(&checkout, false));
-    assert!(submodule_pin_fetch_approved(&fetch, true));
-    assert!(!submodule_pin_fetch_approved(&fetch, false));
-    assert!(parent_argv_subcommand_in(
-        &[b"git", b"submodule", b"update", b"--init", b"--recursive"],
-        &["submodule", "submodule--helper"]
-    ));
-    assert!(parent_argv_subcommand_in(
-        &[b"git", b"submodule--helper", b"update-clone"],
-        &["submodule", "submodule--helper"]
-    ));
-}
-
-#[test]
-fn direct_submodule_pin_forms_stay_blocked() {
-    let state = empty_state("checkout");
-    let argv_os = argv(&["git", "checkout", "-q", "-f", OID]);
-    let result = check_blocked(&state, "checkout", &argv_os, "/nonexistent-git", None);
-    assert!(matches!(result, Err(GuardError::Blocked { .. })));
-
-    let state = empty_state("fetch");
-    let argv_os = argv(&["git", "fetch", "origin", OID]);
-    let result = check_blocked(&state, "fetch", &argv_os, "/nonexistent-git", None);
-    assert!(matches!(result, Err(GuardError::Blocked { .. })));
 }

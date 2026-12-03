@@ -343,12 +343,50 @@ guard_migrate_worktree_acls() {
     log_info "Worktree ACLs applied: $repo ($applied entries)"
 }
 
+# Policy names directly under the git dir, mirroring gitown::POLICY_NAMES.
+# .git carries no sticky bit: check_sticky would refuse the confined identity's
+# rename of root-owned mutable state, and Git writes the index by renaming
+# index.lock over it. The seal protects each policy entry instead, per inode
+# rather than per directory (REQ-GGUARD-234). Only the installer sets it: the
+# guard is deliberately not given CAP_LINUX_IMMUTABLE, which would also let it
+# clear the audit sink's append-only flag.
+GUARD_GIT_DIR_POLICY_NAMES=(config config.worktree hooks info commondir gitdir)
+
+guard_seal_git_dir_policy() {
+    local gitdir="$1" name path flags
+    if [[ -L "$gitdir" ]]; then
+        log_error "git-dir policy seal: refusing symlink $gitdir"
+        return 1
+    fi
+    if [[ -f "$gitdir" ]]; then
+        chattr +i "$gitdir" || {
+            log_error "git-dir policy seal failed: $gitdir"
+            return 1
+        }
+        return 0
+    fi
+    [[ -d "$gitdir" ]] || return 0
+    for name in "${GUARD_GIT_DIR_POLICY_NAMES[@]}"; do
+        path="$gitdir/$name"
+        [[ -e "$path" && ! -L "$path" ]] || continue
+        flags="$(lsattr -d "$path" | awk '{print $1}')"
+        case "$flags" in
+            *i*) continue ;;
+        esac
+        if ! chattr +i "$path"; then
+            log_error "git-dir policy seal failed: $path"
+            return 1
+        fi
+    done
+}
+
 guard_migrate_workspace_worktrees() {
     local root="${WORKSPACE_ROOT:?WORKSPACE_ROOT must name the workspace root}"
     local gitdir repo count=0
     while IFS= read -r gitdir; do
         repo="$(dirname "$gitdir")"
         guard_migrate_worktree_acls "$repo" || return 1
+        guard_seal_git_dir_policy "$gitdir" || return 1
         count=$((count + 1))
     done < <(find "$root" -maxdepth 4 -name .git -not -path '*/node_modules/*' -print)
     log_info "Worktree ACL migration covered $count repository/repositories"

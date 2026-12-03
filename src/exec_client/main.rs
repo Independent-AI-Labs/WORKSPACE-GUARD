@@ -9,10 +9,15 @@
 //!
 //! It forwards argv, Git's own environment and its ACTUAL stdin, stdout and
 //! stderr to the caller-domain guard parent over an inherited `AF_UNIX`
-//! socket, passing the three descriptors with `SCM_RIGHTS`. Descriptor passing
-//! is mandatory, not an optimisation: Git wires `send-pack`'s pack output
-//! straight to the transport descriptor and reads `index-pack`'s stdout while
-//! it runs, so a capture-and-return channel cannot carry a pack.
+//! SeqPacket socket, passing those three descriptors plus a PRIVATE reply
+//! socket with `SCM_RIGHTS`. Descriptor passing is mandatory, not an
+//! optimisation: Git wires `send-pack`'s pack output straight to the transport
+//! descriptor and reads `index-pack`'s stdout while it runs, so a
+//! capture-and-return channel cannot carry a pack.
+//!
+//! The reply socket is per-request because Git runs helpers concurrently:
+//! `clone` keeps `remote-https` alive while `index-pack` runs. A response on
+//! the shared channel would be readable by whichever client asked first.
 //!
 //! The inherited socket is used directly. A socket inode has no filesystem
 //! path, so reopening it through `/proc/self/fd/N` returns `ENXIO` at every
@@ -28,10 +33,13 @@ mod client_protocol;
 mod raw_fd_io;
 
 use std::io::{self, IoSlice, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::process::ExitCode;
 
-use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags};
+use nix::sys::socket::{
+    sendmsg, socketpair, AddressFamily, ControlMessage, MsgFlags, SockFlag, SockType,
+};
 
 use client_protocol::{field, pct, read_line, MAX_TEXT};
 use raw_fd_io::RawFdIo;
@@ -98,24 +106,16 @@ fn fd_from_env(key: &str) -> Result<i32, String> {
         .map_err(|_| format!("{key} is not a descriptor number"))
 }
 
-/// Send the header with the three descriptors attached. `SCM_RIGHTS` rides on
-/// the first byte of the message, so a short write sends the remainder without
-/// a second control message.
-fn send_request(fd: i32, head: &[u8], fds: [i32; 3]) -> Result<(), String> {
-    let mut sent = 0usize;
-    while sent < head.len() {
-        let iov = [IoSlice::new(&head[sent..])];
-        let cmsgs: &[ControlMessage<'_>] = if sent == 0 {
-            &[ControlMessage::ScmRights(&fds)]
-        } else {
-            &[]
-        };
-        let n = sendmsg::<()>(fd, &iov, cmsgs, MsgFlags::empty(), None)
-            .map_err(|e| format!("request send: {e}"))?;
-        if n == 0 {
-            return Err("request send made no progress".into());
-        }
-        sent += n;
+/// Send the whole request as one SeqPacket message with four descriptors
+/// attached: stdin, stdout, stderr, and the private reply socket. SeqPacket
+/// delivery is all-or-nothing, so there is no partial-write loop.
+fn send_request(fd: i32, head: &[u8], fds: [i32; 4]) -> Result<(), String> {
+    let iov = [IoSlice::new(head)];
+    let cmsgs = [ControlMessage::ScmRights(&fds)];
+    let n = sendmsg::<()>(fd, &iov, &cmsgs, MsgFlags::empty(), None)
+        .map_err(|e| format!("request send: {e}"))?;
+    if n != head.len() {
+        return Err(format!("request send truncated: {n} of {}", head.len()));
     }
     Ok(())
 }
@@ -129,7 +129,7 @@ fn run() -> Result<u8, String> {
         return Err("too many arguments".into());
     }
     let exec_fd = fd_from_env(EXEC_FD_ENV)?;
-    let mut sock = RawFdIo::socket(exec_fd)?;
+    let sock = RawFdIo::socket(exec_fd)?;
 
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let cwd_text = cwd
@@ -158,23 +158,40 @@ fn run() -> Result<u8, String> {
             pct(v.as_bytes())
         ));
     }
-    head.push_str("FDS 3\n");
-    send_request(sock.as_raw_fd(), head.as_bytes(), [0, 1, 2])?;
+    head.push_str("FDS 4\n");
 
-    if read_line(&mut sock)? != MAGIC {
+    // A private reply socket per request. Git runs helpers concurrently, so a
+    // response on the shared channel could be read by a different client.
+    let (reply_local, reply_remote) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::empty(),
+    )
+    .map_err(|e| format!("reply socketpair: {e}"))?;
+    send_request(
+        sock.as_raw_fd(),
+        head.as_bytes(),
+        [0, 1, 2, reply_remote.as_raw_fd()],
+    )?;
+    drop(reply_remote);
+    let mut reply = RawFdIo::socket(reply_local.as_raw_fd())?;
+
+    if read_line(&mut reply)? != MAGIC {
         return Err("response version mismatch".into());
     }
-    let code: u8 = field(&read_line(&mut sock)?, "EXIT ")?
+    let code: u8 = field(&read_line(&mut reply)?, "EXIT ")?
         .parse()
         .map_err(|_| "EXIT is not a byte".to_string())?;
-    let err_len: usize = field(&read_line(&mut sock)?, "ERRLEN ")?
+    let err_len: usize = field(&read_line(&mut reply)?, "ERRLEN ")?
         .parse()
         .map_err(|_| "ERRLEN is not a number".to_string())?;
     if err_len > MAX_ERR {
         return Err("error payload exceeds the protocol limit".into());
     }
     let mut err = vec![0u8; err_len];
-    sock.read_exact(&mut err)
+    reply
+        .read_exact(&mut err)
         .map_err(|e| format!("error body read: {e}"))?;
     io::stderr()
         .write_all(&err)

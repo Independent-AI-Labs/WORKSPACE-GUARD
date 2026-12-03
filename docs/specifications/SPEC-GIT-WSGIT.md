@@ -127,12 +127,12 @@ sufficient; the override must be applied after the allowlist filter.
 
 | Path | Mode |
 |------|------|
-| `.git` (directory itself) | `0o1775` plus ACL, see 4.3 |
-| `.git/config` | `0o644` |
-| `.git/config.worktree` | `0o644` |
-| `.git/hooks/` and everything under it | dirs `0o755`, hooks `0o755` |
-| `.git/info/` and everything under it | dirs `0o755`, files `0o644` |
-| `.git/commondir`, `.git/gitdir` | `0o644` |
+| `.git` (directory itself) | `0o775` plus ACL, see 4.3 |
+| `.git/config` | `0o644`, sealed immutable |
+| `.git/config.worktree` | `0o644`, sealed immutable |
+| `.git/hooks/` and everything under it | dirs `0o755`, hooks `0o755`; the directory and each hook sealed immutable |
+| `.git/info/` and everything under it | dirs `0o755`, files `0o644`; the directory sealed immutable |
+| `.git/commondir`, `.git/gitdir` | `0o644`, sealed immutable |
 | `.gitmodules` | `0o644` |
 | worktree policy globs (`*_exceptions.yaml`, etc.) | `0o644` |
 
@@ -179,8 +179,7 @@ paths do not. See 4.8 for the kernel rule that forces this.
 
 ### 4.3 The `.git` directory
 
-`.git` stays **root-owned** with the sticky bit set, mode `0o1775`, and a POSIX
-access ACL:
+`.git` stays **root-owned**, mode `0o775`, with a POSIX access ACL:
 
 ```
 user::rwx
@@ -191,15 +190,23 @@ other::r-x
 ```
 
 Consequences:
-- `wsgit` can create and rename its own entries.
-- The sticky bit prevents `wsgit` from unlinking or renaming root-owned policy
-  files.
-- `wsgit` is not the owner, so it cannot `chmod` the directory and cannot
-  remove the sticky bit.
-- `chmod(0o1775)` preserves the ACL mask, because the group bits equal the mask.
+- `wsgit` can create, rename and remove entries, including the root-owned
+  mutable state Git renames on every commit.
+- There is **no sticky bit**. `check_sticky` exempts only caller-owns-directory,
+  caller-owns-victim and `CAP_FOWNER`; it has no directory-owner-equals-victim-owner
+  exemption, so a sticky `.git` refused `wsgit`'s rename of the root-owned index
+  and every confined commit failed. See 4.8.
+- Root-owned policy paths are sealed immutable by the installer instead. The
+  seal blocks unlink and rename per inode, so it protects `config`, `hooks` and
+  `info` without restricting the mutable state beside them.
+- `wsgit` is not the owner, so it cannot `chmod` the directory.
+- `chmod(0o775)` preserves the ACL mask, because the group bits equal the mask.
 
 The guard ensures this ACL on every lock pass. It reads
-`system.posix_acl_access`, compares, and writes only when different.
+`system.posix_acl_access`, compares, and writes only when different. It reads
+the immutable flag on policy paths and reports an unsealed one as drift; it
+never sets the flag, because `CAP_LINUX_IMMUTABLE` would also let it clear the
+audit sink's append-only flag (REQ-GGUARD-222/234).
 
 ### 4.4 Worktree
 
@@ -278,7 +285,7 @@ the syscall is no-follow. Three concrete rules:
    entries use no-follow syscalls. A symlink entry is skipped and never resolved.
 2. **`.git` may be a file.** In a submodule or a linked worktree, `.git` is a
    regular gitfile rather than a directory. It shall be locked as a root-owned `0o644`
-   policy file. The directory mode `0o1775` shall never be applied to a regular
+   policy file. The directory mode `0o775` shall never be applied to a regular
    file. The real gitdir is resolved from the gitfile and the split applied there.
 3. **Refuse before write.** A symlink at `.git` itself is refused with exit 3.
    The guard shall not write an ACL through it, even if the ownership step
@@ -316,9 +323,9 @@ no protection: there is no policy tree there to defend.
 The policy lock (root ownership of policy files, worktree globs) keeps the same
 scope rule.
 
-### 4.8 Why mutable state is root-owned: the sticky-directory `O_CREAT` rule
+### 4.8 The two sticky-directory rules, and why `.git` carries neither
 
-`.git` is sticky (4.3) **and** group-writable, because the group permission bits
+`.git` was sticky **and** group-writable, because the group permission bits
 are the ACL mask and 4.3 requires `mask::rwx`. Those two properties together
 activate a kernel hardening rule.
 
@@ -358,16 +365,55 @@ neither the file owner nor the directory owner. Agent commits worked because rea
 Git runs as `wsgit`, which owns the file. `index.lock` worked because a newly
 created file is owned by its creator.
 
-Resolution: mutable state is root-owned with a named `wsgit` ACL grant (4.2).
-`inode->i_uid == dir->i_uid` exempts the check for **every** caller, and `wsgit`
-keeps write access through the ACL. REQ-GGUARD-224 records the requirement.
+Resolution (2026-12-02): mutable state is root-owned with a named `wsgit` ACL
+grant (4.2). `inode->i_uid == dir->i_uid` exempts the `O_CREAT` check for
+**every** caller, and `wsgit` keeps write access through the ACL.
+REQ-GGUARD-224 records the requirement.
+
+#### The second rule: `check_sticky` refuses the confined rename
+
+Root-owned mutable state in a sticky directory fixes `O_CREAT` and breaks
+`rename`. Git writes the index by creating `index.lock` and renaming it over
+`index`. `check_sticky` returns `EPERM` unless one of these holds:
+
+- the caller's fsuid equals the **directory** owner;
+- the caller's fsuid equals the **victim** owner;
+- the caller holds `CAP_FOWNER` with respect to the directory.
+
+There is **no** `inode->i_uid == dir->i_uid` exemption, unlike
+`may_create_in_sticky`. `wsgit` owns neither the root-owned directory nor the
+root-owned index and holds no capability, so every confined commit failed:
+
+```
+fatal: unable to write new index file
+```
+
+Measured live (2026-12-03, regression 26): a foreign uid with an ACL grant on a
+`1775 root:root` directory renames a root-owned entry with `Operation not
+permitted`; the same rename succeeds once the directory is `0775`.
+
+The two rules cannot both be satisfied while `.git` is sticky. Root-owned
+mutable state is required by the first; the second then refuses the confined
+rename of it. Making the victims `wsgit`-owned reintroduces the first failure
+for root, making `.git` `wsgit`-owned breaks root's rename (root's Git child is
+loaned only `cap_dac_override`), and loaning `cap_fowner` would defeat the
+policy protection the sticky bit provided.
+
+Resolution (2026-12-03, REQ-GGUARD-234): `.git` carries no sticky bit. Policy
+paths are sealed immutable by the installer, which blocks unlink and rename per
+inode. The guard reads the flag and reports an unsealed policy path as drift; it
+never sets it, because `CAP_LINUX_IMMUTABLE` would also let it clear the audit
+sink's append-only flag (REQ-GGUARD-222). Hook installation lifts the hooks
+directory seal for its write and restores it on every exit path.
 
 Rejected alternatives, each weakening an existing control:
 
 | Alternative | Why rejected |
 |-------------|--------------|
 | Lower `fs.protected_regular` | Weakens system-wide hardening for every sticky directory. |
-| Remove the sticky bit | Lets `wsgit` unlink root-owned policy files (4.3). |
+| Keep sticky and seal nothing | Lets `wsgit` rename `.git/hooks`, disabling every hook. |
+| Give the guard `CAP_LINUX_IMMUTABLE` | It could clear the audit sink's `+a` and truncate the evidence. |
+| Loan `cap_fowner` to the Git child | Defeats sticky protection for policy paths too. |
 | Drop the group-write bit | Impossible while the ACL mask is `rwx`; the group bits *are* the mask. |
 | Drop root's Git to `wsgit` for mutable-only subcommands | Removes the root-run maintenance path that writes root-owned policy files directly. |
 
@@ -539,10 +585,11 @@ could not complete.
 The exec path now holds a **capless multicall frontend**
 (`src/exec_client/main.rs`, installed as `/usr/lib/git-core/git`) that forwards
 argv, the allowlisted environment and the client's actual stdin, stdout and
-stderr to the caller-domain guard parent over an `AF_UNIX` socketpair using
-`SCM_RIGHTS`. The parent runs the normal guard engine, including
-`normalize_multicall`, then execs real Git with the received descriptors
-installed as 0, 1 and 2.
+stderr to the caller-domain guard parent over an `AF_UNIX` **SeqPacket**
+socketpair using `SCM_RIGHTS`. Four descriptors cross: 0, 1, 2 and a **private
+reply socket** created by the client for that one request. The parent runs the
+normal guard engine, including `normalize_multicall`, then execs real Git with
+the first three installed as 0, 1 and 2, and answers on the fourth.
 
 Descriptor passing is mandatory for correctness. Upstream `send-pack.c`
 wires `pack-objects` stdout directly to the transport descriptor
@@ -567,9 +614,14 @@ outside one. The frontend adds a channel and grants no privilege.
   the SAME `run()` as a typed invocation. It therefore inherits the whole engine:
   privilege check, categories, sanitize, subcommand rules, ownership lock,
   sealed-repo check, CI contract, reconcile and the existing allow audit. The
-  parent waits for it and returns its exit code. The guard stays single-threaded,
-  which is what makes this fork safe; both channels are driven from one poll loop
-  in `hookbroker::service`.
+  parent records the pid with that client's reply socket and reaps it
+  asynchronously (`reap_pending`, `WNOHANG`) from the service loop, answering on
+  the reply socket when it exits. It shall NOT wait inline: `remote-https` lives
+  for the whole transfer, so an inline wait would stall `index-pack` forever.
+  Every exit path from the service loop drains the remaining children
+  (`drain_pending`) so no client is left waiting for a reply. The guard stays
+  single-threaded, which is what makes this fork safe; both channels are driven
+  from one poll loop in `hookbroker::service`.
 - **Channel for every caller.** The exec path is capless for everyone, so root's
   own Git subcommands need the channel too. `execbroker::prepare` creates it
   unconditionally. Each guard invocation owns its own socketpair; a brokered
@@ -586,6 +638,17 @@ outside one. The frontend adds a channel and grants no privilege.
   needs no inode permission check because inheritance already granted access.
   Pipes DO reopen through procfs, which is why the hook client adopts its ends
   that way and the exec client cannot.
+- **Concurrent clients are isolated (REQ-GGUARD-232).** One guard invocation's
+  channel serves every Git helper it spawns, and Git runs them concurrently:
+  `clone` keeps `remote-https` alive while `index-pack` runs. Two properties are
+  therefore required. The channel is `SOCK_SEQPACKET`, so one `recvmsg` yields
+  exactly one request; on a stream socket two requests interleave and a single
+  read swallows both, discarding the remainder. And each request carries its own
+  reply socket, so a response can only be read by the client that asked. A
+  response written to the shared channel is readable by whichever client reads
+  first, which produced `response version mismatch` and `fatal: index-pack
+  failed` on every `git clone`. The request parser is a cursor over the one
+  received message and never reads the socket again.
 - **Guard-owned `GIT_EXEC_PATH`.** The caller's value stays dropped; the confined
   branch of `exec_env` injects `/usr/lib/git-core` so dispatch is deterministic
   and never derived from the sealed binary's own directory.
@@ -630,6 +693,63 @@ its absence CRITICAL. Clearing the flag is caught by the auditd rules in
 Research, evidence and the rejected alternatives:
 `docs/research/RESEARCH-GIT-EXEC-PATH-2026-12.md`.
 
+### 7.4 Privileged hooks are brokered too (implemented)
+
+Git prepends its exec path to a hook's `PATH`. `GIT_EXEC_PATH` is dropped for
+every caller and injected only for the confined one, so a privileged hook
+resolved `git` to `/usr/lib/git-core/git`, the capless exec client. That client
+demands `WORKSPACE_GUARD_EXEC_FD`. A hook subprocess that closes inherited
+descriptors, which is Python's `subprocess` default, leaves it with `EBADF` and
+exit 126. Every Python `git` call in a root hook therefore failed, while the
+shell calls beside it succeeded because a shell keeps the descriptor.
+
+The hook channel is now created for a privileged caller whenever the repository
+is in scope, and the privileged child receives the guard-owned hook client
+`PATH`. A hook shebang resolves to `hookbin/bash`, the broker runs the hook in
+the caller domain with `HOOK_PATH`, and `git` there is `/usr/bin/git`, the
+guard. No descriptor is required, so the caller's subprocess semantics stop
+mattering.
+
+`GIT_EXEC_PATH` stays confined-only. Privileged helper dispatch keeps the exec
+channel, so mediation and the `exec-allow` record are unchanged. The broker
+itself is unchanged: `execute` already runs the hook as the original caller with
+`env_clear()` and `PATH=HOOK_PATH`, and carries no privilege assumption.
+
+REQ-GGUARD-233 records the requirement; regression 27 pins the two code sites.
+
+### 7.5 Structural authorization survives the broker (implemented)
+
+Three exemptions authorize a child by its parent process: the pull-generated
+rebase (REQ-GGUARD-064), the internal `stash create`/`apply` snapshot
+(REQ-GGUARD-183), and the submodule pin checkout/fetch (REQ-GGUARD-184). Each
+read `/proc/self/status` for `PPid`.
+
+That is correct for a typed invocation, where the engine runs in the guard
+process. It is wrong for a brokered exec: the engine runs in a policy child the
+guard parent forked, so `PPid` names the guard, and the sealed Git that issued
+the command is never seen. All three exemptions were therefore dead through the
+exec frontend.
+
+The subject is now explicit. `read_ppid_of(client)` reads
+`/proc/<client>/status` when a client pid is supplied and `/proc/self/status`
+otherwise. `run()` derives the client from the brokered context, whose pid came
+from `SO_PEERCRED` on the inherited socketpair: unforgeable, and provably a
+descendant of this invocation. The client was exec'd by the sealed real Git
+through the exec-path frontend, so its parent is that Git. An unreadable pid
+denies; it never falls back to self.
+
+The same probe carries a fourth exemption (REQ-GGUARD-236). `stash` is
+sudo-gated, so root may run it, but the builtin forks `update-index`,
+`commit-tree` and `update-ref`, which the unconditional block list denied even
+to root: `sudo git stash` was impossible on this host. Index and object
+plumbing forked by a sealed Git running `stash`, `merge`, `rebase`, `am` or
+`pull` is now authorized. The block list itself is unchanged: a caller typing
+the same verb has a shell parent and is still denied. `reset`, `clean`, `gc` and
+`prune` are excluded from the exemption.
+
+REQ-GGUARD-236/237 record the requirements; regression 30 pins the code sites
+and the deploy probe runs a real privileged stash round-trip.
+
 ## 8. Migration
 
 Provisioning performs, per repository inside the recorded workspace root:
@@ -642,9 +762,10 @@ Provisioning performs, per repository inside the recorded workspace root:
 5. Apply the worktree access ACLs recursively, preserving each entry's own
    permission bits, with an explicit mask. Default ACLs only on the worktree
    root and the git dir (4.4).
-6. Re-own `.git`: policy paths to root, mutable paths to `wsgit`, `.git` itself
-   root-owned sticky with the ACL. A `.git` **file** is locked `0o644` root-owned
-   and its real gitdir resolved (4.6).
+ 6. Re-own `.git`: policy paths to root and sealed immutable, mutable paths to
+    root with a named `wsgit` grant, `.git` itself root-owned `0o775` with the
+    ACL and no sticky bit. A `.git` **file** is locked `0o644` root-owned
+    and its real gitdir resolved (4.6).
 7. Record the delivery mode so rollback is possible.
 
 Migration is idempotent. Every step is a no-op when the invariant already
@@ -664,7 +785,8 @@ fatal (exit 74), as today. Additional checks:
   with a `wsgit` execute-only ACL.
 - `git-ssh-wrapper` has no file capability.
 - The guard has all six required capabilities and the 3.2 execute ACL.
-- `.git` is root-owned, sticky, and carries the `wsgit` ACL entry.
+- `.git` is root-owned `0o775`, carries the `wsgit` ACL entry, and has no sticky
+  bit; its policy paths are sealed immutable.
 - The worktree root carries the `wsgit` access and default ACL entries.
 - No private key is readable by `wsgit`.
 - The persistent trust store exists and is `wsgit`-owned `0o700`.
@@ -727,7 +849,7 @@ of 2026-11-28; each control requires a guest probe before adoption.
 |----|---------|---------|---------|
 | S1 | `chown` follows a symlink in a git-dir entry → arbitrary target owned by `wsgit` | no-follow `lchown`, or skip symlinks | 4.6 |
 | S2 | `setxattr` follows a `.git` symlink → arbitrary ACL grant | `lsetxattr`/`lgetxattr` + refuse before write | 4.5, 4.6 |
-| S3 | `.git` gitfile gets directory mode `0o1775` | branch on file type; lock gitfile `0o644`; resolve real gitdir | 4.6 |
+| S3 | `.git` gitfile gets directory mode `0o775` | branch on file type; lock gitfile `0o644`; resolve real gitdir | 4.6 |
 | S4 | Grant applied before the scope check → caller-chosen path ACL'd | scope selects the identity: out of scope runs capless as the caller, no grant | 4.7 |
 
 ### 13.2 Confinement and cross-user
@@ -837,7 +959,11 @@ attack surface register:
 | G27 | a sink failure aborts the exec with `GuardUnavailable` | IMPLEMENTED: allow path returns exit 3 |
 | G28 | sink files and directory carry `FS_APPEND_FL`; truncate and unlink fail even as root | IMPLEMENTED: installer seals both; root-side proof pending deploy |
 | G29 | a sink file missing the append-only flag is CRITICAL drift and fails closed at open | IMPLEMENTED: `audit_sink` fails closed; `guard-drift` reports the directory and every `git-*.log` |
-| G30 | mutable git-dir state is root-owned with a named `wsgit` grant, and root can `O_CREAT` an existing mutable file in the sticky `.git` (4.8, REQ-GGUARD-224) | IMPLEMENTED: `gitown` owns and ACLs every mutable subtree; `check` verifies owner, mode and grant. Root-side `O_CREAT` proof pending deploy |
+| G30 | mutable git-dir state is root-owned with a named `wsgit` grant, `.git` carries no sticky bit, and policy paths are sealed immutable (4.8, REQ-GGUARD-224/234) | IMPLEMENTED: `gitown` owns and ACLs every mutable subtree; `check` verifies owner, mode, grant and the policy seal. Regression 26 proves the kernel rename rule live; regression 28 proves the installer seal |
+| G31 | a privileged invocation brokers its hooks, so a hook's `git` is the guard and a hook subprocess that closes inherited descriptors still works (7.4, REQ-GGUARD-233) | IMPLEMENTED: `exec.rs` creates the hook channel for a privileged in-scope caller; `exec_env` injects the hook client PATH for it. Regression 27 pins both |
+| G32 | post-install verification runs a real commit for root and for the login user (REQ-GGUARD-235) | IMPLEMENTED: `guard_verify_commit_paths` builds a throwaway in-scope repo with a shell-plus-Python hook and commits as both identities. Regression 29 pins it |
+| G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged. The deploy probe runs a real privileged stash push/pop |
+| G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | IMPLEMENTED: `read_ppid_of(client)` reads `/proc/<client>/status`; `run()` passes the SO_PEERCRED client pid. Repairs the 064/183/184 exemptions through the frontend |
 
 Evidence: `make test-vm-guard`, disposable QEMU guest, 12 vCPU / 12g, exit 0,
 `1 passed in 200.39s`, "Tier 3 complete" and "QEMU guest E2E complete". Probe

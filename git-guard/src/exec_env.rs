@@ -67,6 +67,7 @@ pub(crate) fn broker_err(reason: &str) -> Vec<u8> {
 pub(crate) fn build_envp(
     privileged: bool,
     wsgit_drop: bool,
+    hook_brokered: bool,
     ssh_forward: bool,
     display: bool,
 ) -> Vec<CString> {
@@ -74,6 +75,7 @@ pub(crate) fn build_envp(
         std::env::vars_os(),
         privileged,
         wsgit_drop,
+        hook_brokered,
         ssh_forward,
         display,
     )
@@ -85,6 +87,7 @@ fn envp_from<I>(
     caller: I,
     privileged: bool,
     wsgit_drop: bool,
+    hook_brokered: bool,
     ssh_forward: bool,
     display: bool,
 ) -> Vec<CString>
@@ -128,21 +131,29 @@ where
     // any) was dropped above, so nested guard calls are distinguishable.
     env_map.insert(OsString::from(crate::SESSION_ENV), OsString::from("1"));
 
+    // Guard-owned PATH, not the caller's. The confined identity has an empty
+    // capability bounding set, so the kernel refuses execve of the guarded
+    // shell (capabilities(7), capability-dumb safety check). Hook shebangs
+    // say `#!/usr/bin/env bash`; putting the capless hook client first makes
+    // that resolve to the broker client, which forwards to the caller-domain
+    // parent. The client is not a shell and executes nothing itself. A
+    // privileged caller can exec the guarded shell, but Git prepends its
+    // built-in exec path to a hook's PATH, where `git` is the capless exec
+    // client demanding an inherited descriptor that a hook subprocess closes.
+    // Brokering its hooks gives them the caller-domain HOOK_PATH, where `git`
+    // resolves to the guard (REQ-GGUARD-233).
+    #[cfg(feature = "capability-mode")]
+    if wsgit_drop || hook_brokered {
+        env_map.insert(
+            OsString::from("PATH"),
+            OsString::from(crate::hookbroker::HOOK_CLIENT_PATH),
+        );
+    }
     #[cfg(feature = "capability-mode")]
     if !privileged && wsgit_drop {
         env_map.insert(
             OsString::from("HOME"),
             OsString::from(crate::wsgit::WSGIT_STATE_DIR),
-        );
-        // Guard-owned PATH, not the caller's. The confined identity has an empty
-        // capability bounding set, so the kernel refuses execve of the guarded
-        // shell (capabilities(7), capability-dumb safety check). Hook shebangs
-        // say `#!/usr/bin/env bash`; putting the capless hook client first makes
-        // that resolve to the broker client, which forwards to the caller-domain
-        // parent. The client is not a shell and executes nothing itself.
-        env_map.insert(
-            OsString::from("PATH"),
-            OsString::from(crate::hookbroker::HOOK_CLIENT_PATH),
         );
         // Guard-owned exec path. The caller's GIT_EXEC_PATH is dropped above
         // because it selects a program directory; this value is the guard's own,
@@ -154,7 +165,7 @@ where
         );
     }
     #[cfg(not(feature = "capability-mode"))]
-    let _ = wsgit_drop;
+    let _ = (wsgit_drop, hook_brokered);
 
     env_map
         .into_iter()
@@ -192,7 +203,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        let got = names(&envp_from(caller, false, false, true, true));
+        let got = names(&envp_from(caller, false, false, false, true, true));
         for bad in [
             "LD_PRELOAD",
             "LD_LIBRARY_PATH",
@@ -216,12 +227,14 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
         };
         // fetch/push/ls-remote talk to a remote and need the agent.
-        assert!(names(&envp_from(caller(), false, true, true, true))
+        assert!(names(&envp_from(caller(), false, true, false, true, true))
             .contains(&"SSH_AUTH_SOCK".to_string()));
         // Every other subcommand gets no socket, so a hook or pager payload
         // cannot reuse the agent for lateral movement (S7).
-        assert!(!names(&envp_from(caller(), false, true, false, true))
-            .contains(&"SSH_AUTH_SOCK".to_string()));
+        assert!(
+            !names(&envp_from(caller(), false, true, false, false, true))
+                .contains(&"SSH_AUTH_SOCK".to_string())
+        );
     }
 
     #[test]
@@ -233,11 +246,13 @@ mod tests {
         };
         for var in ["DISPLAY", "WAYLAND_DISPLAY"] {
             assert!(
-                !names(&envp_from(caller(), false, true, false, false)).contains(&var.to_string()),
+                !names(&envp_from(caller(), false, true, false, false, false))
+                    .contains(&var.to_string()),
                 "{var} reached a non-interactive subcommand"
             );
             assert!(
-                names(&envp_from(caller(), false, true, false, true)).contains(&var.to_string()),
+                names(&envp_from(caller(), false, true, false, false, true))
+                    .contains(&var.to_string()),
                 "{var} was stripped from a GUI subcommand"
             );
         }
@@ -267,13 +282,23 @@ mod tests {
         let want = crate::hookbroker::HOOK_CLIENT_PATH;
         // Confined drop: the guard-owned PATH replaces the caller's, so hook
         // shebangs resolve to the capless broker client.
-        let got = envp_from(caller(), false, true, false, false);
+        let got = envp_from(caller(), false, true, false, false, false);
         assert_eq!(value(&got, "PATH").as_deref(), Some(want));
-        // A privileged root operator is not confined and gets no hook PATH.
-        let root = envp_from(caller(), true, false, false, false);
-        assert_ne!(value(&root, "PATH").as_deref(), Some(want));
+        // A privileged operator whose hooks are brokered gets the same PATH, so
+        // a hook's `git` is the guard rather than the capless exec client.
+        let root = envp_from(caller(), true, false, true, false, false);
+        assert_eq!(value(&root, "PATH").as_deref(), Some(want));
+        // The exec path stays confined-only: root keeps Git's built-in dispatch.
+        assert!(value(&root, "GIT_EXEC_PATH").is_none());
+        assert_eq!(
+            value(&got, "GIT_EXEC_PATH").as_deref(),
+            Some(crate::execbroker::GIT_CORE_PATH)
+        );
+        // An unbrokered privileged invocation gets no injected PATH at all.
+        let plain_root = envp_from(caller(), true, false, false, false, false);
+        assert!(value(&plain_root, "PATH").is_none());
         // Without the confined drop there is no injected PATH at all.
-        let plain = envp_from(caller(), false, false, false, false);
+        let plain = envp_from(caller(), false, false, false, false, false);
         assert!(value(&plain, "PATH").is_none());
     }
 

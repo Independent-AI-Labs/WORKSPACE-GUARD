@@ -24,21 +24,18 @@
 //! alternate path: with no channel the client exits nonzero and Git aborts.
 
 use std::ffi::CString;
-use std::io::IoSliceMut;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-use nix::sys::socket::{
-    getsockopt, recvmsg, socketpair, sockopt, AddressFamily, ControlMessageOwned, MsgFlags,
-    SockFlag, SockType,
-};
-use nix::sys::wait::{waitpid, WaitStatus};
-use nix::unistd::{chdir, dup2, read, write, Pid};
+use nix::sys::socket::{socketpair, AddressFamily, SockFlag, SockType};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::{chdir, dup2, write, Pid};
 
-use crate::linux_ffi::adopt_fd;
+mod request;
+
+use request::{recv_request, Request};
 
 /// The Git exec path. Every `git-*` helper here is a symlink to `git`, which the
 /// installer fills with the capless client rather than the guarded binary.
@@ -85,13 +82,22 @@ pub struct ExecChannel {
     client: OwnedFd,
     client_fd_num: i32,
     served: usize,
+    /// Policy children still running, each with the reply socket of the client
+    /// that asked for it. Git's helpers overlap (`remote-https` lives for the
+    /// whole transfer while `index-pack` runs), so the parent must not block on
+    /// one child while another client waits.
+    pending: Vec<(Pid, OwnedFd)>,
 }
 
 impl ExecChannel {
     pub fn new() -> Result<Self, String> {
+        // SeqPacket, not Stream: Git runs helpers concurrently (`clone` keeps
+        // `remote-https` alive while `index-pack` runs). On a stream socket two
+        // requests interleave and one `recvmsg` swallows both. SeqPacket keeps
+        // every request a discrete message.
         let (server, client) = socketpair(
             AddressFamily::Unix,
-            SockType::Stream,
+            SockType::SeqPacket,
             None,
             SockFlag::empty(),
         )
@@ -110,6 +116,7 @@ impl ExecChannel {
             client,
             client_fd_num,
             served: 0,
+            pending: Vec::new(),
         })
     }
 
@@ -137,6 +144,9 @@ impl ExecChannel {
     /// must be abandoned. Called from the hook service loop's idle branch, so
     /// both channels are driven without a second thread: the guard stays
     /// single-threaded, which is what makes the policy-child fork safe.
+    ///
+    /// The policy child is NOT waited for here. Blocking would stall every
+    /// other client on the channel for the lifetime of one helper.
     pub fn serve_ready(&mut self) -> bool {
         let mut fds = [PollFd::new(self.server.as_fd(), PollFlags::POLLIN)];
         let zero = PollTimeout::try_from(0).expect("static poll timeout");
@@ -149,7 +159,7 @@ impl ExecChannel {
             let _ = refuse(&self.server, "too many exec requests");
             return false;
         }
-        let (req, fds) = match recv_request(&self.server) {
+        let (req, fds, reply) = match recv_request(&self.server) {
             Ok(v) => v,
             Err(e) => {
                 let _ = refuse(&self.server, &e);
@@ -157,178 +167,54 @@ impl ExecChannel {
             }
         };
         self.served += 1;
-        let code = run_policy_child(&req, fds);
-        respond(&self.server, code, b"").is_ok()
-    }
-}
-
-#[derive(Debug)]
-struct Request {
-    cwd: String,
-    argv: Vec<std::ffi::OsString>,
-    env: Vec<(String, String)>,
-    client: i32,
-}
-
-fn unpct(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("truncated percent escape".into());
+        match spawn_policy_child(&req, fds) {
+            Some(pid) => {
+                self.pending.push((pid, reply));
+                true
             }
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            match (hi, lo) {
-                (Some(h), Some(l)) => out.push((h * 16 + l) as u8),
-                _ => return Err("bad percent escape".into()),
-            }
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            None => respond(&reply, BROKER_FAIL, b"").is_ok(),
         }
     }
-    String::from_utf8(out).map_err(|_| "non-UTF-8 field".to_string())
-}
 
-fn field(line: &str, prefix: &str) -> Result<String, String> {
-    line.strip_prefix(prefix)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("expected {prefix:?}, got {line:?}"))
-}
-
-fn count(line: &str, prefix: &str, cap: usize) -> Result<usize, String> {
-    let n: usize = field(line, prefix)?
-        .parse()
-        .map_err(|_| format!("{prefix} is not a number"))?;
-    if n > cap {
-        return Err(format!("{prefix} exceeds {cap}"));
-    }
-    Ok(n)
-}
-
-/// Line reader over the socket, seeded with the bytes that arrived alongside
-/// the control message.
-struct SockReader<'a> {
-    fd: &'a OwnedFd,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl<'a> SockReader<'a> {
-    fn line(&mut self) -> Result<String, String> {
-        loop {
-            if let Some(idx) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
-                let end = self.pos + idx;
-                let text = std::str::from_utf8(&self.buf[self.pos..end])
-                    .map_err(|_| "non-UTF-8 header".to_string())?
-                    .to_string();
-                self.pos = end + 1;
-                if text.len() > MAX_TEXT {
-                    return Err("header line overlong".into());
+    /// Answer every policy child that has exited, without blocking. Called each
+    /// turn of the service loop so overlapping helpers are serviced together.
+    pub fn reap_pending(&mut self) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            let pid = self.pending[i].0;
+            match waitpid(Some(pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => i += 1,
+                Ok(status) => {
+                    let (_, reply) = self.pending.swap_remove(i);
+                    let _ = respond(&reply, exit_code(status), b"");
                 }
-                return Ok(text);
+                Err(_) => {
+                    let (_, reply) = self.pending.swap_remove(i);
+                    let _ = respond(&reply, BROKER_FAIL, b"");
+                }
             }
-            if self.buf.len() > MAX_TEXT * (MAX_ARGS + MAX_ENV + 8) {
-                return Err("request header block overlong".into());
-            }
-            let mut chunk = [0u8; 8192];
-            let n =
-                read(self.fd.as_raw_fd(), &mut chunk).map_err(|e| format!("request read: {e}"))?;
-            if n == 0 {
-                return Err("channel closed mid-header".into());
-            }
-            if self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            }
-            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Blocking drain used once the Git child has been reaped. No client may be
+    /// left waiting for a reply that will never be written.
+    pub fn drain_pending(&mut self) {
+        while let Some((pid, reply)) = self.pending.pop() {
+            let code = match waitpid(Some(pid), None) {
+                Ok(status) => exit_code(status),
+                Err(_) => BROKER_FAIL,
+            };
+            let _ = respond(&reply, code, b"");
         }
     }
 }
 
-/// Receive the header together with the three descriptors. `SCM_RIGHTS` rides
-/// on the first byte of the message, so one `recvmsg` carries both.
-fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3]), String> {
-    let mut buf = vec![0u8; RECV_BUF];
-    let mut cmsg = nix::cmsg_space!([std::os::fd::RawFd; 3]);
-    let mut rights: Vec<i32> = Vec::new();
-    let nbytes = {
-        let mut iov = [IoSliceMut::new(&mut buf)];
-        let msg = recvmsg::<()>(
-            server.as_raw_fd(),
-            &mut iov,
-            Some(&mut cmsg),
-            MsgFlags::empty(),
-        )
-        .map_err(|e| format!("exec request recv: {e}"))?;
-        if msg.bytes == 0 {
-            return Err("exec channel closed".into());
-        }
-        for c in msg.cmsgs().map_err(|e| format!("exec cmsg: {e}"))? {
-            match c {
-                ControlMessageOwned::ScmRights(fds) => rights.extend_from_slice(&fds),
-                _ => return Err("unexpected control message on the exec channel".into()),
-            }
-        }
-        msg.bytes
-    };
-    if rights.len() != 3 {
-        let got = rights.len();
-        for fd in &rights {
-            let _ = nix::unistd::close(*fd);
-        }
-        return Err(format!("expected 3 descriptors, got {got}"));
+fn exit_code(status: WaitStatus) -> u8 {
+    match status {
+        WaitStatus::Exited(_, code) => u8::try_from(code).unwrap_or(BROKER_FAIL),
+        WaitStatus::Signaled(_, sig, _) => 128u8.saturating_add(sig as u8),
+        _ => BROKER_FAIL,
     }
-    let fds = [
-        adopt_fd(rights[0]),
-        adopt_fd(rights[1]),
-        adopt_fd(rights[2]),
-    ];
-    let peer = getsockopt(&server, sockopt::PeerCredentials)
-        .map_err(|e| format!("exec peer credentials: {e}"))?;
-    buf.truncate(nbytes);
-    let mut reader = SockReader {
-        fd: server,
-        buf,
-        pos: 0,
-    };
-    if reader.line()? != MAGIC {
-        return Err("request version mismatch".into());
-    }
-    let cwd = unpct(&field(&reader.line()?, "CWD ")?)?;
-    let argc = count(&reader.line()?, "ARGC ", MAX_ARGS)?;
-    if argc == 0 {
-        return Err("empty argv".into());
-    }
-    let mut argv = Vec::with_capacity(argc);
-    for _ in 0..argc {
-        argv.push(std::ffi::OsString::from_vec(
-            unpct(&field(&reader.line()?, "ARG ")?)?.into_bytes(),
-        ));
-    }
-    let envc = count(&reader.line()?, "ENVC ", MAX_ENV)?;
-    let mut env = Vec::with_capacity(envc);
-    for _ in 0..envc {
-        let body = field(&reader.line()?, "ENV ")?;
-        let (k, v) = body.split_once('=').ok_or("ENV missing separator")?;
-        env.push((unpct(k)?, unpct(v)?));
-    }
-    if field(&reader.line()?, "FDS ")? != "3" {
-        return Err("FDS must be 3".into());
-    }
-    Ok((
-        Request {
-            cwd,
-            argv,
-            env,
-            client: peer.pid(),
-        },
-        fds,
-    ))
 }
 
 /// Guard-owned environment for a brokered exec: the filtered forwarded pairs
@@ -413,20 +299,17 @@ fn record_deny(reason: &str) {
     }
 }
 
-/// Fork the policy child. The guard is single-threaded, so the fork sees a
-/// consistent address space with no lock held and the child may run the full
-/// engine before execve. It installs the received descriptors as 0, 1 and 2, so
-/// real Git writes its pack straight to the transport Git opened.
-fn run_policy_child(req: &Request, fds: [OwnedFd; 3]) -> u8 {
+/// Fork the policy child and return its pid without waiting. The guard is
+/// single-threaded, so the fork sees a consistent address space with no lock
+/// held and the child may run the full engine before execve. It installs the
+/// received descriptors as 0, 1 and 2, so real Git writes its pack straight to
+/// the transport Git opened. The parent reaps it later (`reap_pending`).
+fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3]) -> Option<Pid> {
     match crate::linux_ffi::fork() {
-        Err(_) => BROKER_FAIL,
+        Err(_) => None,
         Ok(Some(pid)) => {
             drop(fds);
-            match waitpid(Pid::from_raw(pid), None) {
-                Ok(WaitStatus::Exited(_, code)) => u8::try_from(code).unwrap_or(BROKER_FAIL),
-                Ok(WaitStatus::Signaled(_, sig, _)) => 128u8.saturating_add(sig as u8),
-                _ => BROKER_FAIL,
-            }
+            Some(Pid::from_raw(pid))
         }
         Ok(None) => {
             for (target, fd) in fds.iter().enumerate() {

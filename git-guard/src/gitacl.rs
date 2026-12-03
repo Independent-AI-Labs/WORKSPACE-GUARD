@@ -94,8 +94,10 @@ pub fn grants_named_user(buf: &[u8], uid: Uid, perm: u16) -> bool {
     }
 }
 
-/// `.git` access ACL: root owns the directory, `wsgit` may create its own
-/// entries, and the sticky bit protects root-owned policy files.
+/// `.git` access ACL: root owns the directory and `wsgit` may create, rename and
+/// remove its own entries. Policy paths are sealed immutable by the installer,
+/// which protects them per entry without a sticky bit on the directory
+/// (REQ-GGUARD-234).
 pub fn git_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
     vec![
         AclEntry::new(TAG_USER_OBJ, PERM_RWX, NO_ID),
@@ -108,13 +110,11 @@ pub fn git_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
 
 /// Access ACL for a mutable git-state FILE: root owns it and `wsgit` may write.
 ///
-/// Root ownership is deliberate. `.git` is sticky and group-writable (the group
-/// bits are the ACL mask), so with `fs.protected_regular=2` the kernel's
-/// `may_create_in_sticky` refuses `O_CREAT` on an existing file whose owner
-/// differs from both the directory owner and the caller, returning EACCES
-/// regardless of mode bits or capabilities. Making the file owner equal the
-/// directory owner exempts the check for every caller; `wsgit` keeps write
-/// access through the named entry, bounded by the mask.
+/// The group bits carry the ACL mask, so the mode stays group-writable. The
+/// directory is not sticky: the kernel's `check_sticky` would refuse `wsgit`'s
+/// rename of a root-owned entry, and Git writes the index by renaming
+/// `index.lock` over it (REQ-GGUARD-234). `wsgit` reaches the content through
+/// the named entry, bounded by the mask.
 pub fn mutable_file_entries(wsgit: Uid) -> Vec<AclEntry> {
     vec![
         AclEntry::new(TAG_USER_OBJ, PERM_READ | PERM_WRITE, NO_ID),
@@ -126,7 +126,7 @@ pub fn mutable_file_entries(wsgit: Uid) -> Vec<AclEntry> {
 }
 
 /// Access ACL for a mutable git-state DIRECTORY: root owns it, `wsgit` may
-/// create and remove its own entries. Same sticky-directory reasoning as
+/// create and remove its own entries. Same reasoning as
 /// [`mutable_file_entries`].
 pub fn mutable_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
     vec![

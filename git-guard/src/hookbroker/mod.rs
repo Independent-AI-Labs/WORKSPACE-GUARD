@@ -397,10 +397,23 @@ pub fn service(
         .map(ChanReader::new);
     let mut served = 0usize;
     loop {
+        if let Some(e) = exec.as_mut() {
+            e.reap_pending();
+        }
         match waitpid(Some(child_pid), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {}
-            Ok(status) => return Some(status),
-            Err(_) => return None,
+            Ok(status) => {
+                if let Some(e) = exec.as_mut() {
+                    e.drain_pending();
+                }
+                return Some(status);
+            }
+            Err(_) => {
+                if let Some(e) = exec.as_mut() {
+                    e.drain_pending();
+                }
+                return None;
+            }
         }
         let (exec_ready, hook_ready) = {
             let mut fds = Vec::new();
@@ -419,7 +432,12 @@ pub fn service(
             match poll(&mut fds, timeout) {
                 Ok(0) => continue,
                 Ok(_) => {}
-                Err(_) => return None,
+                Err(_) => {
+                    if let Some(e) = exec.as_mut() {
+                        e.drain_pending();
+                    }
+                    return None;
+                }
             }
             let ready = |i: Option<usize>| {
                 i.is_some_and(|k| {
@@ -433,6 +451,7 @@ pub fn service(
         if exec_ready {
             if let Some(e) = exec.as_mut() {
                 if !e.serve_ready() {
+                    e.drain_pending();
                     exec = None;
                 }
             }
@@ -442,16 +461,25 @@ pub fn service(
         }
         let (Some(ch), Some(reader), Some(gd)) = (channel.as_ref(), reader.as_mut(), git_dir)
         else {
+            if let Some(e) = exec.as_mut() {
+                e.drain_pending();
+            }
             return None;
         };
         if served >= MAX_REQUESTS {
             let _ = refuse(&ch.resp_write, "too many hook requests");
+            if let Some(e) = exec.as_mut() {
+                e.drain_pending();
+            }
             return None;
         }
         let req = match parse_request(reader) {
             Ok(r) => r,
             Err(e) => {
                 let _ = refuse(&ch.resp_write, &e);
+                if let Some(e) = exec.as_mut() {
+                    e.drain_pending();
+                }
                 return None;
             }
         };
@@ -464,6 +492,9 @@ pub fn service(
             Err(e) => refuse(&ch.resp_write, &e),
         };
         if outcome.is_err() {
+            if let Some(e) = exec.as_mut() {
+                e.drain_pending();
+            }
             return None;
         }
     }

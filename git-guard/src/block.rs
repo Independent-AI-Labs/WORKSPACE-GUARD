@@ -6,6 +6,10 @@ use crate::{
     PROTECTED_BRANCH_PREFIXES, SUDO_GATED_SUBCOMMANDS,
 };
 
+#[path = "block/pathspec.rs"]
+mod pathspec;
+use pathspec::{extract_worktree_verb, looks_like_pathspec, path_exists_on_disk};
+
 /// Full policy check (categories plus subcommand rules) for test
 /// harnesses; the engine in main.rs runs the two halves separately with
 /// sanitize::decide between them (SPEC-GIT-GUARD section 4 order).
@@ -17,8 +21,8 @@ pub fn check_blocked(
     git_path: &str,
     cwd: Option<&str>,
 ) -> Result<(), GuardError> {
-    check_categories(subcommand, argv_os, cwd)?;
-    check_subcommand_rules(state, subcommand, argv_os, git_path, cwd)
+    check_categories(subcommand, argv_os, cwd, None)?;
+    check_subcommand_rules(state, subcommand, argv_os, git_path, cwd, None)
 }
 
 /// Engine step 1: category dispatch (blocked / sudo-gated / partial).
@@ -29,6 +33,7 @@ pub fn check_categories(
     subcommand: &str,
     argv_os: &[OsString],
     cwd: Option<&str>,
+    client: Option<i32>,
 ) -> Result<(), GuardError> {
     let operator_root = crate::is_config_privileged();
     if SUDO_GATED_SUBCOMMANDS.contains(&subcommand) {
@@ -38,8 +43,8 @@ pub fn check_categories(
             // REQ-GGUARD-184: Git's submodule pin checkout is `checkout -q -f <oid>`.
             // That is a force discard for every direct caller. Only the sealed
             // submodule parent plus that exact shape is exempt.
-            let pin_checkout =
-                kind == "force discard" && crate::child::submodule_pin_checkout_allowed(argv_os);
+            let pin_checkout = kind == "force discard"
+                && crate::child::submodule_pin_checkout_allowed(argv_os, client);
             if !pin_checkout {
                 return Err(GuardError::Blocked {
                     reason: format!("git {} ({})", subcommand, kind),
@@ -55,8 +60,9 @@ pub fn check_categories(
         // porcelain, so the non-root denial below still applies.
         // REQ-GGUARD-184: the same structural parent authorizes the pin checkout
         // for a non-root child. A shell parent never matches.
-        let pin_checkout = crate::child::submodule_pin_checkout_allowed(argv_os);
-        if !operator_root && !internal_stash_approved(subcommand, argv_os) && !pin_checkout {
+        let pin_checkout = crate::child::submodule_pin_checkout_allowed(argv_os, client);
+        if !operator_root && !internal_stash_approved(subcommand, argv_os, client) && !pin_checkout
+        {
             return Err(GuardError::Blocked {
                 reason: format!(
                     "sudo-gated subcommand: git {} (non-root denied)",
@@ -69,6 +75,12 @@ pub fn check_categories(
             });
         }
     } else if BLOCKED_SUBCOMMANDS.contains(&subcommand) {
+        // REQ-GGUARD-236: the index and object plumbing an approved porcelain
+        // forks is part of carrying out a command the guard already validated.
+        // A caller typing the same verb has a shell parent and stays blocked.
+        if crate::child::internal_plumbing_approved(subcommand, argv_os, client) {
+            return Ok(());
+        }
         return Err(GuardError::Blocked {
             reason: format!("destructive subcommand: git {}", subcommand),
             hint: format!(
@@ -98,6 +110,7 @@ pub fn check_subcommand_rules(
     argv_os: &[OsString],
     git_path: &str,
     cwd: Option<&str>,
+    client: Option<i32>,
 ) -> Result<(), GuardError> {
     let operator_root = crate::is_config_privileged();
     let config_privileged = operator_root;
@@ -207,7 +220,7 @@ pub fn check_subcommand_rules(
     }
 
     if subcommand == "fetch" {
-        crate::fetch::check_fetch_refspecs(argv_os)?;
+        crate::fetch::check_fetch_refspecs(argv_os, client)?;
     }
 
     if subcommand == "worktree" {
@@ -276,7 +289,7 @@ pub fn check_subcommand_rules(
     // exec-path guard deadlocks `git pull --rebase` on a diverged branch.
     if subcommand == "rebase"
         && !state.has_rebase_safe_flag
-        && !rebase_approval(rebase_has_onto(argv_os), parent_is_pull_rebase())
+        && !rebase_approval(rebase_has_onto(argv_os), parent_is_pull_rebase(client))
     {
         return Err(GuardError::Blocked {
             reason: "git rebase (destructive rewrite of history)".into(),
@@ -439,72 +452,15 @@ fn destructive_checkout_or_switch_cwd(
     None
 }
 
-/// Heuristic for checkout case (2): single pathspec without `--`.
-/// Branch names like `feature/foo` are allowed; `README.md` and `HEAD:path` are not.
-fn looks_like_pathspec(s: &str) -> bool {
-    if s == "." || s == "*" {
-        return true;
-    }
-    if s.contains(':') {
-        return true;
-    }
-    if s.starts_with('.') && s != ".." {
-        return true;
-    }
-    let last = s.rsplit('/').next().unwrap_or(s);
-    if let Some(dot) = last.find('.') {
-        if dot > 0 && dot < last.len() - 1 {
-            return true;
-        }
-    }
-    false
-}
-
-/// True when `s` names a file that exists relative to `cwd` (where git
-/// resolves pathspecs). `cwd == None` means the process working directory.
-/// symlink_metadata so dangling symlinks still count.
-fn path_exists_on_disk(s: &str, cwd: Option<&str>) -> bool {
-    match cwd {
-        Some(base) => std::path::Path::new(base)
-            .join(s)
-            .symlink_metadata()
-            .is_ok(),
-        None => std::fs::symlink_metadata(s).is_ok(),
-    }
-}
-
-/// First positional after `worktree` (the verb), skipping global git
-/// options. `git worktree` with no verb is `list`, which is read-only.
-fn extract_worktree_verb(argv_os: &[OsString]) -> String {
-    // The verb is the first non-flag token AFTER `worktree`. Scanning from the
-    // front returns the operand of a leading global flag instead: for
-    // `git -C <path> worktree add <target>` the first non-flag token is <path>,
-    // which misclassified a allowed `add` as an unknown verb.
-    let mut seen_worktree = false;
-    for arg in argv_os.iter().skip(1) {
-        let s = arg.to_string_lossy();
-        if !seen_worktree {
-            if s == "worktree" {
-                seen_worktree = true;
-            }
-            continue;
-        }
-        if !s.starts_with('-') {
-            return s.to_string();
-        }
-    }
-    String::new()
-}
-
 use crate::child::{
     internal_stash_approved, parent_is_pull_rebase, parse_stat_process_groups,
     push_is_backgrounded, rebase_approval, rebase_has_onto,
 };
 
 #[cfg(test)]
-#[path = "block_tests.rs"]
+#[path = "block/tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "block_fgpush_tests.rs"]
+#[path = "block/fgpush_tests.rs"]
 mod fgpush_tests;

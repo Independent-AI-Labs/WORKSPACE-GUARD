@@ -6,12 +6,13 @@ use nix::sys::socket::{
     sendmsg, socketpair, AddressFamily, ControlMessage, MsgFlags, SockFlag, SockType,
 };
 
-use super::{count, env_entries, unpct, ExecChannel, FORWARDED_VARS, GIT_CORE_PATH, MAX_ARGS};
+use super::request::{count, unpct};
+use super::{env_entries, ExecChannel, FORWARDED_VARS, GIT_CORE_PATH, MAX_ARGS};
 
 fn pair() -> (OwnedFd, OwnedFd) {
     socketpair(
         AddressFamily::Unix,
-        SockType::Stream,
+        SockType::SeqPacket,
         None,
         SockFlag::empty(),
     )
@@ -24,7 +25,18 @@ fn send_with_fds(fd: &OwnedFd, head: &[u8], fds: &[i32]) {
     sendmsg::<()>(fd.as_raw_fd(), &iov, &cmsgs, MsgFlags::empty(), None).expect("sendmsg");
 }
 
-const HEAD: &[u8] = b"WSGE1\nCWD %2Ftmp\nARGC 2\nARG git-commit\nARG --amend\nENVC 1\nENV GIT_PROTOCOL=version%3D2\nFDS 3\n";
+/// A private reply socket the parent answers on, plus its peer for the test.
+fn reply_pair() -> (OwnedFd, OwnedFd) {
+    socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::empty(),
+    )
+    .expect("reply socketpair")
+}
+
+const HEAD: &[u8] = b"WSGE1\nCWD %2Ftmp\nARGC 2\nARG git-commit\nARG --amend\nENVC 1\nENV GIT_PROTOCOL=version%3D2\nFDS 4\n";
 
 #[test]
 fn client_end_is_a_socket_and_cannot_be_reopened_through_procfs() {
@@ -96,10 +108,12 @@ fn env_entry_names_the_inherited_client_descriptor() {
 }
 
 #[test]
-fn recv_request_parses_argv_env_and_adopts_three_descriptors() {
+fn recv_request_parses_argv_env_and_adopts_four_descriptors() {
     let (server, client) = pair();
-    send_with_fds(&client, HEAD, &[0, 1, 2]);
-    let (req, fds) = super::recv_request(&server).expect("request");
+    let (reply_peer, reply_mine) = reply_pair();
+    send_with_fds(&client, HEAD, &[0, 1, 2, reply_mine.as_raw_fd()]);
+    drop(reply_mine);
+    let (req, fds, reply) = super::recv_request(&server).expect("request");
     assert_eq!(req.cwd, "/tmp");
     assert_eq!(
         req.argv,
@@ -118,6 +132,12 @@ fn recv_request_parses_argv_env_and_adopts_three_descriptors() {
             "received descriptor must be a fresh one"
         );
     }
+    // The reply channel is the client's private socket, not the shared one.
+    super::respond(&reply, 9, b"boom").expect("respond");
+    let mut got = [0u8; 32];
+    let n = nix::unistd::read(reply_peer.as_raw_fd(), &mut got).expect("reply read");
+    let text = String::from_utf8_lossy(&got[..n]).into_owned();
+    assert!(text.starts_with("WSGE1\nEXIT 9\nERRLEN 4\nboom"), "{text}");
 }
 
 #[test]
@@ -125,14 +145,17 @@ fn recv_request_refuses_a_wrong_descriptor_count() {
     let (server, client) = pair();
     send_with_fds(&client, HEAD, &[0, 1]);
     let err = super::recv_request(&server).expect_err("must refuse");
-    assert!(err.contains("expected 3 descriptors"), "{err}");
+    assert!(err.contains("expected 4 descriptors"), "{err}");
 }
 
 #[test]
 fn recv_request_refuses_a_version_mismatch() {
     let (server, client) = pair();
-    let bad = b"WSGX9\nCWD %2Ftmp\nARGC 1\nARG git\nENVC 0\nFDS 3\n";
-    send_with_fds(&client, bad, &[0, 1, 2]);
+    let (reply_peer, reply_mine) = reply_pair();
+    let bad = b"WSGX9\nCWD %2Ftmp\nARGC 1\nARG git\nENVC 0\nFDS 4\n";
+    send_with_fds(&client, bad, &[0, 1, 2, reply_mine.as_raw_fd()]);
+    drop(reply_mine);
+    drop(reply_peer);
     let err = super::recv_request(&server).expect_err("must refuse");
     assert!(err.contains("version mismatch"), "{err}");
 }
@@ -140,10 +163,69 @@ fn recv_request_refuses_a_version_mismatch() {
 #[test]
 fn recv_request_refuses_an_empty_argv() {
     let (server, client) = pair();
-    let bad = b"WSGE1\nCWD %2Ftmp\nARGC 0\nENVC 0\nFDS 3\n";
-    send_with_fds(&client, bad, &[0, 1, 2]);
+    let (reply_peer, reply_mine) = reply_pair();
+    let bad = b"WSGE1\nCWD %2Ftmp\nARGC 0\nENVC 0\nFDS 4\n";
+    send_with_fds(&client, bad, &[0, 1, 2, reply_mine.as_raw_fd()]);
+    drop(reply_mine);
+    drop(reply_peer);
     let err = super::recv_request(&server).expect_err("must refuse");
     assert!(err.contains("empty argv"), "{err}");
+}
+
+#[test]
+fn two_concurrent_requests_keep_their_own_replies() {
+    // Git runs helpers concurrently: clone keeps remote-https alive while
+    // index-pack runs. Two requests arrive on one channel; each reply must go
+    // only to the client that asked.
+    let (server, client) = pair();
+    let (peer_a, mine_a) = reply_pair();
+    let (peer_b, mine_b) = reply_pair();
+    send_with_fds(&client, HEAD, &[0, 1, 2, mine_a.as_raw_fd()]);
+    send_with_fds(&client, HEAD, &[0, 1, 2, mine_b.as_raw_fd()]);
+    drop(mine_a);
+    drop(mine_b);
+
+    let (_req_a, fds_a, reply_a) = super::recv_request(&server).expect("request a");
+    let (_req_b, fds_b, reply_b) = super::recv_request(&server).expect("request b");
+    drop(fds_a);
+    drop(fds_b);
+    super::respond(&reply_a, 1, b"").expect("respond a");
+    super::respond(&reply_b, 2, b"").expect("respond b");
+    drop(reply_a);
+    drop(reply_b);
+
+    let mut buf_a = [0u8; 32];
+    let na = nix::unistd::read(peer_a.as_raw_fd(), &mut buf_a).expect("read a");
+    let mut buf_b = [0u8; 32];
+    let nb = nix::unistd::read(peer_b.as_raw_fd(), &mut buf_b).expect("read b");
+    assert!(
+        String::from_utf8_lossy(&buf_a[..na]).contains("EXIT 1"),
+        "client a must see its own exit code"
+    );
+    assert!(
+        String::from_utf8_lossy(&buf_b[..nb]).contains("EXIT 2"),
+        "client b must see its own exit code"
+    );
+}
+
+#[test]
+fn seqpacket_keeps_two_requests_separate() {
+    let (server, client) = pair();
+    let (peer_a, mine_a) = reply_pair();
+    let (peer_b, mine_b) = reply_pair();
+    send_with_fds(&client, HEAD, &[0, 1, 2, mine_a.as_raw_fd()]);
+    send_with_fds(&client, HEAD, &[0, 1, 2, mine_b.as_raw_fd()]);
+    drop(mine_a);
+    drop(mine_b);
+    drop(peer_a);
+    drop(peer_b);
+    // One recvmsg must yield exactly one request, never both concatenated.
+    let (_req, fds, reply) = super::recv_request(&server).expect("first");
+    drop(fds);
+    drop(reply);
+    let (_req2, fds2, reply2) = super::recv_request(&server).expect("second");
+    drop(fds2);
+    drop(reply2);
 }
 
 #[test]
@@ -224,4 +306,80 @@ fn env_entries_without_a_resolved_git_dir_injects_none() {
 #[test]
 fn exec_path_is_the_git_core_directory() {
     assert_eq!(GIT_CORE_PATH, "/usr/lib/git-core");
+}
+
+/// Read one reply off a peer socket and return its text.
+fn read_reply(peer: &OwnedFd) -> String {
+    let mut buf = [0u8; 64];
+    let n = nix::unistd::read(peer.as_raw_fd(), &mut buf).expect("reply read");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+#[test]
+fn reap_pending_answers_an_exited_child_without_blocking() {
+    let mut ch = ExecChannel::new().expect("channel");
+    let (peer, mine) = reply_pair();
+    // The parent records the child; it never waits for it inline.
+    let pid = match crate::linux_ffi::fork() {
+        Ok(Some(p)) => nix::unistd::Pid::from_raw(p),
+        Ok(None) => crate::linux_ffi::exit_now(5),
+        Err(_) => panic!("fork failed"),
+    };
+    ch.pending.push((pid, mine));
+    // Give the child time to exit, then reap without blocking.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    ch.reap_pending();
+    assert!(ch.pending.is_empty(), "an exited child must be reaped");
+    let text = read_reply(&peer);
+    assert!(text.contains("EXIT 5"), "{text}");
+}
+
+#[test]
+fn reap_pending_keeps_a_running_child_pending() {
+    // remote-https lives for the whole transfer. Reaping must not block on it,
+    // or index-pack's request would never be served.
+    let mut ch = ExecChannel::new().expect("channel");
+    let (peer, mine) = reply_pair();
+    let (gate_read, gate_write) = nix::unistd::pipe2(nix::fcntl::OFlag::empty()).expect("pipe");
+    let pid = match crate::linux_ffi::fork() {
+        Ok(Some(p)) => nix::unistd::Pid::from_raw(p),
+        Ok(None) => {
+            drop(gate_write);
+            let mut b = [0u8; 1];
+            let _ = nix::unistd::read(gate_read.as_raw_fd(), &mut b);
+            crate::linux_ffi::exit_now(6);
+        }
+        Err(_) => panic!("fork failed"),
+    };
+    drop(gate_read);
+    ch.pending.push((pid, mine));
+    ch.reap_pending();
+    assert_eq!(ch.pending.len(), 1, "a live child must stay pending");
+    drop(gate_write);
+    ch.drain_pending();
+    assert!(ch.pending.is_empty());
+    let text = read_reply(&peer);
+    assert!(text.contains("EXIT 6"), "{text}");
+}
+
+#[test]
+fn two_overlapping_children_are_both_answered() {
+    let mut ch = ExecChannel::new().expect("channel");
+    let (peer_a, mine_a) = reply_pair();
+    let (peer_b, mine_b) = reply_pair();
+    let mut pids = Vec::new();
+    for code in [7i32, 9i32] {
+        match crate::linux_ffi::fork() {
+            Ok(Some(p)) => pids.push(nix::unistd::Pid::from_raw(p)),
+            Ok(None) => crate::linux_ffi::exit_now(code),
+            Err(_) => panic!("fork failed"),
+        }
+    }
+    ch.pending.push((pids[0], mine_a));
+    ch.pending.push((pids[1], mine_b));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    ch.reap_pending();
+    assert!(ch.pending.is_empty());
+    assert!(read_reply(&peer_a).contains("EXIT 7"));
+    assert!(read_reply(&peer_b).contains("EXIT 9"));
 }

@@ -136,22 +136,44 @@ pub fn execve_real_git(
     // Real Git runs there as the calling uid with an empty capability set and
     // no ACL grant, so the guard never writes access to a caller-chosen path.
     #[cfg(feature = "capability-mode")]
-    let wsgit_target = if privileged || crate::wsgit::is_wsgit_caller() {
-        None
-    } else {
+    let in_scope = {
         let scope_root = crate::exec_scope::init_clone_target(argv_os, state)
             .or_else(|| git_dir.and_then(|g| g.parent()).map(|p| p.to_path_buf()));
-        let in_scope = scope_root
+        scope_root
             .map(|p| crate::gitdir::lock_in_scope(&p))
-            .unwrap_or(false);
-        if in_scope {
-            Some(crate::wsgit::require_wsgit_ids()?)
-        } else {
-            None
-        }
+            .unwrap_or(false)
+    };
+    #[cfg(feature = "capability-mode")]
+    let wsgit_target = if privileged || crate::wsgit::is_wsgit_caller() || !in_scope {
+        None
+    } else {
+        Some(crate::wsgit::require_wsgit_ids()?)
     };
     #[cfg(not(feature = "capability-mode"))]
     let wsgit_target: Option<(nix::unistd::Uid, nix::unistd::Gid)> = None;
+
+    // Hook execution channel (SPEC-GIT-WSGIT section 7). Real Git runs confined
+    // with an empty bounding set, so it can never exec the guarded shell. Git
+    // keeps its own hook dispatch; each hook forwards to this caller-domain
+    // parent over inherited pipes, and the parent runs it through the guarded
+    // shell where it is scanned and audited. A privileged operator in a
+    // policy-protected repo is brokered too: Git prepends its built-in exec path
+    // to a hook's PATH, where `git` is the capless exec client, and a hook
+    // subprocess closes the descriptor that client demands (REQ-GGUARD-233).
+    #[cfg(feature = "capability-mode")]
+    let mut hook_channel = match (wsgit_target, git_dir) {
+        (Some(_), Some(_)) => {
+            Some(crate::hookbroker::HookChannel::new().map_err(GuardError::GuardUnavailable)?)
+        }
+        (None, Some(_)) if privileged && in_scope => {
+            Some(crate::hookbroker::HookChannel::new().map_err(GuardError::GuardUnavailable)?)
+        }
+        _ => None,
+    };
+    #[cfg(feature = "capability-mode")]
+    let hook_brokered = hook_channel.is_some();
+    #[cfg(not(feature = "capability-mode"))]
+    let hook_brokered = false;
 
     // REQ-GGUARD-193 (S7): the provisioned agent socket is forwarded only for
     // the subcommands that talk to a remote. Every other subcommand gets no
@@ -162,25 +184,13 @@ pub fn execve_real_git(
     let envp = crate::exec_env::build_envp(
         privileged,
         wsgit_target.is_some(),
+        hook_brokered,
         ssh_forward,
         crate::exec_env::needs_display(sub),
     );
     #[cfg(feature = "capability-mode")]
     let mut envp = envp;
 
-    // Hook execution channel (SPEC-GIT-WSGIT section 7). Real Git runs confined
-    // with an empty bounding set, so it can never exec the guarded shell. Git
-    // keeps its own hook dispatch; each hook forwards to this caller-domain
-    // parent over inherited pipes, and the parent runs it through the guarded
-    // shell where it is scanned and audited. Only created when Git will actually
-    // run as the confined identity inside a policy-protected repo.
-    #[cfg(feature = "capability-mode")]
-    let mut hook_channel = match (wsgit_target, git_dir) {
-        (Some(_), Some(_)) => {
-            Some(crate::hookbroker::HookChannel::new().map_err(GuardError::GuardUnavailable)?)
-        }
-        _ => None,
-    };
     #[cfg(feature = "capability-mode")]
     if let Some(ch) = hook_channel.as_ref() {
         envp.extend(ch.env_entries());

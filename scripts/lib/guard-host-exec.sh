@@ -267,6 +267,107 @@ guard_verify_user_run_runuser() {
     return $rc
 }
 
+# The probe runs the deployed CI's hermetic interpreter through uv, the same
+# cross-repo form ci_uv_run uses. One explicit source; absence is a deploy-ci repair.
+GUARD_PROBE_UV="/opt/workspace-ci/.boot-linux/bin/uv"
+GUARD_PROBE_PROJECT="/opt/workspace-ci"
+
+# A real commit per identity, in a throwaway in-scope repo. `git --version` and
+# `rev-parse` both passed while every brokered invocation failed, so the gate
+# must exercise the two paths that actually broke: a hook whose git call comes
+# from a subprocess that closes inherited descriptors, and the confined
+# identity's rename of index.lock over a root-owned index (REQ-GGUARD-235).
+_guard_commit_probe_repo() {
+    local probe="$1" user="$2" interp="$3" hook="$1/.git/hooks/pre-commit" out rc=0
+    if ! git -C "$probe" init -q -b main; then
+        log_error "commit probe: git init failed in $probe"
+        return 1
+    fi
+    git -C "$probe" config user.email guard-probe@localhost
+    git -C "$probe" config user.name "Guard Commit Probe"
+    printf 'probe\n' > "$probe/tracked.txt"
+    # The hook must call git from a Python subprocess, because that is the path
+    # that closes inherited descriptors. The shell guard refuses an inline
+    # interpreter channel, so the Python lives in an extension-qualified script.
+    printf '%s\n' \
+        'import subprocess' \
+        'import sys' \
+        '' \
+        'with open(sys.argv[1], "wb") as out:' \
+        '    subprocess.run(' \
+        '        ["git", "rev-parse", "--show-toplevel"], check=True, stdout=out' \
+        '    )' > "$probe/probe_git.py"
+    install -d -o root -g root -m 0755 "$probe/.git/hooks"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf '%s\n' 'set -euo pipefail'
+        # Each identity writes its own output file: a fixed name would be owned
+        # by whichever commit ran first and refuse the other's truncate.
+        printf 'shell_out="$(mktemp %q)"\n' "$probe/shell.XXXXXX"
+        printf '%s\n' 'git rev-parse --show-toplevel > "$shell_out"'
+        printf 'python_out="$(mktemp %q)"\n' "$probe/python.XXXXXX"
+        printf '%q run --project %q --no-sync python %q "$python_out"\n' \
+            "$interp" "$GUARD_PROBE_PROJECT" "$probe/probe_git.py"
+    } > "$hook"
+    chown root:root "$hook"
+    chmod 0755 "$hook"
+    chattr +i "$hook"
+    if ! out="$(git -C "$probe" add -A 2>&1)"; then
+        log_error "commit probe: root git add failed: $out"
+        return 1
+    fi
+    if ! out="$(git -C "$probe" commit -q -m 'probe: privileged commit' 2>&1)"; then
+        log_error "commit probe: privileged commit failed: $out"
+        return 1
+    fi
+    printf 'second\n' > "$probe/tracked.txt"
+    if ! out="$(/usr/sbin/runuser -u "$user" -- git -C "$probe" add -A 2>&1)"; then
+        log_error "commit probe: $user git add failed: $out"
+        return 1
+    fi
+    if ! out="$(/usr/sbin/runuser -u "$user" -- git -C "$probe" commit -q -m 'probe: confined commit' 2>&1)"; then
+        log_error "commit probe: $user commit failed: $out"
+        rc=1
+    fi
+    # REQ-GGUARD-236: stash is sudo-gated, but the builtin forks index and object
+    # plumbing that the unconditional block list denies even to root. A real
+    # round-trip is the only proof that the structural authorization reaches the
+    # brokered child.
+    if [[ $rc -eq 0 ]]; then
+        printf 'third\n' > "$probe/tracked.txt"
+        if ! out="$(git -C "$probe" stash push -m 'probe: privileged stash' 2>&1)"; then
+            log_error "commit probe: privileged git stash push failed: $out"
+            rc=1
+        elif ! out="$(git -C "$probe" stash pop 2>&1)"; then
+            log_error "commit probe: privileged git stash pop failed: $out"
+            rc=1
+        fi
+    fi
+    return $rc
+}
+
+guard_verify_commit_paths() {
+    local user="${1:?user}" root="${2:?root}" probe rc=0
+    if [[ ! -x "$GUARD_PROBE_UV" ]]; then
+        log_error "commit probe: uv absent at $GUARD_PROBE_UV; run: sudo make deploy-ci"
+        return 1
+    fi
+    probe="$(mktemp -d "$root/.guard-commit-probe.XXXXXX")" || {
+        log_error "commit probe: cannot create a directory under $root"
+        return 1
+    }
+    chown "$user" "$probe"
+    if ! _guard_commit_probe_repo "$probe" "$user" "$GUARD_PROBE_UV"; then
+        rc=1
+    fi
+    chattr -R -i "$probe"
+    find "$probe" -depth -delete
+    if [[ $rc -ne 0 ]]; then
+        return 1
+    fi
+    log_info "host-exec verified: a real commit succeeded for root and for $user"
+}
+
 # Git prepends its exec path (/usr/lib/git-core) to PATH when running
 # hooks and child processes, and every git-* helper there is a symlink to
 # `git`. The confined Git identity has an empty capability bounding set, so
@@ -395,5 +496,6 @@ install_guard_host_exec() {
     else
         log_warn "no git repo at $verify_repo; skipping safe.directory injection check"
     fi
+    guard_verify_commit_paths "$verify_user" "$WORKSPACE_ROOT" || return 1
     return 0
 }

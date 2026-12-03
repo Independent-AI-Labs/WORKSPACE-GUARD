@@ -5,6 +5,10 @@
 //! is a socket, and a socket inode cannot be reopened through `/proc/self/fd`
 //! (ENXIO at every mode), so this test fails if the client ever returns to a
 //! procfs reopen. The unit tests on the adapter alone would not catch that.
+//!
+//! It also drives two concurrent clients on one channel, the shape Git uses
+//! when `clone` keeps `remote-https` alive while `index-pack` runs. Replies are
+//! answered out of order to prove each reaches only its own client.
 
 use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -21,7 +25,7 @@ const MAGIC: &str = "WSGE1";
 fn pair() -> (OwnedFd, OwnedFd) {
     socketpair(
         AddressFamily::Unix,
-        SockType::Stream,
+        SockType::SeqPacket,
         None,
         SockFlag::empty(),
     )
@@ -38,10 +42,11 @@ fn spawn_client(exec_fd: i32, args: &[&str]) -> Child {
     cmd.spawn().expect("spawn exec client")
 }
 
-/// Receive the header together with the three descriptors the client passed.
+/// Receive one request with the four descriptors the client passed: 0, 1, 2
+/// and its private reply socket.
 fn recv_request(server: &OwnedFd) -> (String, Vec<RawFd>) {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut cmsg = nix::cmsg_space!([RawFd; 3]);
+    let mut cmsg = nix::cmsg_space!([RawFd; 4]);
     let mut rights: Vec<RawFd> = Vec::new();
     let n = {
         let mut iov = [IoSliceMut::new(&mut buf)];
@@ -74,17 +79,22 @@ fn close_received(fds: &[RawFd]) {
     }
 }
 
-fn respond(server: &OwnedFd, code: u8, err: &[u8]) {
-    let mut body = format!("{MAGIC}\nEXIT {code}\nERRLEN {}\n", err.len()).into_bytes();
-    body.extend_from_slice(err);
+fn send_bytes_fd(fd: RawFd, body: &[u8]) {
     let mut sent = 0usize;
     while sent < body.len() {
         let iov = [IoSlice::new(&body[sent..])];
-        let n = sendmsg::<()>(server.as_raw_fd(), &iov, &[], MsgFlags::empty(), None)
-            .expect("send response");
+        let n = sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).expect("send response");
         assert!(n > 0, "response write made no progress");
         sent += n;
     }
+}
+
+/// Answer on the client's private reply socket, never on the shared channel.
+fn respond_fd(fd: RawFd, code: u8, err: &[u8]) {
+    let mut body = format!("{MAGIC}\nEXIT {code}\nERRLEN {}\n", err.len()).into_bytes();
+    body.extend_from_slice(err);
+    send_bytes_fd(fd, &body);
+    nix::unistd::close(fd).expect("close reply socket");
 }
 
 #[test]
@@ -97,18 +107,22 @@ fn client_completes_a_brokered_exec_over_the_inherited_socket() {
     drop(child.stdin.take());
 
     let (req, rights) = recv_request(&server);
-    assert_eq!(rights.len(), 3, "the client must pass 0, 1 and 2");
+    assert_eq!(
+        rights.len(),
+        4,
+        "the client must pass 0, 1, 2 and a private reply socket"
+    );
     for fd in &rights {
         assert!(*fd > 2, "a received descriptor must be a fresh one");
     }
-    close_received(&rights);
+    close_received(&rights[..3]);
 
     assert!(req.starts_with("WSGE1\n"), "{req}");
     assert!(req.contains("ARGC 2\n"), "argv0 must cross: {req}");
     assert!(req.contains("ARG upload-pack\n"), "{req}");
-    assert!(req.contains("FDS 3\n"), "{req}");
+    assert!(req.contains("FDS 4\n"), "{req}");
 
-    respond(&server, 7, b"broker-err");
+    respond_fd(rights[3], 7, b"broker-err");
     let out = child.wait_with_output().expect("wait client");
     assert_eq!(
         out.status.code(),
@@ -127,8 +141,8 @@ fn client_relays_a_zero_exit_with_no_error_payload() {
     drop(client);
     drop(child.stdin.take());
     let (_req, rights) = recv_request(&server);
-    close_received(&rights);
-    respond(&server, 0, b"");
+    close_received(&rights[..3]);
+    respond_fd(rights[3], 0, b"");
     let out = child.wait_with_output().expect("wait client");
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
@@ -143,17 +157,41 @@ fn client_refuses_a_version_mismatch() {
     drop(client);
     drop(child.stdin.take());
     let (_req, rights) = recv_request(&server);
-    close_received(&rights);
-    let bad = b"WSGX9\nEXIT 0\nERRLEN 0\n".to_vec();
-    let mut sent = 0usize;
-    while sent < bad.len() {
-        let iov = [IoSlice::new(&bad[sent..])];
-        let n = sendmsg::<()>(server.as_raw_fd(), &iov, &[], MsgFlags::empty(), None)
-            .expect("send response");
-        sent += n;
-    }
+    close_received(&rights[..3]);
+    send_bytes_fd(rights[3], b"WSGX9\nEXIT 0\nERRLEN 0\n");
+    nix::unistd::close(rights[3]).expect("close reply socket");
     let out = child.wait_with_output().expect("wait client");
     assert_eq!(out.status.code(), Some(126));
+}
+
+#[test]
+fn two_concurrent_clients_get_their_own_responses() {
+    // Git clone keeps remote-https alive while index-pack runs. Both are exec
+    // clients on ONE channel. Each must see only its own reply.
+    let (server, client) = pair();
+    fcntl(server.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).expect("cloexec server");
+    let client_fd = client.as_raw_fd();
+    let mut a = spawn_client(client_fd, &["remote-https"]);
+    let mut b = spawn_client(client_fd, &["index-pack"]);
+    drop(client);
+    drop(a.stdin.take());
+    drop(b.stdin.take());
+
+    let (_req_a, rights_a) = recv_request(&server);
+    let (_req_b, rights_b) = recv_request(&server);
+    close_received(&rights_a[..3]);
+    close_received(&rights_b[..3]);
+
+    // Answer the SECOND request first: ordering must not matter.
+    respond_fd(rights_b[3], 9, b"second");
+    respond_fd(rights_a[3], 7, b"first");
+
+    let out_a = a.wait_with_output().expect("wait a");
+    let out_b = b.wait_with_output().expect("wait b");
+    assert_eq!(out_a.status.code(), Some(7), "client a stole b's reply");
+    assert_eq!(out_a.stderr, b"first");
+    assert_eq!(out_b.status.code(), Some(9), "client b stole a's reply");
+    assert_eq!(out_b.stderr, b"second");
 }
 
 #[test]

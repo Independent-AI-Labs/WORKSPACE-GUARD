@@ -1,17 +1,24 @@
-//! Git-dir ownership split (REQ-GGUARD-188/189/190, SPEC-GIT-WSGIT 4).
+//! Git-dir ownership split (REQ-GGUARD-188/189/190/234, SPEC-GIT-WSGIT 4).
 //!
 //! Root owns every path under the git dir. Mutable Git state carries a named
-//! ACL granting `wsgit` write instead of `wsgit` ownership. `.git` itself stays
-//! root-owned and sticky with an ACL granting `wsgit` write, so `wsgit` can
-//! create its own entries but cannot unlink root-owned policy files or remove
-//! the sticky bit.
+//! ACL granting `wsgit` write instead of `wsgit` ownership. `.git` itself is
+//! root-owned and group-writable, with an ACL granting `wsgit` write.
 //!
-//! Mutable state is root-owned because `.git` is sticky AND group-writable (the
-//! group bits are the ACL mask). With `fs.protected_regular=2` the kernel refuses
-//! `O_CREAT` on an existing file whose owner differs from both the directory
-//! owner and the caller, returning EACCES regardless of mode bits or
-//! capabilities. A wsgit-owned `COMMIT_EDITMSG` therefore blocked every root
-//! commit. Equal file and directory owners exempt the check for all callers.
+//! The directory carries no sticky bit. With `fs.protected_regular=2` a sticky
+//! group-writable `.git` forces mutable state to be root-owned, because
+//! `may_create_in_sticky` refuses `O_CREAT` on an existing file whose owner
+//! differs from both the directory owner and the caller. The kernel's
+//! `check_sticky` then refuses `wsgit`'s rename of that root-owned entry: its
+//! exemptions are caller-owns-directory, caller-owns-victim and `CAP_FOWNER`,
+//! and it has no directory-owner-equals-victim-owner exemption. Git writes the
+//! index by renaming `index.lock` over `index`, so a sticky `.git` made every
+//! confined commit fail with `unable to write new index file`.
+//!
+//! Policy paths are sealed immutable instead. Immutability blocks unlink and
+//! rename per entry, so it protects `config`, `hooks` and `info` without
+//! restricting the mutable state beside them. The guard reads the flag but
+//! never sets it: `CAP_LINUX_IMMUTABLE` would also let it clear the audit
+//! sink's append-only flag (REQ-GGUARD-222). Sealing belongs to the installer.
 
 use std::fs;
 use std::os::linux::fs::MetadataExt;
@@ -22,16 +29,16 @@ use nix::unistd::Uid;
 
 use crate::gitacl;
 
-/// `.git` directory mode: root-owned, sticky, group bits equal to the ACL mask.
-pub const GIT_DIR_MODE: u32 = 0o1775;
+/// `.git` directory mode: root-owned, group bits equal to the ACL mask.
+pub const GIT_DIR_MODE: u32 = 0o775;
 const MUTABLE_FILE_MODE: u32 = 0o664;
 const MUTABLE_DIR_MODE: u32 = 0o775;
 /// A gitfile (`.git` as a regular file) is a policy file, never a directory.
 const POLICY_FILE_MODE: u32 = 0o644;
 
-/// Allowlist of policy names directly under the git dir: root-owned and locked
-/// immutable. Everything else is mutable state: root-owned, unlocked, with a
-/// named `wsgit` ACL grant.
+/// Allowlist of policy names directly under the git dir: root-owned and sealed
+/// immutable by the installer. Everything else is mutable state: root-owned,
+/// unlocked, with a named `wsgit` ACL grant.
 const POLICY_NAMES: &[&str] = &[
     "config",
     "config.worktree",
@@ -192,6 +199,12 @@ pub fn check(git_dir: &Path, wsgit: Uid) -> Vec<String> {
                 if meta.st_uid() != 0 {
                     drift.push(format!("{}: policy path is not root-owned", path.display()));
                 }
+                if crate::reconcile::immutable_flag(&path) != Some(true) {
+                    drift.push(format!(
+                        "{}: policy path is not sealed immutable; repair: sudo make deploy-guard",
+                        path.display()
+                    ));
+                }
                 continue;
             }
             check_mutable_tree(&path, wsgit, &mut drift);
@@ -205,7 +218,7 @@ pub fn check(git_dir: &Path, wsgit: Uid) -> Vec<String> {
 /// agent-owned, which left the confined identity unable to write a single
 /// pre-existing object. Mutable state must be root-owned AND carry the named
 /// `wsgit` grant: ownership alone would lock the Git identity out, and the ACL
-/// alone would leave the sticky-directory `O_CREAT` refusal in place.
+/// alone would leave the tree outside the recorded root-owned design.
 fn check_mutable_tree(path: &Path, wsgit: Uid, drift: &mut Vec<String>) {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -297,11 +310,10 @@ fn own_root_file(path: &Path, mode: u32) -> std::io::Result<()> {
 
 /// Root-own a mutable subtree and grant `wsgit` access through a named ACL.
 ///
-/// Root ownership is required, not cosmetic: `.git` is sticky and group-writable
-/// (the group bits are the ACL mask), so with `fs.protected_regular=2` the kernel
-/// refuses `O_CREAT` on an existing file whose owner differs from both the
-/// directory owner and the caller. A root-owned file in a root-owned directory is
-/// exempt for every caller, while `wsgit` keeps write access through the ACL.
+/// Root ownership is the recorded design for git-dir metadata (SPEC-GIT-WSGIT
+/// 4): the guard reconciles it on every invocation, and `wsgit` reaches the
+/// content through the named grant rather than through ownership. The group
+/// bits carry the ACL mask, so the mode stays group-writable.
 fn own_mutable_tree(path: &Path, wsgit: Uid, drift: &mut Vec<String>) {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,

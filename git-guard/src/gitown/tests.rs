@@ -49,9 +49,13 @@ fn policy_names_are_an_allowlist() {
 }
 
 #[test]
-fn git_dir_mode_is_root_owned_and_sticky() {
-    assert_eq!(GIT_DIR_MODE, 0o1775);
-    assert_ne!(GIT_DIR_MODE & 0o1000, 0, "sticky bit must be set");
+fn git_dir_mode_is_root_owned_and_not_sticky() {
+    assert_eq!(GIT_DIR_MODE, 0o775);
+    assert_eq!(
+        GIT_DIR_MODE & 0o1000,
+        0,
+        "sticky would refuse the confined rename of a root-owned index"
+    );
     assert_eq!(
         GIT_DIR_MODE & 0o022,
         0o020,
@@ -59,9 +63,9 @@ fn git_dir_mode_is_root_owned_and_sticky() {
     );
 }
 
-/// The sticky-directory rule is the reason mutable state is root-owned: with
-/// `fs.protected_regular=2`, `O_CREAT` on a file whose owner differs from both
-/// the directory owner and the caller returns EACCES. Equal owners exempt it.
+/// Mutable state shares the git dir owner by design (SPEC-GIT-WSGIT 4): the
+/// guard reconciles root ownership on every invocation and `wsgit` reaches the
+/// content through the named ACL grant.
 #[test]
 fn mutable_file_owner_equals_the_git_dir_owner() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -77,7 +81,7 @@ fn mutable_file_owner_equals_the_git_dir_owner() {
         assert_eq!(
             meta.st_uid(),
             dir_uid,
-            "{name} must share the git dir owner or root cannot O_CREAT it"
+            "{name} must share the git dir owner"
         );
     }
 }
@@ -156,6 +160,9 @@ fn check_reports_a_missing_acl_and_wrong_mode() {
     let dir = tempfile::tempdir().expect("tempdir");
     let git_dir = dir.path().join(".git");
     fs::create_dir_all(&git_dir).expect("git dir");
+    // The create mode depends on the caller's umask and any inherited default
+    // ACL, so pin a mode that is wrong under every GIT_DIR_MODE.
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
     let drift = check(&git_dir, caller_uid());
     assert!(
         drift.iter().any(|d| d.contains("ACL absent")),
@@ -181,7 +188,42 @@ fn check_accepts_the_git_dir_acl_and_mutable_state() {
         );
         return;
     }
-    assert!(drift.is_empty(), "unexpected drift: {drift:?}");
+    // A fixture cannot be sealed: setting the immutable flag needs
+    // CAP_LINUX_IMMUTABLE, which the guard deliberately does not hold. Every
+    // remaining drift must be that one, so the ownership split itself is clean.
+    assert!(!drift.is_empty(), "unsealed policy must be reported");
+    assert!(
+        drift.iter().all(|d| d.contains("not sealed immutable")),
+        "unexpected drift: {drift:?}"
+    );
+}
+
+/// Without a sticky bit the immutable seal is the only thing protecting a
+/// root-owned policy entry from the confined identity's rename. The check must
+/// name every unsealed policy path and the repair that seals it.
+#[test]
+fn check_reports_unsealed_policy_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let git_dir = make_git_dir(dir.path());
+    let drift = check(&git_dir, caller_uid());
+    for name in ["config", "hooks"] {
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.contains(name) && d.contains("not sealed immutable")),
+            "{name} must be reported unsealed: {drift:?}"
+        );
+    }
+    assert!(
+        drift.iter().any(|d| d.contains("sudo make deploy-guard")),
+        "the repair must be named: {drift:?}"
+    );
+    assert!(
+        !drift
+            .iter()
+            .any(|d| d.contains("not sealed immutable") && d.contains("HEAD")),
+        "mutable state is never sealed: {drift:?}"
+    );
 }
 
 /// Root ownership without the named grant locks the Git identity out. The

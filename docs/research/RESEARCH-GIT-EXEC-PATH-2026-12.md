@@ -264,9 +264,10 @@ already proven on this host (3.8).
    inherited into real Git, alongside the existing hook pipes. Guard-owned env
    names the descriptor, exactly as `HookChannel::env_entries` does.
 3. **Broker dispatch** in the parent: receive argv, the allowlisted env and the
-   three descriptors; run the normal guard engine (`normalize_multicall`,
+   four descriptors; run the normal guard engine (`normalize_multicall`,
    `parse_args`, `check_categories`, `sanitize`, subcommand rules); then exec
-   real Git with the received descriptors installed as 0, 1 and 2.
+   real Git with the first three installed as 0, 1 and 2, answering on the
+   fourth.
 4. **Confinement unchanged**: the exec'd child still drops to `wsgit` with an
    empty bounding set inside a policy-protected repo, and still runs as the
    caller outside one. The broker adds a channel and grants no privilege.
@@ -280,8 +281,9 @@ where a rule could diverge.
 
 ### 6.3 Descriptor passing details
 
-- `sendmsg` with `SCM_RIGHTS` carrying exactly three descriptors. The parent
-  validates the count and refuses anything else.
+- `sendmsg` with `SCM_RIGHTS` carrying exactly four descriptors: 0, 1, 2 and a
+  reply socket private to that request. The parent validates the count and
+  refuses anything else.
 - The parent `dup2`s them onto 0, 1, 2 in the exec'd child and closes its own
   copies. No relay thread.
 - The socketpair is anonymous. Reaching another process's descriptor still
@@ -305,6 +307,29 @@ where a rule could diverge.
   either end. Both ends are `FD_CLOEXEC` in the parent so neither leaks into a
   hook shell; the fork child clears the flag on the client end immediately
   before `execve` (`ExecChannel::pass_to_child`).
+
+- **Correction (2026-12-03, measured): one stream cannot serve concurrent
+  clients.** The original design put every response on the shared channel and
+  read requests with a 64 KiB `recvmsg` plus a socket-reading line cursor. Git
+  runs helpers concurrently on one invocation's channel: `clone` keeps
+  `remote-https` alive while `index-pack` runs. Two failures follow. Requests
+  interleave on a stream socket, and a cursor that reads again consumes the next
+  client's request. Responses are readable by whichever client reads first.
+  Symptom in production: `git clone` died with
+  `exec client: exec client: response version mismatchresponse version mismatch`
+  (the doubled text is two clients each printing the other's error), followed
+  by `fatal: index-pack failed`. Fix: `SOCK_SEQPACKET` for message boundaries, a
+  per-request reply socket passed as the fourth descriptor, and a parser that is
+  a cursor over the single received message. REQ-GGUARD-232.
+- **Third defect found while fixing the first two: the parent waited inline.**
+  `serve_ready` forked the policy child and blocked in `waitpid` before
+  answering. `remote-https` lives for the whole transfer, so `index-pack`'s
+  request could never be served while it ran. Message boundaries and private
+  replies alone would have turned the corruption into a deadlock. The parent now
+  records `(pid, reply socket)`, reaps with `WNOHANG` each turn of the service
+  loop, and answers when the child exits. Every exit path drains the remaining
+  children so no client is left waiting. Mutation evidence: making the reap
+  blocking hangs `reap_pending_keeps_a_running_child_pending` indefinitely.
 
 ### 6.4 What is refused
 
@@ -938,3 +963,217 @@ so root could commit the fix. That script removes the client, removes the
 diversion, and verifies `/usr/lib/git-core/git --version` before committing. It
 changes no ownership, ACL, capability, or policy. The next deploy reinstalls the
 guard and the client from the published release.
+
+## 17. F32: the sticky bit refused the confined index rename
+
+### 17.1 Symptom
+
+After F24 made mutable git-dir state root-owned, every agent commit failed:
+
+```
+fatal: unable to write new index file
+```
+
+`git add -A` returned 128 in both WORKSPACE-GUARD and WORKSPACE-CI. Root commits
+were unaffected by this particular rule.
+
+### 17.2 Measurement
+
+A root-owned directory at `1775`, a root-owned victim file, and a caller that
+owns neither and holds no capability:
+
+| Caller | rename over the root-owned victim |
+|--------|-----------------------------------|
+| root with full capabilities | 0 |
+| root with an empty capability set | 0 |
+| a foreign uid with an ACL grant | `EPERM` |
+
+Root succeeds because it owns the **directory**. The foreign uid owns neither
+the directory nor the victim.
+
+### 17.3 Cause
+
+`check_sticky` exempts caller-owns-directory, caller-owns-victim and
+`CAP_FOWNER`. It has no `inode->i_uid == dir->i_uid` exemption, unlike
+`may_create_in_sticky` (§11). Git writes the index by creating `index.lock` and
+renaming it over `index`, so the confined identity hit the refusal on every
+commit.
+
+F24 therefore fixed `O_CREAT` and broke `rename`. The two rules cannot both be
+satisfied while `.git` is sticky: the first forces root-owned mutable state, the
+second then refuses the confined rename of it.
+
+### 17.4 Alternatives measured and rejected
+
+| Alternative | Result |
+|-------------|--------|
+| `wsgit`-owned mutable state | Reinstates the §11 `O_CREAT` refusal for root. |
+| `wsgit`-owned `.git` | Root's Git child is loaned only `cap_dac_override`, so root's rename would need `CAP_FOWNER` and fail. |
+| Loan `cap_fowner` to the Git child | `check_sticky` would then exempt policy paths too, defeating the protection. |
+| Lower `fs.protected_regular` | Weakens system-wide hardening; the host value is 2, provisioned and outside guard ownership. |
+| Give the guard `CAP_LINUX_IMMUTABLE` | It could clear the audit sink's `+a` and truncate the evidence (REQ-GGUARD-222). |
+
+### 17.5 Fix
+
+`.git` mode `0o775`, no sticky bit. Policy paths sealed immutable by the
+installer, whose name list mirrors `gitown::POLICY_NAMES`. `gitown::check`
+reports an unsealed policy path as drift naming `sudo make deploy-guard`; the
+guard reads the flag and never sets it. `reinstall-hooks` lifts the hooks
+directory seal for its write and restores it on the RETURN trap.
+
+Regression 26 proves the kernel rule live: the same rename that fails with
+`Operation not permitted` at `1775` succeeds at `0775`. Regression 28 proves the
+installer seals `config`, `hooks` and `info` and leaves `HEAD` and `objects`
+writable.
+
+Residual: a repository created after a deploy is unsealed until the installer
+walks it again. `gitown::check` reports it; `apply` does not fail closed on it,
+because that would refuse every fresh clone. The remedy is the operator's
+`sudo make deploy-guard` or `install-hooks`, which every CI-contract repository
+already requires.
+
+## 18. F34: a hook subprocess closed the broker descriptor
+
+### 18.1 Symptom
+
+A root `git commit` passed the shell gates and died at the first Python gate
+with exit 126. `ci_check_banned_words` reported only `exit status 126`, because
+`discover.py` discarded the subprocess stderr.
+
+### 18.2 Measurement
+
+The same `git` invocation from a hook environment, with the channel descriptor
+inherited:
+
+| Caller | Result |
+|--------|--------|
+| shell | request brokered, `exec-allow` recorded |
+| `subprocess.run(..., close_fds=False)` | request brokered |
+| `subprocess.run(..., close_fds=True)` | `exec client: exec channel fstat: EBADF`, exit 126 |
+
+`close_fds=True` is Python's default. The audit sink held zero `exec-deny`
+records for the failure: the broker never refused, the client died before
+sending.
+
+### 18.3 Cause
+
+Git prepends its exec path to a hook's `PATH`. `GIT_EXEC_PATH` is dropped for
+every caller (`child_env.rs`) and injected only for the confined one
+(`exec_env.rs`), so a privileged hook resolved `git` to the capless exec client.
+A shell keeps the inherited descriptor; Python closes it.
+
+Before the capless frontend, the exec path held a symlink to the guard, which
+needs no descriptor. The frontend introduced the dependency for every hook
+caller, and only the confined caller was given a `PATH` that avoids it.
+
+### 18.4 Fix
+
+Two layers:
+
+- The hook channel is created for a privileged in-scope caller, and the
+  privileged child gets the hook client `PATH`, so hooks run in the caller
+  domain where `git` is the guard (REQ-GGUARD-233, SPEC 7.4). This removes the
+  descriptor dependency for every hook caller. Python is one instance of that class.
+- WORKSPACE-CI passes the channel descriptor explicitly at its Python `git`
+  call sites (`ci/git_channel.py`, `pass_fds`), and `discover.py` surfaces the
+  subprocess stderr so a client diagnostic is never hidden behind a bare exit
+  code.
+
+### 18.5 The landing cycle
+
+Every generation from the capless frontend onward has both commit paths broken:
+root by §18, agent by §17. A fix needs a commit, a commit needs a working hook,
+and a working hook needs a deployed fix. `run-deploy-ci` refuses a dirty source
+tree and clones `origin/main`; `deploy-guard` requires `HEAD == origin/main`.
+`config/shared_paths.yaml` is compiled in by `build.rs`, so no runtime policy
+knob exists.
+
+The sanctioned recovery is a reviewed-ancestor deploy: `sudo make deploy-guard
+REV=<ancestor>` (CI Article I §3, DECISION-REVIEWED-ANCESTOR-ROLLBACK-2026-08-24).
+At the generation before the capless frontend the exec path is a guard symlink
+and mutable state is `wsgit`-owned, so an agent commit succeeds and a root push
+succeeds. `_restore_git_core` is not an alternative: it is a rollback step whose
+three callers all restore stock `/usr/bin/git` or strip sidecars
+(REQ-GGUARD-229), and calling it alone produces a state no sanctioned flow
+produces.
+
+### 18.6 Verification gap
+
+The deploy that shipped the frontend passed functional verification with a
+client that failed every real invocation, because verification ran only
+`git --version` and `rev-parse`. REQ-GGUARD-235 adds a real commit per identity
+in a throwaway in-scope repository, with a hook that calls `git` from both a
+shell and a Python subprocess.
+
+## 19. F35: root had no stash path, and the structural exemptions were dead
+
+### 19.1 Symptom
+
+The reviewed-ancestor bootstrap needed a clean tracked tree. `sudo git stash
+push -u` failed:
+
+```
+BLOCKED: /usr/lib/git-core/git update-index -z --add --remove --stdin
+Cannot save the untracked files
+```
+
+Without `-u` it failed the same way on
+`update-index --ignore-skip-worktree-entries -z --add --remove --stdin`
+("Cannot save the current worktree state"). AGENTS.md documents `sudo git
+stash` as the operator's sanctioned snapshot path. It was impossible.
+
+### 19.2 Cause
+
+`stash` is `sudo_gated` (`config/git_guard_subcommands.yaml:45`), so root passes
+the top level. The builtin then forks plumbing that is in `blocked` (`:29-39`),
+denied even for root. `block.rs` returned `Blocked` for that category with no
+structural exemption. The two observed verbs are `stash_untracked` and
+`stash_working_tree` in git's `builtin/stash.c`.
+
+### 19.3 Second cause, found by reading the probe
+
+The exemptions that already exist could never fire through the exec frontend.
+`child.rs::read_ppid()` read `/proc/self/status`. A brokered exec runs the engine
+in a policy child forked by the guard parent, so `PPid` names the guard, never
+the sealed Git that issued the command. `main.rs` passed no brokered context
+into `check_categories`.
+
+That kills REQ-GGUARD-064 (pull-generated rebase), REQ-GGUARD-183 (internal
+`stash create`/`apply` on a non-fast-forward merge) and REQ-GGUARD-184 (submodule
+pin checkout/fetch) for every brokered invocation.
+
+### 19.4 Fix
+
+| Change | Location |
+|--------|----------|
+| Subject-aware parent probe | `child.rs::read_ppid_of(client)` |
+| Client pid threaded from the brokered context | `main.rs::run`, `block.rs`, `fetch.rs` |
+| Plumbing exemption for a sealed porcelain parent | `child.rs::internal_plumbing_approved`, `block.rs` blocked branch |
+| Real privileged stash round-trip in the deploy gate | `guard-host-exec.sh::_guard_commit_probe_repo` |
+
+The exempt set is index and object plumbing only: `update-index`, `update-ref`,
+`read-tree`, `write-tree`, `commit-tree`, `checkout-index`, `merge-index`,
+`merge-file`. `reset`, `clean`, `gc`, `prune` and the other porcelain-equivalent
+verbs stay blocked. The approved parents are `stash`, `merge`, `rebase`, `am`,
+`pull`.
+
+The config block list is unchanged. The authorization is structural, so the
+policy and attack-surface matrices keep asserting that a caller-typed plumbing
+verb is denied, and they stay green without edits.
+
+### 19.5 Why the structural argument still holds
+
+`sealed/git` is root-owned and execute-only for the Git identity, so only the
+guard can launch it, and its argv is the caller's already-validated command. An
+agent cannot reach a sealed `stash` parent because the guard denies `stash` to
+non-root. A caller-typed plumbing verb has a shell parent. The client pid comes
+from `SO_PEERCRED` on the inherited socketpair, so it is unforgeable and provably
+a descendant; an unreadable pid denies rather than resolving to self.
+
+### 19.6 Bootstrap without stash
+
+The tracked-wipe the operator already has (`sudo git restore --source=HEAD
+--staged --worktree :/`) is sudo-gated and forks no blocked plumbing, so the
+ancestor deploy does not depend on this fix. The worktree was saved as
+`git diff HEAD` plus a copy of the one new file before the wipe, and re-applied
+afterwards.

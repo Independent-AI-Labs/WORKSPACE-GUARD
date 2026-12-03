@@ -112,13 +112,22 @@ fn service_hands_back_the_reaped_child_exit_code() {
 fn service_without_channels_leaves_the_child_for_the_caller_to_reap() {
     use nix::sys::wait::{waitpid, WaitStatus};
     use nix::unistd::Pid;
+    use std::io::Write;
+    use std::process::Stdio;
+    // The child must still be running when service probes with WNOHANG, so it
+    // blocks on stdin until this test releases it. A child that exits at once
+    // makes the probe a race between StillAlive and an already-reaped status.
     let mut child = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg("exit 9")
+        .arg("read x; exit 9")
+        .stdin(Stdio::piped())
         .spawn()
         .expect("spawn child");
     let pid = Pid::from_raw(child.id() as i32);
     assert!(super::service(None, None, pid, None).is_none());
+    let mut stdin = child.stdin.take().expect("child stdin");
+    stdin.write_all(b"release\n").expect("release child");
+    drop(stdin);
     let status = waitpid(pid, None).expect("caller reap");
     assert!(matches!(status, WaitStatus::Exited(_, 9)));
     assert!(child.wait().is_err());

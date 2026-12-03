@@ -419,12 +419,16 @@ fn config_write_shape_blocks_keys() {
     }
 }
 
-#[path = "block_protected_branch_tests.rs"]
+#[path = "protected_branch_tests.rs"]
 mod protected_branch_tests;
 
 #[cfg(test)]
-#[path = "block_checkout_tests.rs"]
+#[path = "checkout_tests.rs"]
 mod checkout_tests;
+
+#[cfg(test)]
+#[path = "submodule_tests.rs"]
+mod submodule_tests;
 
 #[test]
 fn bypass_env_skip_blocked() {

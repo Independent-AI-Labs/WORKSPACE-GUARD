@@ -178,13 +178,13 @@ pub(crate) fn rebase_has_onto(argv_os: &[OsString]) -> bool {
 /// explicit `--rebase`, or repo config `pull.rebase=true`), so the subcommand
 /// alone is the gate; the `--onto` signature the caller separately requires
 /// confines it to Git's own pull-generated rebase.
-pub(crate) fn parent_is_pull_rebase() -> bool {
-    parent_is_sealed_git_running(&["pull"])
+pub(crate) fn parent_is_pull_rebase(client: Option<i32>) -> bool {
+    parent_is_sealed_git_running(&["pull"], client)
 }
 
 /// REQ-GGUARD-184: parent of a submodule pin child. Immediate parent only.
-pub(crate) fn parent_is_submodule_update() -> bool {
-    parent_is_sealed_git_running(&["submodule", "submodule--helper"])
+pub(crate) fn parent_is_submodule_update(client: Option<i32>) -> bool {
+    parent_is_sealed_git_running(&["submodule", "submodule--helper"], client)
 }
 
 fn is_full_hex_oid(s: &str) -> bool {
@@ -282,12 +282,12 @@ pub(crate) fn submodule_pin_fetch_approved(argv_os: &[OsString], parent_ok: bool
 
 /// Production gate. Shape is checked first so ordinary fetches and checkouts
 /// do not probe `/proc`.
-pub(crate) fn submodule_pin_checkout_allowed(argv_os: &[OsString]) -> bool {
-    submodule_pin_checkout_shape(argv_os) && parent_is_submodule_update()
+pub(crate) fn submodule_pin_checkout_allowed(argv_os: &[OsString], client: Option<i32>) -> bool {
+    submodule_pin_checkout_shape(argv_os) && parent_is_submodule_update(client)
 }
 
-pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString]) -> bool {
-    submodule_pin_fetch_shape(argv_os) && parent_is_submodule_update()
+pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString], client: Option<i32>) -> bool {
+    submodule_pin_fetch_shape(argv_os) && parent_is_submodule_update(client)
 }
 
 /// REQ-GGUARD-183: true only for the `stash create`/`stash apply` child that an
@@ -308,14 +308,58 @@ pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString]) -> bool {
 /// restore (`apply`). No environment variable is consulted, so a caller cannot
 /// forge it, and a caller-issued `git stash` (whose parent is a shell, not a
 /// running porcelain) stays blocked.
-pub(crate) fn internal_stash_approved(subcommand: &str, argv_os: &[OsString]) -> bool {
+pub(crate) fn internal_stash_approved(
+    subcommand: &str,
+    argv_os: &[OsString],
+    client: Option<i32>,
+) -> bool {
     subcommand == "stash"
         && matches!(
             stash_verb(argv_os).as_deref(),
             Some("create") | Some("apply")
         )
-        && parent_is_sealed_git_running(&["merge", "rebase", "am", "pull"])
+        && parent_is_sealed_git_running(&["merge", "rebase", "am", "pull"], client)
 }
+
+/// REQ-GGUARD-236: the plumbing an approved porcelain forks internally.
+///
+/// `git stash` is sudo-gated, so root may run it, but the builtin spawns
+/// `update-index`, `commit-tree` and friends to snapshot and store the state.
+/// Those verbs are in the unconditional block list because a *caller* typing
+/// them bypasses the porcelain rules. The porcelain's own child is a different
+/// thing: the guard already validated the top-level command, and the child is
+/// part of carrying it out.
+///
+/// Authorization is structural, exactly like REQ-GGUARD-064/183/184. The parent
+/// must be the sealed real Git running an approved porcelain. `sealed/git` is
+/// root-owned and execute-only for the Git identity, so only the guard can
+/// launch it, and its argv is the caller's already-validated command. An agent
+/// cannot reach a sealed `stash` parent because the guard denies `stash` to
+/// non-root, and a caller-issued plumbing verb has a shell parent, so the
+/// unconditional block still applies to it. No environment variable is
+/// consulted. `reset`, `clean` and the other porcelain-equivalent verbs stay
+/// blocked: this exemption covers index and object plumbing only.
+pub(crate) fn internal_plumbing_approved(
+    subcommand: &str,
+    _argv_os: &[OsString],
+    client: Option<i32>,
+) -> bool {
+    INTERNAL_PLUMBING.contains(&subcommand)
+        && parent_is_sealed_git_running(&["stash", "merge", "rebase", "am", "pull"], client)
+}
+
+/// Index and object plumbing an approved porcelain forks. Deliberately excludes
+/// `reset`, `clean`, `gc`, `prune` and every other porcelain-equivalent verb.
+const INTERNAL_PLUMBING: &[&str] = &[
+    "update-index",
+    "update-ref",
+    "read-tree",
+    "write-tree",
+    "commit-tree",
+    "checkout-index",
+    "merge-index",
+    "merge-file",
+];
 
 /// Positional operand immediately after the `stash` subcommand (its verb),
 /// skipping any option tokens. `None` for a bare `git stash`.
@@ -344,8 +388,8 @@ pub(crate) fn stash_verb(argv_os: &[OsString]) -> Option<String> {
 /// unforgeable by an agent: environment variables and argv are
 /// caller-controlled, but the parent's executable is not. The check is a
 /// read-only `/proc` probe; any missing or malformed file simply denies.
-pub(crate) fn parent_is_sealed_git_running(ops: &[&str]) -> bool {
-    let Some(ppid) = read_ppid() else {
+pub(crate) fn parent_is_sealed_git_running(ops: &[&str], client: Option<i32>) -> bool {
+    let Some(ppid) = read_ppid_of(client) else {
         return false;
     };
     let Ok(exe) = fs::read_link(format!("/proc/{ppid}/exe")) else {
@@ -373,9 +417,22 @@ pub(crate) fn parent_argv_subcommand_in(args: &[&[u8]], ops: &[&str]) -> bool {
     )
 }
 
-/// Read this process's `PPid` from `/proc/self/status`.
-pub(crate) fn read_ppid() -> Option<i32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
+/// Read the `PPid` of the process whose parentage proves a structural
+/// authorization (REQ-GGUARD-237).
+///
+/// A typed invocation runs the engine in the guard process itself, so the
+/// subject is `self`. A brokered exec runs the engine in a policy child the
+/// guard parent forked, whose own parent is the guard and not the Git that
+/// asked. The subject is then the requesting client, whose pid came from
+/// `SO_PEERCRED` on the inherited socketpair: unforgeable, and provably a
+/// descendant of this invocation. The client was exec'd by the sealed real Git
+/// through the exec-path frontend, so its parent is that Git.
+pub(crate) fn read_ppid_of(client: Option<i32>) -> Option<i32> {
+    let path = match client {
+        Some(pid) => format!("/proc/{pid}/status"),
+        None => "/proc/self/status".to_string(),
+    };
+    let status = fs::read_to_string(path).ok()?;
     status
         .lines()
         .find_map(|l| l.strip_prefix("PPid:").and_then(|v| v.trim().parse().ok()))

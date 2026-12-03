@@ -312,23 +312,56 @@ teardown() { guard_teardown; }
     # reads index-pack's stdout while it runs. A capture-and-return channel
     # cannot carry a pack, so the three descriptors must cross the socket.
     local b="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
-    rg -qF 'ControlMessageOwned::ScmRights' "$b" 2>"$DEVNULL"
+    local r="$GUARD_ROOT/git-guard/src/execbroker/request.rs"
+    rg -qF 'ControlMessageOwned::ScmRights' "$r" 2>"$DEVNULL"
     rg -qF 'dup2(raw, target as i32)' "$b" 2>"$DEVNULL"
-    rg -qF 'expected 3 descriptors' "$b" 2>"$DEVNULL"
+    rg -qF 'expected 4 descriptors' "$r" 2>"$DEVNULL"
     local c="$GUARD_ROOT/src/exec_client/main.rs"
     rg -qF 'ControlMessage::ScmRights(&fds)' "$c" 2>"$DEVNULL"
-    rg -qF 'send_request(sock.as_raw_fd(), head.as_bytes(), [0, 1, 2])' "$c" 2>"$DEVNULL"
+    rg -qF '[0, 1, 2, reply_remote.as_raw_fd()]' "$c" 2>"$DEVNULL"
     # No channel means Git aborts; there is no unguarded alternate path.
     rg -qF 'const REFUSED: u8 = 126' "$c" 2>"$DEVNULL"
+}
+
+@test "regression: concurrent exec clients keep private replies" {
+    # Git clone keeps remote-https alive while index-pack runs. Both are exec
+    # clients on ONE channel. A stream socket interleaves their requests and a
+    # shared reply is readable by whichever client reads first.
+    local b="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
+    local r="$GUARD_ROOT/git-guard/src/execbroker/request.rs"
+    rg -qF 'SockType::SeqPacket' "$b" 2>"$DEVNULL"
+    rg -qF 'FDS must be 4' "$r" 2>"$DEVNULL"
+    # The parser is a cursor over one message; it never reads the socket again.
+    rg -qF 'struct Lines' "$r" 2>"$DEVNULL"
+    rg -qF 'respond(&reply, code, b"")' "$b" 2>"$DEVNULL"
+    local c="$GUARD_ROOT/src/exec_client/main.rs"
+    rg -qF 'RawFdIo::socket(reply_local.as_raw_fd())' "$c" 2>"$DEVNULL"
+    # Executing coverage: two real clients, replies answered out of order.
+    local e="$GUARD_ROOT/tests/exec_client_protocol.rs"
+    rg -qF 'two_concurrent_clients_get_their_own_responses' "$e" 2>"$DEVNULL"
+    local u="$GUARD_ROOT/git-guard/src/execbroker/tests.rs"
+    rg -qF 'two_concurrent_requests_keep_their_own_replies' "$u" 2>"$DEVNULL"
+    rg -qF 'seqpacket_keeps_two_requests_separate' "$u" 2>"$DEVNULL"
+    # The parent must not wait inline: remote-https lives for the whole
+    # transfer, so an inline wait stalls index-pack forever.
+    rg -qF 'pub fn reap_pending' "$b" 2>"$DEVNULL"
+    rg -qF 'WaitPidFlag::WNOHANG' "$b" 2>"$DEVNULL"
+    rg -qF 'pub fn drain_pending' "$b" 2>"$DEVNULL"
+    rg -qF 'fn spawn_policy_child' "$b" 2>"$DEVNULL"
+    local h="$GUARD_ROOT/git-guard/src/hookbroker/mod.rs"
+    rg -qF 'e.reap_pending()' "$h" 2>"$DEVNULL"
+    rg -qF 'e.drain_pending()' "$h" 2>"$DEVNULL"
+    rg -qF 'reap_pending_keeps_a_running_child_pending' "$u" 2>"$DEVNULL"
+    rg -qF 'two_overlapping_children_are_both_answered' "$u" 2>"$DEVNULL"
 }
 
 # --- Regression 20: mutable git state is root-owned with a wsgit ACL grant ---
 
 @test "regression: mutable git state is root-owned and grants wsgit by ACL" {
-    # .git is sticky AND group-writable (the group bits are the ACL mask). With
-    # fs.protected_regular=2 the kernel refuses O_CREAT on an existing file whose
-    # owner differs from both the directory owner and the caller. A wsgit-owned
-    # COMMIT_EDITMSG therefore made every root commit fail with EACCES.
+    # Root ownership of git-dir metadata is the recorded design (SPEC-GIT-WSGIT
+    # 4). The directory carries no sticky bit: check_sticky would refuse the
+    # confined identity's rename of a root-owned index, and Git writes the index
+    # by renaming index.lock over it. Policy paths are sealed immutable instead.
     local o="$GUARD_ROOT/git-guard/src/gitown/mod.rs"
     rg -qF 'fn own_mutable_tree' "$o" 2>"$DEVNULL"
     rg -qF 'crate::linux_ffi::lchown(path, 0, 0)' "$o" 2>"$DEVNULL"
@@ -341,11 +374,14 @@ teardown() { guard_teardown; }
     local a="$GUARD_ROOT/git-guard/src/gitacl.rs"
     rg -qF 'pub fn mutable_file_entries' "$a" 2>"$DEVNULL"
     rg -qF 'pub fn mutable_dir_entries' "$a" 2>"$DEVNULL"
-    # The fix must not weaken an existing control to make a root write pass:
-    # the sticky bit stays, and no code touches the sysctl path.
-    rg -qF 'pub const GIT_DIR_MODE: u32 = 0o1775' "$o" 2>"$DEVNULL"
+    # No code touches the sysctl path: the host protection stays as provisioned.
+    rg -qF 'pub const GIT_DIR_MODE: u32 = 0o775' "$o" 2>"$DEVNULL"
     run rg -n '/proc/sys/fs/protected' "$GUARD_ROOT/git-guard/src" "$GUARD_ROOT/scripts"
     assert_failure
+    # The seal replaces the sticky bit, and the check must name an unsealed one.
+    rg -qF 'not sealed immutable' "$o" 2>"$DEVNULL"
+    rg -qF 'crate::reconcile::immutable_flag(&path)' "$o" 2>"$DEVNULL"
+    rg -qF 'check_reports_unsealed_policy_paths' "$GUARD_ROOT/git-guard/src/gitown/tests.rs" 2>"$DEVNULL"
 }
 
 # --- Regression 21: the kernel rule itself, proven live as root ---
@@ -471,4 +507,166 @@ teardown() { guard_teardown; }
     [[ ! -e "$distrib" ]]
     run dpkg-divert --list "$core"
     assert_output ""
+}
+
+# --- Regression 26: the sticky bit refuses the confined index rename ---
+
+@test "regression: a sticky git dir refuses the confined rename of a root-owned index" {
+    # Git writes the index by renaming index.lock over it. check_sticky exempts
+    # a caller that owns the directory or the victim, or holds CAP_FOWNER; it has
+    # no directory-owner-equals-victim-owner exemption. Root-owned mutable state
+    # in a root-owned sticky .git therefore made every confined commit fail with
+    # "unable to write new index file". Dropping the sticky bit is the fix.
+    local real_id=/usr/bin/id
+    if [[ "$("$real_id" -u)" -ne 0 ]]; then
+        skip "root required to reproduce the sticky-directory rename rule"
+    fi
+    local other_uid
+    if ! other_uid="$("$real_id" -u nobody 2>"$TEST_TMPDIR/id.err")"; then
+        skip "no second uid available for the confined rename"
+    fi
+    local d="$TEST_TMPDIR/stickyrename"
+    mkdir -p "$d"
+    # The second uid must be able to traverse the fixture's parent chain, or the
+    # rename fails with EACCES on access and never reaches the sticky rule.
+    chmod 0755 "$TEST_TMPDIR"
+    local idx="$d/index" lock="$d/index.lock"
+    printf 'old\n' > "$idx"
+    printf 'new\n' > "$lock"
+    chmod 0664 "$idx" "$lock"
+    /usr/bin/chown 0:0 "$idx"
+    /usr/bin/chown "$other_uid:$other_uid" "$lock"
+    # The confined identity reaches the directory through an ACL grant, exactly
+    # as wsgit does, so the refusal below is the sticky rule and not a mode bit.
+    /usr/bin/setfacl -m "u:${other_uid}:rwx" "$d"
+    chmod 1775 "$d"
+    [[ "$(stat -c '%a' "$d")" == "1775" ]]
+    [[ "$(stat -c '%u' "$idx")" == "0" ]]
+
+    run /usr/sbin/runuser -u nobody -- /usr/bin/mv "$lock" "$idx"
+    assert_failure
+    assert_output --partial "Operation not permitted"
+    [[ "$(cat "$idx")" == "old" ]]
+
+    chmod 0775 "$d"
+    run /usr/sbin/runuser -u nobody -- /usr/bin/mv "$lock" "$idx"
+    assert_success
+    [[ "$(cat "$idx")" == "new" ]]
+}
+
+# --- Regression 27: privileged hooks are brokered, so a hook's git is the guard ---
+
+@test "regression: privileged hooks resolve git to the guard, not the exec client" {
+    # Git prepends its built-in exec path to a hook's PATH. GIT_EXEC_PATH is
+    # dropped for every caller and injected only for the confined one, so a
+    # privileged hook resolved `git` to /usr/lib/git-core/git, the capless exec
+    # client. A hook subprocess closes the descriptor that client demands, so
+    # every interpreter-spawned git call in a root hook died with exit 126.
+    local x="$GUARD_ROOT/git-guard/src/exec.rs"
+    rg -qF '(None, Some(_)) if privileged && in_scope' "$x" 2>"$DEVNULL"
+    rg -qF 'hook_brokered' "$x" 2>"$DEVNULL"
+    local e="$GUARD_ROOT/git-guard/src/exec_env.rs"
+    rg -qF 'if wsgit_drop || hook_brokered' "$e" 2>"$DEVNULL"
+    # The exec path stays confined-only: root keeps Git's built-in dispatch, so
+    # helper mediation and the exec-allow audit are unchanged.
+    rg -qF 'if !privileged && wsgit_drop' "$e" 2>"$DEVNULL"
+    rg -qF 'confined_git_gets_the_guard_owned_hook_path' "$e" 2>"$DEVNULL"
+    # The broker runs the hook in the caller domain, where git is the guard.
+    local h="$GUARD_ROOT/git-guard/src/hookbroker/mod.rs"
+    rg -qF 'cmd.env("PATH", HOOK_PATH)' "$h" 2>"$DEVNULL"
+}
+
+# --- Regression 28: the installer seals git-dir policy in place of the sticky bit ---
+
+@test "regression: the installer seals git-dir policy immutable, and never mutable state" {
+    local w="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
+    rg -qF 'GUARD_GIT_DIR_POLICY_NAMES=(config config.worktree hooks info commondir gitdir)' "$w" 2>"$DEVNULL"
+    rg -qF 'guard_seal_git_dir_policy "$gitdir" || return 1' "$w" 2>"$DEVNULL"
+    # The shell list must mirror the Rust allowlist entry for entry.
+    local o="$GUARD_ROOT/git-guard/src/gitown/mod.rs" name
+    for name in config config.worktree hooks info commondir gitdir; do
+        rg -qF "\"$name\"," "$o" 2>"$DEVNULL"
+    done
+
+    local gitdir="$TEST_TMPDIR/seal/.git"
+    mkdir -p "$gitdir/hooks" "$gitdir/info" "$gitdir/objects"
+    printf '[core]\n' > "$gitdir/config"
+    printf 'ref: refs/heads/main\n' > "$gitdir/HEAD"
+    printf 'x\n' > "$gitdir/objects/aa"
+    export GUARD_LSATTR_DB="$TEST_TMPDIR/seal-flags.db"
+    local runner="$TEST_TMPDIR/run-seal.sh"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf '%s\n' 'log_info() { printf "INFO %s\n" "$1"; }'
+        printf '%s\n' 'log_error() { printf "ERROR %s\n" "$1" >&2; }'
+        printf 'source "%s" || exit 90\n' "$w"
+        printf 'guard_seal_git_dir_policy "%s"\n' "$gitdir"
+    } > "$runner"
+    run bash "$runner"
+    assert_success
+    local sealed
+    for sealed in "$gitdir/config" "$gitdir/hooks" "$gitdir/info"; do
+        run awk -F'|' -v p="$sealed" '$1 == p {print $2}' "$GUARD_LSATTR_DB"
+        assert_output --partial "i"
+    done
+    # Mutable state must stay writable: sealing it would break every commit.
+    run rg -F "$gitdir/HEAD|" "$GUARD_LSATTR_DB"
+    assert_failure
+    run rg -F "$gitdir/objects|" "$GUARD_LSATTR_DB"
+    assert_failure
+    # A second run is idempotent: the flag is already set, so nothing is toggled.
+    run bash "$runner"
+    assert_success
+}
+
+# --- Regression 29: the deploy gate runs a real commit for each identity ---
+
+@test "regression: deploy verification commits as root and as the confined identity" {
+    # git --version and rev-parse both passed while every brokered invocation
+    # failed, so a deploy gate that only runs them proves nothing about the
+    # paths that broke. The probe must exercise a hook subprocess that closes
+    # inherited descriptors, and the confined index rename.
+    local h="$GUARD_ROOT/scripts/lib/guard-host-exec.sh"
+    rg -qF 'guard_verify_commit_paths()' "$h" 2>"$DEVNULL"
+    rg -qF '_guard_commit_probe_repo()' "$h" 2>"$DEVNULL"
+    rg -qF 'guard_verify_commit_paths "$verify_user" "$WORKSPACE_ROOT" || return 1' "$h" 2>"$DEVNULL"
+    rg -qF '["git", "rev-parse", "--show-toplevel"], check=True, stdout=out' "$h" 2>"$DEVNULL"
+    rg -qF 'probe_git.py' "$h" 2>"$DEVNULL"
+    rg -qF 'probe: privileged commit' "$h" 2>"$DEVNULL"
+    rg -qF 'probe: confined commit' "$h" 2>"$DEVNULL"
+    # The probe hook must satisfy the broker's own policy-file verification.
+    rg -qF 'chattr +i "$hook"' "$h" 2>"$DEVNULL"
+    rg -qF 'probe: privileged stash' "$h" 2>"$DEVNULL"
+}
+
+# --- Regression 30: root stash needs its plumbing authorized structurally ---
+
+@test "regression: an approved porcelain's plumbing child is authorized, a typed one is not" {
+    # `git stash` is sudo-gated, so root may run it, but the builtin forks
+    # update-index / commit-tree / update-ref, which the unconditional block list
+    # denied even to root. `sudo git stash` was therefore impossible on this host.
+    local c="$GUARD_ROOT/git-guard/src/child.rs"
+    rg -qF 'pub(crate) fn internal_plumbing_approved' "$c" 2>"$DEVNULL"
+    rg -qF 'const INTERNAL_PLUMBING' "$c" 2>"$DEVNULL"
+    rg -qF '"stash", "merge", "rebase", "am", "pull"' "$c" 2>"$DEVNULL"
+    # Porcelain-equivalent verbs stay out of the exemption.
+    run rg -n '"reset"|"clean"|"gc"|"prune"' "$c"
+    assert_failure
+    local b="$GUARD_ROOT/git-guard/src/block.rs"
+    rg -qF 'crate::child::internal_plumbing_approved(subcommand, argv_os, client)' "$b" 2>"$DEVNULL"
+    # REQ-GGUARD-237: a brokered policy child's own parent is the guard, so the
+    # structural probe must resolve the requesting client's parentage instead.
+    rg -qF 'pub(crate) fn read_ppid_of(client: Option<i32>)' "$c" 2>"$DEVNULL"
+    rg -qF 'format!("/proc/{pid}/status")' "$c" 2>"$DEVNULL"
+    local m="$GUARD_ROOT/git-guard/src/main.rs"
+    rg -qF 'let client = brokered.map(|b| b.client);' "$m" 2>"$DEVNULL"
+    rg -qF 'block::check_categories(sub, argv_os, None, client)?;' "$m" 2>"$DEVNULL"
+    # The config block list is unchanged: the exemption is structural, never a
+    # policy exception.
+    local y="$GUARD_ROOT/config/git_guard_subcommands.yaml"
+    rg -qF '  - update-index' "$y" 2>"$DEVNULL"
+    rg -qF '  - commit-tree' "$y" 2>"$DEVNULL"
+    rg -qF '  - update-ref' "$y" 2>"$DEVNULL"
+    rg -qF 'internal_plumbing_requires_a_sealed_porcelain_parent' "$GUARD_ROOT/git-guard/src/block/checkout_tests.rs" 2>"$DEVNULL"
+    rg -qF 'read_ppid_of_selects_the_client_process' "$GUARD_ROOT/git-guard/src/block/checkout_tests.rs" 2>"$DEVNULL"
 }
