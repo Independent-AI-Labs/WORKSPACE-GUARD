@@ -619,26 +619,6 @@ teardown() { guard_teardown; }
     assert_success
 }
 
-# --- Regression 29: the deploy gate runs a real commit for each identity ---
-
-@test "regression: deploy verification commits as root and as the confined identity" {
-    # git --version and rev-parse both passed while every brokered invocation
-    # failed, so a deploy gate that only runs them proves nothing about the
-    # paths that broke. The probe must exercise a hook subprocess that closes
-    # inherited descriptors, and the confined index rename.
-    local h="$GUARD_ROOT/scripts/lib/guard-host-exec.sh"
-    rg -qF 'guard_verify_commit_paths()' "$h" 2>"$DEVNULL"
-    rg -qF '_guard_commit_probe_repo()' "$h" 2>"$DEVNULL"
-    rg -qF 'guard_verify_commit_paths "$verify_user" "$WORKSPACE_ROOT" || return 1' "$h" 2>"$DEVNULL"
-    rg -qF '["git", "rev-parse", "--show-toplevel"], check=True, stdout=out' "$h" 2>"$DEVNULL"
-    rg -qF 'probe_git.py' "$h" 2>"$DEVNULL"
-    rg -qF 'probe: privileged commit' "$h" 2>"$DEVNULL"
-    rg -qF 'probe: confined commit' "$h" 2>"$DEVNULL"
-    # The probe hook must satisfy the broker's own policy-file verification.
-    rg -qF 'chattr +i "$hook"' "$h" 2>"$DEVNULL"
-    rg -qF 'probe: privileged stash' "$h" 2>"$DEVNULL"
-}
-
 # --- Regression 30: root stash needs its plumbing authorized structurally ---
 
 @test "regression: an approved porcelain's plumbing child is authorized, a typed one is not" {

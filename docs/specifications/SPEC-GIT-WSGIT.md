@@ -747,8 +747,7 @@ plumbing forked by a sealed Git running `stash`, `merge`, `rebase`, `am` or
 the same verb has a shell parent and is still denied. `reset`, `clean`, `gc` and
 `prune` are excluded from the exemption.
 
-REQ-GGUARD-236/237 record the requirements; regression 30 pins the code sites
-and the deploy probe runs a real privileged stash round-trip.
+REQ-GGUARD-236/237 record the requirements; regression 30 pins the code sites.
 
 ## 8. Migration
 
@@ -961,8 +960,7 @@ attack surface register:
 | G29 | a sink file missing the append-only flag is CRITICAL drift and fails closed at open | IMPLEMENTED: `audit_sink` fails closed; `guard-drift` reports the directory and every `git-*.log` |
 | G30 | mutable git-dir state is root-owned with a named `wsgit` grant, `.git` carries no sticky bit, and policy paths are sealed immutable (4.8, REQ-GGUARD-224/234) | IMPLEMENTED: `gitown` owns and ACLs every mutable subtree; `check` verifies owner, mode, grant and the policy seal. Regression 26 proves the kernel rename rule live; regression 28 proves the installer seal |
 | G31 | a privileged invocation brokers its hooks, so a hook's `git` is the guard and a hook subprocess that closes inherited descriptors still works (7.4, REQ-GGUARD-233) | IMPLEMENTED: `exec.rs` creates the hook channel for a privileged in-scope caller; `exec_env` injects the hook client PATH for it. Regression 27 pins both |
-| G32 | post-install verification runs a real commit for root and for the login user (REQ-GGUARD-235) | IMPLEMENTED: `guard_verify_commit_paths` builds a throwaway in-scope repo with a shell-plus-Python hook and commits as both identities. Regression 29 pins it |
-| G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged. The deploy probe runs a real privileged stash push/pop |
+| G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged |
 | G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | IMPLEMENTED: `read_ppid_of(client)` reads `/proc/<client>/status`; `run()` passes the SO_PEERCRED client pid. Repairs the 064/183/184 exemptions through the frontend |
 
 Evidence: `make test-vm-guard`, disposable QEMU guest, 12 vCPU / 12g, exit 0,

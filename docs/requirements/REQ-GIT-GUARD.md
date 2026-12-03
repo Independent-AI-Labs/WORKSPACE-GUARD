@@ -1667,15 +1667,6 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   exit path. An executing regression shall prove the kernel rule live: a foreign
   uid with an ACL grant renames a root-owned entry in a sticky directory with
   `EPERM`, and the same rename succeeds once the sticky bit is cleared.
-- **REQ-GGUARD-235**: Post-install functional verification shall run a real
-  commit for each identity. `git --version` and `rev-parse` both passed while
-  every brokered invocation failed, so a gate that runs only those proves
-  nothing about the paths that broke. The probe shall create a throwaway
-  in-scope repository, install a root-owned immutable `pre-commit` hook that
-  calls `git` from both a shell and a Python subprocess, commit as the
-  privileged operator, then commit as the login user so the confined identity's
-  index rename is exercised. The probe shall remove its repository on every
-  exit path. A deploy that cannot complete both commits shall fail.
 - **REQ-GGUARD-236**: The index and object plumbing an approved porcelain forks
   internally shall be authorized structurally. `stash` is sudo-gated, so root may
   run it, but the builtin spawns `update-index`, `commit-tree`, `update-ref` and

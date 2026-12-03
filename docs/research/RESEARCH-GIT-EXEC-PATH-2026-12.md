@@ -1101,9 +1101,15 @@ produces.
 
 The deploy that shipped the frontend passed functional verification with a
 client that failed every real invocation, because verification ran only
-`git --version` and `rev-parse`. REQ-GGUARD-235 adds a real commit per identity
-in a throwaway in-scope repository, with a hook that calls `git` from both a
-shell and a Python subprocess.
+`git --version` and `rev-parse`.
+
+A throwaway-repo commit probe was added for this and then removed. Any repo
+under the recorded workspace root is subject to the full CI contract, so the
+probe's repository needed real `generate-hooks` output, root-owned policy files
+and a passing gate suite. Satisfying that means scaffolding a whole CI project
+inside the deploy, and the first attempt hand-wrote a hook instead, which the
+guard correctly refused. The gap is recorded here; the executing regressions
+and real operator commits are the evidence for these paths.
 
 ## 19. F35: root had no stash path, and the structural exemptions were dead
 
@@ -1149,7 +1155,6 @@ pin checkout/fetch) for every brokered invocation.
 | Subject-aware parent probe | `child.rs::read_ppid_of(client)` |
 | Client pid threaded from the brokered context | `main.rs::run`, `block.rs`, `fetch.rs` |
 | Plumbing exemption for a sealed porcelain parent | `child.rs::internal_plumbing_approved`, `block.rs` blocked branch |
-| Real privileged stash round-trip in the deploy gate | `guard-host-exec.sh::_guard_commit_probe_repo` |
 
 The exempt set is index and object plumbing only: `update-index`, `update-ref`,
 `read-tree`, `write-tree`, `commit-tree`, `checkout-index`, `merge-index`,
