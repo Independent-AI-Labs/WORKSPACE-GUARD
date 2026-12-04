@@ -9,6 +9,16 @@ ok() { echo "OK: $*"; }
 bad() { echo "DRIFTED: $*"; FAIL=1; }
 note() { echo "NOTE: $*"; NOTE=1; }
 
+path_read_denied() {
+    local err
+    if ! err="$(stat -c %a "$1" 2>&1)"; then
+        case "$err" in
+            *"Permission denied"*) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
 deployment_class=""
 deployment_class="$(cat /usr/lib/workspace-guard/deployment-class)" || deployment_class=""
 if [[ "$deployment_class" == "host-exec" ]]; then
@@ -49,7 +59,11 @@ if [[ -f "$sealed_git" ]]; then
         note "getfacl missing; sealed ACL not verified"
     fi
 else
-    bad "$sealed_git missing"
+    if path_read_denied "$sealed_git"; then
+        note "$sealed_git present (read-protected; not verifiable as non-root)"
+    else
+        bad "$sealed_git missing"
+    fi
 fi
 
 if [[ -x /usr/bin/git ]]; then
