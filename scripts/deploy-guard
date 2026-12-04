@@ -157,8 +157,29 @@ resolve_ssh_sock() {
         pid=$next
         hops=$((hops + 1))
     done
-    printf 'deploy-guard: WARNING: SUDO_USER=%s but no ancestor SSH_AUTH_SOCK; the owner fetch will fail with publickey\n' \
+    printf 'deploy-guard: WARNING: SUDO_USER=%s but no ancestor SSH_AUTH_SOCK; the root remote call will resolve the provisioned agent socket\n' \
         "$SUDO_USER" >&2
+}
+
+# The provisioned per-user agent is the canonical Git identity source on this
+# host (workspace-guard-ssh-agent@<owner>.service). An operator root shell may
+# have no agent anywhere in its ancestry, so resolve that socket explicitly.
+# ssh-agent checks the connecting peer with getpeereid and admits only the
+# owning wsgit identity and root (REQ-GGUARD-217). This is for the root-run
+# remote call only: the owner-side git is refused at connect, so handing it
+# this socket would fail. Prints the socket, or nothing plus a remediation.
+resolve_provisioned_sock() {
+    local agent_root=${GUARD_AGENT_ROOT:-/run/workspace-guard-agents}
+    local sock="$agent_root/$1/agent.sock"
+    if [[ -S $sock ]]; then
+        printf 'deploy-guard: using provisioned agent socket %s for the root remote call\n' \
+            "$sock" >&2
+        printf '%s\n' "$sock"
+        return 0
+    fi
+    printf 'deploy-guard: no SSH agent resolved and no provisioned socket at %s\n' "$sock" >&2
+    printf 'deploy-guard: start workspace-guard-ssh-agent@%s.service or export SSH_AUTH_SOCK\n' \
+        "$1" >&2
 }
 
 ssh_sock=$(resolve_ssh_sock)
@@ -186,8 +207,18 @@ chmod 0600 "$LOCK"
 # fails. ls-remote writes nothing: a fetch would have to write FETCH_HEAD and the
 # remote-tracking ref, which the ownership split assigns to the Git identity.
 root_remote_env=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*')
-if [[ -n $ssh_sock ]]; then
-    root_remote_env+=(SSH_AUTH_SOCK="$ssh_sock" GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
+# An operator root shell may have no agent anywhere in its ancestry. The
+# provisioned per-user agent is the canonical Git identity source on this host
+# (workspace-guard-ssh-agent@<owner>.service). ssh-agent admits only the owning
+# wsgit identity and root (REQ-GGUARD-217), so this root-run remote call is
+# admitted while the owner-side git above is not. Resolve it for the remote
+# call only; handing it to the owner would be refused at connect.
+remote_sock=$ssh_sock
+if [[ -z $remote_sock ]]; then
+    remote_sock=$(resolve_provisioned_sock "$owner")
+fi
+if [[ -n $remote_sock ]]; then
+    root_remote_env+=(SSH_AUTH_SOCK="$remote_sock" GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
 fi
 origin_head=$("${root_remote_env[@]}" git -C "$SOURCE_ROOT" ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')
 [[ -n $origin_head ]] || die "cannot resolve refs/heads/$BRANCH on origin"

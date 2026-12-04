@@ -272,5 +272,67 @@ _resolve_ssh_sock() {
 @test "deploy-guard ssh: warns instead of inventing a socket" {
     _resolve_ssh_sock agent "" /root ""
     assert_success
-    [ "$output" = "deploy-guard: WARNING: SUDO_USER=agent but no ancestor SSH_AUTH_SOCK; the owner fetch will fail with publickey" ]
+    [ "$output" = "deploy-guard: WARNING: SUDO_USER=agent but no ancestor SSH_AUTH_SOCK; the root remote call will resolve the provisioned agent socket" ]
+}
+
+# The provisioned resolver is exercised against a real bound unix socket, not a
+# path string: -S is the whole decision, so a regular file must not satisfy it.
+_provisioned_sock() {
+    run bash -c '
+        set -euo pipefail
+        DEPLOY="$1"; agent_root="$2"; owner="$3"; make_socket="$4"
+        sock="$agent_root/$owner/agent.sock"
+        mkdir -p "$agent_root/$owner"
+        agent_pid=""
+        if [ "$make_socket" = live ]; then
+            /usr/bin/ssh-agent -D -a "$sock" > "$agent_root/agent.out" 2>&1 &
+            agent_pid=$!
+            waited=0
+            while [ ! -S "$sock" ]; do
+                [ "$waited" -lt 100 ] || { echo "socket never appeared" >&2; exit 1; }
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+        elif [ "$make_socket" = regular ]; then
+            : > "$sock"
+        fi
+        source <(sed -n "/^die()/p;/^resolve_provisioned_sock()/,/^}/p" "$DEPLOY")
+        export GUARD_AGENT_ROOT="$agent_root"
+        rc=0
+        resolve_provisioned_sock "$owner" || rc=$?
+        if [ -n "$agent_pid" ]; then
+            stop_rc=0
+            kill "$agent_pid" 2>&1 || stop_rc=$?
+            [ "$stop_rc" -eq 0 ] || echo "agent stop rc=$stop_rc" >&2
+        fi
+        exit "$rc"
+    ' _ "$DEPLOY" "$1" "$2" "$3"
+}
+
+@test "deploy-guard ssh: a live provisioned socket is resolved for the root remote call" {
+    _provisioned_sock "$TEST_TMPDIR/agents" agent live
+    assert_success
+    assert_output --partial "$TEST_TMPDIR/agents/agent/agent.sock"
+    assert_output --partial "using provisioned agent socket"
+}
+
+@test "deploy-guard ssh: an absent provisioned socket names the service to start" {
+    _provisioned_sock "$TEST_TMPDIR/agents" agent absent
+    assert_success
+    assert_output --partial "no provisioned socket at $TEST_TMPDIR/agents/agent/agent.sock"
+    assert_output --partial "start workspace-guard-ssh-agent@agent.service"
+    refute_output --partial "using provisioned agent socket"
+}
+
+@test "deploy-guard ssh: a regular file at the socket path is not accepted" {
+    _provisioned_sock "$TEST_TMPDIR/agents" agent regular
+    assert_success
+    assert_output --partial "no provisioned socket at"
+    refute_output --partial "using provisioned agent socket"
+}
+
+@test "deploy-guard ssh: the provisioned socket goes to the root remote env only" {
+    grep -qF 'remote_sock=$(resolve_provisioned_sock "$owner")' "$DEPLOY"
+    grep -qF 'root_remote_env+=(SSH_AUTH_SOCK="$remote_sock"' "$DEPLOY"
+    grep -qF 'owner_git_env+=(SSH_AUTH_SOCK="$ssh_sock")' "$DEPLOY"
 }

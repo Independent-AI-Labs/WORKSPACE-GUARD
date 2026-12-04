@@ -63,6 +63,24 @@ if [ -z "$fetch_sock" ] && [ -n "${SUDO_USER:-}" ]; then
         hops=$((hops + 1))
     done
 fi
+# An operator root shell may have no agent anywhere in its ancestry. The
+# provisioned per-user agent is the canonical Git identity source on this host
+# (workspace-guard-ssh-agent@<owner>.service). Its socket admits only the owning
+# wsgit identity and root, because ssh-agent checks the peer with getpeereid
+# (REQ-GGUARD-217). This fetch runs as root, so it is admitted; the unprivileged
+# checkout owner is not, which is why the owner-side git cannot use it.
+if [ -z "$fetch_sock" ]; then
+    provisioned_sock="/run/workspace-guard-agents/$owner/agent.sock"
+    if [ -S "$provisioned_sock" ]; then
+        fetch_sock="$provisioned_sock"
+    else
+        printf 'guard-deploy-stage: no SSH agent resolved and no provisioned socket at %s\n' \
+            "$provisioned_sock" >&2
+        printf 'guard-deploy-stage: start workspace-guard-ssh-agent@%s.service or export SSH_AUTH_SOCK\n' \
+            "$owner" >&2
+    fi
+fi
+
 fetch_env=(env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*')
 if [ -n "$fetch_sock" ]; then
     fetch_env+=(SSH_AUTH_SOCK="$fetch_sock" GIT_SSH_COMMAND='ssh -o IdentitiesOnly=no')
