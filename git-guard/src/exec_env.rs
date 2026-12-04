@@ -141,9 +141,16 @@ where
     // built-in exec path to a hook's PATH, where `git` is the capless exec
     // client demanding an inherited descriptor that a hook subprocess closes.
     // Brokering its hooks gives them the caller-domain HOOK_PATH, where `git`
-    // resolves to the guard (REQ-GGUARD-233).
+    // resolves to the guard (REQ-GGUARD-233). The confined child additionally
+    // needs the capless exec path ahead of /usr/bin, because Git resolves some
+    // helpers by PATH and /usr/bin/git-upload-pack symlinks to the guard.
     #[cfg(feature = "capability-mode")]
-    if wsgit_drop || hook_brokered {
+    if wsgit_drop {
+        env_map.insert(
+            OsString::from("PATH"),
+            OsString::from(crate::execbroker::CONFINED_PATH),
+        );
+    } else if hook_brokered {
         env_map.insert(
             OsString::from("PATH"),
             OsString::from(crate::hookbroker::HOOK_CLIENT_PATH),
@@ -283,8 +290,11 @@ mod tests {
         // Confined drop: the guard-owned PATH replaces the caller's, so hook
         // shebangs resolve to the capless broker client.
         let got = envp_from(caller(), false, true, false, false, false);
-        assert_eq!(value(&got, "PATH").as_deref(), Some(want));
-        // A privileged operator whose hooks are brokered gets the same PATH, so
+        assert_eq!(
+            value(&got, "PATH").as_deref(),
+            Some(crate::execbroker::CONFINED_PATH)
+        );
+        // A privileged operator whose hooks are brokered gets the hook PATH, so
         // a hook's `git` is the guard rather than the capless exec client.
         let root = envp_from(caller(), true, false, true, false, false);
         assert_eq!(value(&root, "PATH").as_deref(), Some(want));
@@ -300,6 +310,39 @@ mod tests {
         // Without the confined drop there is no injected PATH at all.
         let plain = envp_from(caller(), false, false, false, false, false);
         assert!(value(&plain, "PATH").is_none());
+    }
+
+    #[cfg(feature = "capability-mode")]
+    #[test]
+    fn confined_path_reaches_the_capless_exec_path_before_usr_bin() {
+        // Git spawns `git-upload-pack` for the local transport by PATH lookup.
+        // /usr/bin/git-upload-pack symlinks to the capability-bearing guard,
+        // which a confined identity cannot execve (EPERM). The PATH this code
+        // actually injects must therefore reach GIT_CORE_PATH first.
+        let caller = || {
+            [("PATH", "/tmp/evil-bin")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let got = envp_from(caller(), false, true, false, false, false);
+        let path = got
+            .iter()
+            .find_map(|e| e.to_string_lossy().strip_prefix("PATH=").map(str::to_owned))
+            .expect("confined child gets a PATH");
+        let components: Vec<&str> = path.split(':').collect();
+        let exec_at = components
+            .iter()
+            .position(|c| *c == crate::execbroker::GIT_CORE_PATH)
+            .expect("the capless exec path is on the confined PATH");
+        let usr_bin_at = components
+            .iter()
+            .position(|c| *c == "/usr/bin")
+            .expect("/usr/bin is on the confined PATH");
+        assert!(
+            exec_at < usr_bin_at,
+            "the exec path must precede /usr/bin so git-upload-pack resolves to \
+             the capless client, not the guard: {path}"
+        );
     }
 
     #[cfg(feature = "capability-mode")]

@@ -609,13 +609,15 @@ teardown() { guard_teardown; }
     # every interpreter-spawned git call in a root hook died with exit 126.
     local x="$GUARD_ROOT/git-guard/src/exec.rs"
     rg -qF '(None, Some(_)) if privileged && in_scope' "$x" 2>"$DEVNULL"
-    rg -qF 'hook_brokered' "$x" 2>"$DEVNULL"
+    # The PATH values themselves are asserted by the unit tests that call
+    # build_envp and compare what it injects for each caller class, including
+    # that the confined PATH reaches the capless exec path before /usr/bin.
     local e="$GUARD_ROOT/git-guard/src/exec_env.rs"
-    rg -qF 'if wsgit_drop || hook_brokered' "$e" 2>"$DEVNULL"
-    # The exec path stays confined-only: root keeps Git's built-in dispatch, so
-    # helper mediation and the exec-allow audit are unchanged.
-    rg -qF 'if !privileged && wsgit_drop' "$e" 2>"$DEVNULL"
     rg -qF 'confined_git_gets_the_guard_owned_hook_path' "$e" 2>"$DEVNULL"
+    rg -qF 'confined_path_reaches_the_capless_exec_path_before_usr_bin' "$e" 2>"$DEVNULL"
+    local g="$GUARD_ROOT/git-guard"
+    (cd "$g" && CARGO_TARGET_DIR="$g/target/agent" \
+        cargo test --quiet --bins exec_env::tests::confined) || return 1
     # The broker runs the hook in the caller domain, where git is the guard.
     local h="$GUARD_ROOT/git-guard/src/hookbroker/run.rs"
     rg -qF 'cmd.env("PATH", HOOK_PATH)' "$h" 2>"$DEVNULL"

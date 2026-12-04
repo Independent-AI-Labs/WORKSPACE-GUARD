@@ -40,6 +40,14 @@ use request::{recv_request, Request};
 /// The Git exec path. Every `git-*` helper here is a symlink to `git`, which the
 /// installer fills with the capless client rather than the guarded binary.
 pub const GIT_CORE_PATH: &str = "/usr/lib/git-core";
+/// PATH for the confined Git child. Git resolves some helpers by PATH instead
+/// of GIT_EXEC_PATH: the local transport spawns `git-upload-pack` that way, and
+/// `/usr/bin/git-upload-pack` is a dpkg symlink to the capability-bearing guard.
+/// A confined identity has an empty bounding set, so execve of that guard fails
+/// with EPERM under the capability-dumb safety check (capabilities(7)). The
+/// capless exec path therefore precedes `/usr/bin`. Hook execution is unaffected:
+/// the broker runs hooks in the caller domain under its own HOOK_PATH.
+pub const CONFINED_PATH: &str = "/usr/lib/workspace-guard/hookbin:/usr/lib/git-core:/usr/bin:/bin";
 /// Guard-owned descriptor number naming the inherited socket.
 pub const EXEC_FD_ENV: &str = "WORKSPACE_GUARD_EXEC_FD";
 const MAGIC: &str = "WSGE1";
