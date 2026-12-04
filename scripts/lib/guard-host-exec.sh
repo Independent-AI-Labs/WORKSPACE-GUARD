@@ -295,6 +295,10 @@ install_guard_git_core_frontend() {
     guard_strip_file_caps "$distrib" || return 1
     guard_install_exec_client || return 1
     log_info "Guarded git exec path: $core is the capless exec client"
+    # dpkg's /usr/bin/git-* helper symlinks resolve to the guarded binary, and
+    # Git's local transport reaches them through the default search path with no
+    # PATH in the child environment. Repoint them at the capless client too.
+    guard_install_exec_helper_links || return 1
 }
 
 install_guard_host_exec() {

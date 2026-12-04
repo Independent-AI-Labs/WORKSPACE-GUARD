@@ -66,8 +66,10 @@ case "$cmd" in
                 mv "$tmp" "$db"
             fi
         fi
-        # --rename: move $path to the divert target
-        if [ "$rename" -eq 1 ] && [ -f "$path" ] && [ -n "$divert" ]; then
+        # --rename: move $path to the divert target. rename() acts on the link
+        # itself, so a symlink is moved even when its target is relative and
+        # would dangle at the destination.
+        if [ "$rename" -eq 1 ] && { [ -e "$path" ] || [ -L "$path" ]; } && [ -n "$divert" ]; then
             mv "$path" "$divert" 2>"$nulldev" || true
         fi
         ;;
@@ -91,7 +93,7 @@ case "$cmd" in
             mv "$tmp" "$db"
         fi
         # --rename: restore the divert target back to $path
-        if [ "$rename" -eq 1 ] && [ -n "$target" ] && [ -f "$target" ]; then
+        if [ "$rename" -eq 1 ] && [ -n "$target" ] && { [ -e "$target" ] || [ -L "$target" ]; }; then
             mv "$target" "$path" 2>"$nulldev" || exit 1
         fi
         ;;

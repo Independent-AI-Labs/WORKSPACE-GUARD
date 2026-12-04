@@ -554,6 +554,78 @@ teardown() { guard_teardown; }
     [[ "$(cat "$core")" == "real-git" ]]
 }
 
+# --- Regression 25c: dpkg's /usr/bin/git-* helper symlinks ---
+
+# Git's local transport spawns git-upload-pack with a replacement child
+# environment carrying no PATH, so execvp searches the default /bin:/usr/bin.
+# dpkg ships those helpers as symlinks to `git`, which the guard replaces with
+# the capability-bearing binary. A confined identity cannot execve it (EPERM),
+# so every local clone and fetch died with "cannot exec 'git-upload-pack ...':
+# Operation not permitted". No PATH or GIT_EXEC_PATH the guard injects reaches
+# this lane; the symlinks themselves must resolve to the capless exec client.
+
+_guard_helper_fixture() {
+    mkdir -p "$TEST_TMPDIR/bin" "$TEST_TMPDIR/pkg" "$TEST_TMPDIR/core"
+    printf 'guarded-git\n' > "$TEST_TMPDIR/bin/git"
+    printf 'exec-client\n' > "$TEST_TMPDIR/core/git"
+    chmod 0755 "$TEST_TMPDIR/bin/git" "$TEST_TMPDIR/core/git"
+    local n
+    for n in git-upload-pack git-receive-pack git-upload-archive; do
+        ln -s git "$TEST_TMPDIR/bin/$n"
+    done
+}
+
+_guard_helper_runner() {
+    local runner="$TEST_TMPDIR/helper-runner.sh"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf 'source "%s/scripts/install-git-guard" || exit 90\n' "$GUARD_ROOT"
+        printf 'export GUARD_EXEC_HELPER_BIN_DIR="%s"\n' "$TEST_TMPDIR/bin"
+        printf 'export GUARD_SEALED_PKG_DIR="%s"\n' "$TEST_TMPDIR/pkg"
+        printf 'export GUARD_GIT_CORE_PATH="%s"\n' "$TEST_TMPDIR/core/git"
+        printf '%s\n' "$1"
+    } > "$runner"
+    printf '%s' "$runner"
+}
+
+@test "regression: a helper symlink to the guarded binary fails the exec-helper predicate" {
+    _guard_helper_fixture
+    run bash "$(_guard_helper_runner 'guard_exec_helper_links_ok')"
+    assert_failure
+}
+
+@test "regression: the dpkg git helper symlinks are repointed at the capless exec client" {
+    _guard_helper_fixture
+    run bash "$(_guard_helper_runner 'guard_install_exec_helper_links')"
+    assert_success
+    local n
+    for n in git-upload-pack git-receive-pack git-upload-archive; do
+        [[ "$(readlink "$TEST_TMPDIR/bin/$n")" == "$TEST_TMPDIR/core/git" ]]
+        # The dpkg original is preserved, so an uninstall can restore it. It is
+        # a relative symlink, so it dangles in the pkg dir; test the link itself.
+        [[ -L "$TEST_TMPDIR/pkg/$n" ]]
+        run dpkg-divert --list "$TEST_TMPDIR/bin/$n"
+        assert_output --partial "$TEST_TMPDIR/pkg/$n"
+    done
+    run bash "$(_guard_helper_runner 'guard_exec_helper_links_ok')"
+    assert_success
+}
+
+@test "regression: restoring the helper symlinks returns the dpkg originals" {
+    _guard_helper_fixture
+    run bash "$(_guard_helper_runner 'guard_install_exec_helper_links')"
+    assert_success
+    run bash "$(_guard_helper_runner 'guard_restore_exec_helper_links')"
+    assert_success
+    local n
+    for n in git-upload-pack git-receive-pack git-upload-archive; do
+        [[ "$(readlink "$TEST_TMPDIR/bin/$n")" == "git" ]]
+        [[ ! -e "$TEST_TMPDIR/pkg/$n" ]]
+        run dpkg-divert --list "$TEST_TMPDIR/bin/$n"
+        assert_output ""
+    done
+}
+
 # --- Regression 26: the sticky bit refuses the confined index rename ---
 
 @test "regression: a sticky git dir refuses the confined rename of a root-owned index" {

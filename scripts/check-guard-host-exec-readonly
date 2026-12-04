@@ -121,6 +121,28 @@ else
     note "/usr/lib/git-core/git absent; exec-path guard not applicable"
 fi
 
+# dpkg's /usr/bin/git-* helper symlinks must resolve to the capless exec client.
+# Git's local transport reaches them through the default search path with no
+# PATH in the child environment, so a symlink to the guarded binary gives a
+# confined caller EPERM and breaks every local clone and fetch.
+for _helper in git-upload-pack git-receive-pack git-upload-archive; do
+    _link="/usr/bin/$_helper"
+    if [[ ! -e "$_link" && ! -L "$_link" ]]; then
+        note "$_link absent; helper repoint not applicable"
+        continue
+    fi
+    if [[ "$(readlink "$_link")" == "/usr/lib/git-core/git" ]]; then
+        ok "$_link resolves to the capless exec client"
+    else
+        bad "$_link does not resolve to the capless exec client"
+    fi
+    if dpkg-divert --list "$_link" | grep -q "sealed/pkg/$_helper\$"; then
+        ok "dpkg diversion active for $_link"
+    else
+        bad "dpkg diversion missing for $_link"
+    fi
+done
+
 if [[ -f /etc/apt/apt.conf.d/99workspace-guard ]]; then
     ok "apt post-invoke hook present"
 else

@@ -127,6 +127,11 @@ guard_is_installed() {
 }
 
 _restore_stock_git() {
+    # Restore the dpkg helper symlinks first, so none dangles while the capless
+    # client they point at is being replaced.
+    if _has_func guard_restore_exec_helper_links; then
+        guard_restore_exec_helper_links || return 1
+    fi
     # Restore the exec path BEFORE the /usr/bin/git diversion. /usr/lib/git-core/git
     # holds the capless exec client, which demands a broker descriptor no stock Git
     # run supplies. Removing the diversion first leaves stock git dispatching every
@@ -200,6 +205,9 @@ uninstall_guard() {
         if [[ -x /usr/bin/git ]]; then
             _guard_attempt setcap -r /usr/bin/git
         fi
+        if _has_func guard_restore_exec_helper_links; then
+            guard_restore_exec_helper_links || return 1
+        fi
         _restore_git_core
         log_info "Cleanup complete (provision state preserved)"
         git --version
@@ -213,6 +221,9 @@ uninstall_guard() {
 
 rollback_guard() {
     log_warn "Installation failed: rolling back..."
+    if _has_func guard_restore_exec_helper_links; then
+        guard_restore_exec_helper_links || log_error "exec helper restore failed during rollback"
+    fi
     # Restore the exec path first, while the sealed tree still holds the restore
     # source. This used to run last, after the artifact cleanup below had already
     # deleted /usr/lib/workspace-guard, so the sealed original was gone and the
@@ -318,6 +329,8 @@ source "$_SCRIPT_DIR/lib/guard-install-verify.sh" || exit 1
 source "$_SCRIPT_DIR/lib/guard-install.sh" || exit 1
 # shellcheck source=lib/guard-wsgit.sh
 source "$_SCRIPT_DIR/lib/guard-wsgit.sh" || exit 1
+# shellcheck source=lib/guard-exec-helpers.sh
+source "$_SCRIPT_DIR/lib/guard-exec-helpers.sh" || exit 1
 
 install_guard() {
     build_guard_binary || return 1
