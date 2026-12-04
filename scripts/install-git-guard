@@ -69,7 +69,21 @@ _restore_git_core() {
     elif [[ -f "$distrib" ]]; then
         restorable=1
     fi
-    if [[ $restorable -eq 1 && ( -L "$core" || -f "$core" ) ]]; then
+    if [[ $restorable -eq 0 ]]; then
+        # Nothing to restore from. Claiming success here is the defect: the exec
+        # path could still hold the capless client, which demands a broker
+        # descriptor no stock Git run supplies, and every git-* helper would
+        # dispatch to it. Fail loudly when the guard is installed, since that
+        # means the exec path was guarded and its restore source is missing.
+        if guard_is_installed; then
+            log_error "cannot restore the exec path: no diversion and no sealed original for $core"
+            log_error "Reinstall git: sudo apt install --reinstall git"
+            return 1
+        fi
+        log_info "Exec path already stock: $core"
+        return 0
+    fi
+    if [[ -L "$core" || -f "$core" ]]; then
         rm -f "$core"
     fi
     if _git_core_divert_is_active "$core" "$distrib"; then
@@ -80,15 +94,13 @@ _restore_git_core() {
     elif [[ -f "$distrib" && ! -e "$core" ]]; then
         mv -f "$distrib" "$core"
     fi
-    if [[ $restorable -eq 1 && ! -e "$core" ]]; then
+    if [[ ! -e "$core" ]]; then
         log_error "exec path missing after restore: $core"
         return 1
     fi
-    if [[ -e "$core" ]]; then
-        chown root:root "$core"
-        chmod 0755 "$core"
-        _guard_attempt setcap -r "$core"
-    fi
+    chown root:root "$core"
+    chmod 0755 "$core"
+    _guard_attempt setcap -r "$core"
     if [[ -e "$distrib" ]]; then
         _guard_attempt setcap -r "$distrib"
     fi
@@ -115,9 +127,16 @@ guard_is_installed() {
 }
 
 _restore_stock_git() {
+    # Restore the exec path BEFORE the /usr/bin/git diversion. /usr/lib/git-core/git
+    # holds the capless exec client, which demands a broker descriptor no stock Git
+    # run supplies. Removing the diversion first leaves stock git dispatching every
+    # helper to that client, so any failure in between breaks all git subcommands.
+    # The failure must propagate: reporting a restored exec path that is still the
+    # client is worse than reporting nothing.
+    _restore_git_core || return 1
     if _has_chattr; then
-        test -f /usr/bin/git       && chattr -i /usr/bin/git
-        test -f /usr/lib/workspace-guard/sealed/git && chattr -i /usr/lib/workspace-guard/sealed/git
+        [[ -f /usr/bin/git ]] && _guard_attempt chattr -i /usr/bin/git
+        [[ -f /usr/lib/workspace-guard/sealed/git ]] && _guard_attempt chattr -i /usr/lib/workspace-guard/sealed/git
     fi
     rm -f /usr/bin/git
     if divert_is_active; then
@@ -141,7 +160,6 @@ _restore_stock_git() {
         log_error "Reinstall git: sudo apt install --reinstall git"
         return 1
     fi
-    _restore_git_core
     return 0
 }
 
@@ -195,6 +213,11 @@ uninstall_guard() {
 
 rollback_guard() {
     log_warn "Installation failed: rolling back..."
+    # Restore the exec path first, while the sealed tree still holds the restore
+    # source. This used to run last, after the artifact cleanup below had already
+    # deleted /usr/lib/workspace-guard, so the sealed original was gone and the
+    # capless client was left in the exec path.
+    _restore_git_core || log_error "exec path restore failed during rollback"
     if _has_chattr; then
         if [[ -f /usr/bin/git ]]; then
             status=0; chattr -i /usr/bin/git || status=$?
@@ -241,7 +264,6 @@ rollback_guard() {
     else
         rm -rf /usr/lib/workspace-guard
     fi
-    _restore_git_core
 }
 
 _run_guard_install_with_drift_check() {

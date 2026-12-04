@@ -509,6 +509,51 @@ teardown() { guard_teardown; }
     assert_output ""
 }
 
+# --- Regression 25b: a restore with no source must fail, never claim success ---
+
+@test "regression: an unrestoreable exec path fails instead of reporting Restored" {
+    # _restore_git_core used to fall through to chown/chmod and log "Restored"
+    # when neither a diversion nor a sealed original existed. The capless client
+    # stayed in the exec path, chmodded 0755, and the uninstall reported success.
+    # Every git-* helper then resolved to a client demanding a broker descriptor.
+    local core="$TEST_TMPDIR/core/git" distrib="$TEST_TMPDIR/pkg/git-core/git"
+    local runner="$TEST_TMPDIR/run-nosource.sh"
+    mkdir -p "$(dirname "$core")" "$(dirname "$distrib")"
+    printf 'exec-client\n' > "$core"
+    chmod 0755 "$core"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf 'source "%s/scripts/install-git-guard" || exit 90\n' "$GUARD_ROOT"
+        printf '%s\n' 'guard_is_installed() { return 0; }'
+        printf '_restore_git_core "%s" "%s"\n' "$core" "$distrib"
+    } > "$runner"
+    run bash "$runner"
+    assert_failure
+    assert_output --partial "cannot restore the exec path"
+    refute_output --partial "Restored $core"
+    # The client must be left alone, not legitimised with a fresh mode.
+    [[ "$(cat "$core")" == "exec-client" ]]
+}
+
+@test "regression: a stock exec path with no guard installed is a clean no-op" {
+    local core="$TEST_TMPDIR/core/git" distrib="$TEST_TMPDIR/pkg/git-core/git"
+    local runner="$TEST_TMPDIR/run-stock.sh"
+    mkdir -p "$(dirname "$core")" "$(dirname "$distrib")"
+    printf 'real-git\n' > "$core"
+    chmod 0755 "$core"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf 'source "%s/scripts/install-git-guard" || exit 90\n' "$GUARD_ROOT"
+        printf '%s\n' 'guard_is_installed() { return 1; }'
+        printf '_restore_git_core "%s" "%s"\n' "$core" "$distrib"
+    } > "$runner"
+    run bash "$runner"
+    assert_success
+    assert_output --partial "Exec path already stock"
+    refute_output --partial "Restored $core"
+    [[ "$(cat "$core")" == "real-git" ]]
+}
+
 # --- Regression 26: the sticky bit refuses the confined index rename ---
 
 @test "regression: a sticky git dir refuses the confined rename of a root-owned index" {
