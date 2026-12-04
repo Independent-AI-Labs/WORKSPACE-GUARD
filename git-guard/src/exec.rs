@@ -5,6 +5,8 @@
 //! the exec itself. Callers keep one import site through the re-exports below.
 
 mod contract;
+#[cfg(feature = "capability-mode")]
+mod mountns;
 mod privilege;
 
 pub use contract::check_workspace_ci_contract;
@@ -215,6 +217,18 @@ pub fn execve_real_git(
     let (status_read, status_write) = nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|_| {
         GuardError::GuardUnavailable("failed to create the child status pipe".to_string())
     })?;
+    // The confined child cannot exec the capability-bearing shell that Git's
+    // local transport spawns by absolute path. Validate the bind here, in the
+    // parent, and let the child create its own private mount view after fork.
+    // The parent keeps the real shell: it runs brokered hooks through /bin/bash,
+    // and a hook reaching for `sh` must find a working shell.
+    #[cfg(feature = "capability-mode")]
+    let shell_view = if wsgit_target.is_some() {
+        Some(mountns::prepare()?)
+    } else {
+        None
+    };
+
     // Post-fork child work uses only async-signal-safe primitives: fork and
     // _exit come from linux_ffi; the fixed status write and execve go through
     // nix's safe API. Nothing in the child allocates, formats, locks, or
@@ -223,6 +237,15 @@ pub fn execve_real_git(
         Err(_) => Err(GuardError::GitOriginalMissing),
         Ok(None) => {
             drop(status_read);
+            // Before the capability drop: unshare needs CAP_SYS_ADMIN, and the
+            // drop empties the bounding set and sets no_new_privs.
+            #[cfg(feature = "capability-mode")]
+            if let Some(view) = shell_view.as_ref() {
+                if mountns::apply(view).is_err() {
+                    let _ = nix::unistd::write(&status_write, &[CHILD_SETUP_CAP_FAIL]);
+                    crate::linux_ffi::exit_now(CHILD_SETUP_EXIT);
+                }
+            }
             let setup = match wsgit_target {
                 Some((uid, gid)) => crate::wsgit::drop_to_wsgit(uid, gid),
                 None => clear_child_inheritable(),

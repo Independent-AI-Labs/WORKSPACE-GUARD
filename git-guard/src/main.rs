@@ -157,13 +157,14 @@ fn check_privileges() -> Result<(), GuardError> {
 }
 
 #[cfg(not(feature = "root-only"))]
-const REQUIRED_WORKLOAD_CAPS: [caps::Capability; 6] = [
+const REQUIRED_WORKLOAD_CAPS: [caps::Capability; 7] = [
     caps::Capability::CAP_SETPCAP,
     caps::Capability::CAP_CHOWN,
     caps::Capability::CAP_DAC_OVERRIDE,
     caps::Capability::CAP_FOWNER,
     caps::Capability::CAP_SETUID,
     caps::Capability::CAP_SETGID,
+    caps::Capability::CAP_SYS_ADMIN,
 ];
 
 #[cfg(not(feature = "root-only"))]
@@ -277,10 +278,10 @@ fn check_privileges() -> Result<(), GuardError> {
         }
     }
     if !missing.is_empty() {
-        let caps_list = "cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid";
         let hint = deployment_class_hint(class);
         return Err(GuardError::MissingCapabilities(format!(
-            "FATAL: missing workload capabilities ({caps_list}); missing: [{}]. {hint}",
+            "FATAL: missing workload capabilities ({}); missing: [{}]. {hint}",
+            crate::exit_class::WORKLOAD_CAP_NAMES,
             missing.join(", ")
         )));
     }

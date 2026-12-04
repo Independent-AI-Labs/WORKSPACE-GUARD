@@ -59,7 +59,9 @@ pub fn fork() -> io::Result<Option<i32>> {
     // fork-without-atfork-handler semantics the guard depends on. The process
     // is single-threaded, so the child sees a consistent address space. The
     // child branch performs only the async-signal-safe calls listed above;
-    // this is the contract the whole module exists to localise.
+    // this is the contract the whole module exists to localise. The confined
+    // child additionally calls unshare_mount_ns, mount_root_private and
+    // bind_mount, which are equally allocation-free.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         Err(io::Error::last_os_error())
@@ -187,6 +189,72 @@ fn cpath(path: &std::path::Path) -> io::Result<CString> {
     use std::os::unix::ffi::OsStrExt;
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul byte in path"))
+}
+
+/// Create a new mount namespace for the calling process.
+///
+/// Requires `CAP_SYS_ADMIN`, so it must run before the capability drop.
+/// Async-signal-safe: one syscall with an integer flags word, no allocation.
+#[cfg(feature = "capability-mode")]
+pub fn unshare_mount_ns() -> io::Result<()> {
+    // SAFETY: unshare(2) takes an integer flags word and no pointer argument.
+    // CLONE_NEWNS is a libc constant naming the mount-namespace flag. No memory
+    // is read or written through a pointer; the return is 0 or -1 with errno.
+    let rc = unsafe { libc::unshare(libc::CLONE_NEWNS) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Mark every mount in the calling namespace private, so a later bind cannot
+/// propagate to the host peer group. Async-signal-safe: one syscall on a static
+/// NUL-terminated target, no allocation.
+#[cfg(feature = "capability-mode")]
+pub fn mount_root_private() -> io::Result<()> {
+    // SAFETY: mount(2) is called with a NULL source, the static NUL-terminated
+    // literal "/" as target, a NULL filesystem type, MS_REC|MS_PRIVATE flags and
+    // NULL data. The target pointer is valid for the call and is only read by
+    // the kernel. For a propagation change the source, fstype and data arguments
+    // are ignored, so NULL is the documented value. Return is 0 or -1/errno.
+    let rc = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bind `source` over `target` in the calling mount namespace.
+///
+/// Async-signal-safe: one syscall on two caller-owned NUL-terminated strings, no
+/// allocation. A nonzero return is a failure, never an unreported no-op.
+#[cfg(feature = "capability-mode")]
+pub fn bind_mount(source: &CStr, target: &CStr) -> io::Result<()> {
+    // SAFETY: `source` and `target` are live NUL-terminated C strings valid for
+    // the call, and the kernel only reads them. The filesystem type and data
+    // arguments are NULL, which mount(2) documents as ignored for MS_BIND.
+    // Flags are the constant MS_BIND. Return is 0 or -1 with errno set.
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Terminate the calling process immediately, without running destructors,

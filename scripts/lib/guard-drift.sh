@@ -8,7 +8,11 @@
 # shellcheck source=guard-wsgit.sh
 source "${BASH_SOURCE[0]%/*}/guard-wsgit.sh" || return 1
 
-GUARD_WORKLOAD_FILE_CAP_STRING='cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep'
+# cap_sys_admin is held only to unshare a private mount namespace for the
+# confined Git child, where a capless client is bound over the guarded shell so
+# Git's local transport can exec /bin/sh (SPEC-GIT-WSGIT 7.6). The namespace dies
+# with the guard process; no host mount is ever changed.
+GUARD_WORKLOAD_FILE_CAP_STRING='cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid,cap_sys_admin=ep'
 GUARD_GIT_SSH_WRAPPER_CAP_STRING=''
 
 _guard_state_dir() {

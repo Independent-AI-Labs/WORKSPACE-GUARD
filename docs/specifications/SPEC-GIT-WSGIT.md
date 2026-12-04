@@ -61,7 +61,7 @@ write root-owned policy files.
 Guard file capabilities (`/usr/bin/git`):
 
 ```
-cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep
+cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid,cap_sys_admin=ep
 ```
 
 `sealed/git` and `git-ssh-wrapper` carry **no** file capability.
@@ -69,7 +69,9 @@ cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep
 The guard keeps `cap_chown`, `cap_fowner` and `cap_dac_override` for the
 ownership lock and reconcile passes, which run in the guard process rather than
 in Git. `cap_setpcap` is required to drop the bounding set. `cap_setuid` and
-`cap_setgid` are required for the switch.
+`cap_setgid` are required for the switch. `cap_sys_admin` is required only to
+unshare the private mount namespace that gives the confined child an execable
+`/bin/sh` (section 7.6); it is never loaned onward.
 
 ### 3.1 Child exec sequence
 
@@ -787,6 +789,57 @@ the same verb has a shell parent and is still denied. `reset`, `clean`, `gc` and
 
 REQ-GGUARD-236/237 record the requirements; regression 30 pins the code sites.
 
+### 7.6 The local transport shell (implemented)
+
+Git's local transport does not spawn `git-upload-pack` directly. `connect.c`
+builds the command string `git-upload-pack '<path>'` and sets `use_shell`, so the
+child execs an **absolute** `/bin/sh` with `-c`. Neither `PATH` nor `GIT_EXEC_PATH` nor
+the `git-*` helper symlinks can reach an absolute path, and `file://` and
+`--no-local` take the same shell route. `ext::` is refused by the protocol
+allowlist.
+
+That shell is the capability-bearing guard. The confined `wsgit` identity has an
+empty bounding set, so the kernel refuses execve with `EPERM` under the
+capability-dumb safety check, and the clone dies with
+`cannot exec 'git-upload-pack ...': Operation not permitted`.
+
+The guard therefore gives the confined child a private view of that one path:
+
+1. In the **parent**, `exec::mountns::prepare` validates that
+   `/usr/lib/git-core/git` is a root-owned regular file and resolves `/bin/sh`
+   through its symlinks to the real file (`/usr/bin/dash`). Both ends are
+   guard-owned trust boundaries; a caller-writable one is refused.
+2. In the **child**, after fork and **before** the capability drop,
+   `exec::mountns::apply` issues three allocation-free syscalls through
+   `linux_ffi`: `unshare(CLONE_NEWNS)`, `mount("/", MS_REC|MS_PRIVATE)`, and
+   `mount(client, target, MS_BIND)`. Propagation is made private first so the
+   bind can never reach the host peer group.
+3. The child execs `/bin/sh`, which is now the capless exec client. `sh_lane`
+   recognises exactly a shell `-c` operand of the form `<helper> '<path>'` for
+   `git-upload-pack`,
+   `git-receive-pack` and `git-upload-archive`, decodes Git's `sq_quote_buf`
+   escaping, and forwards `[helper, path]` as an ordinary brokered exec. Any
+   other command shape is refused: the client is not a shell and never becomes a
+   general command channel.
+4. The parent runs the full engine on that argv, so policy is enforced there.
+   `args.rs` treats the helper's directory operand as the repo location, because
+   real Git enters that directory itself and the ownership lock must target the
+   same repository rather than the caller's enclosing one.
+
+The namespace is created in the child, never the parent. The parent keeps the
+real shell because it executes brokered hooks through `/bin/bash`, and a hook
+that reaches for `sh` must find a working shell rather than a client with no
+channel. The namespace dies with the child: no host mount, diversion or file is
+changed, and there is nothing to uninstall or roll back.
+
+`cap_sys_admin` is added to the workload file-capability set solely for
+`unshare(CLONE_NEWNS)`. It is never loaned to the child, whose bounding set is
+emptied immediately afterwards.
+
+Proof is a live in-scope clone: the destination must be inside the protected
+tree, because an out-of-scope destination runs unconfined as the calling uid and
+would pass without exercising any of this.
+
 ## 8. Migration
 
 Provisioning performs, per repository inside the recorded workspace root:
@@ -945,7 +998,7 @@ of the same failure**. They form one diagnosis.
    regression.
 2. **EPERM.** With the ACL granted, the errno changed to `Operation not
    permitted`. `/usr/bin/git` carries
-   `cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap=ep`.
+    `cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap,cap_sys_admin=ep`.
    The effective bit makes it capability-dumb, and the confined child's
    bounding set is empty, so `P'(permitted)` cannot cover `F(permitted)` and
    execve fails. No permission change can alter this.

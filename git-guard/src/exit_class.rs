@@ -11,6 +11,10 @@
 
 use crate::GuardError;
 
+/// The workload file-capability set, named once for every remediation message.
+pub const WORKLOAD_CAP_NAMES: &str =
+    "cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid,cap_sys_admin";
+
 impl GuardError {
     /// Process exit class for a guard-originated failure.
     ///
@@ -36,8 +40,7 @@ impl std::fmt::Display for GuardError {
         match self {
             GuardError::MissingCap => write!(
                 f,
-                "FATAL: missing workload capabilities (needs \
-                 cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid); \
+                "FATAL: missing workload capabilities (needs {WORKLOAD_CAP_NAMES}); \
                  run sudo make deploy-guard"
             ),
             GuardError::MissingCapabilities(msg) => write!(f, "{msg}"),

@@ -276,7 +276,7 @@ shall be kernel append-only:
 ### 6.2 Why the guard does not set the flag itself
 
 The guard's file capabilities are
-`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap`.
+`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap,cap_sys_admin`.
 `CAP_LINUX_IMMUTABLE` is absent, and shall not be added: it would also grant
 `+i` on arbitrary files, a far larger privilege than the sink needs. Only the
 installer, running as root, sets the flag.

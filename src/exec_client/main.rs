@@ -5,7 +5,10 @@
 //! (capabilities(7), "Safety checking for capability-dumb binaries"), so Git
 //! can never exec the guarded `/usr/bin/git` from that domain. This client
 //! carries no file capability and is installed as `/usr/lib/git-core/git`,
-//! which every `git-*` helper symlink resolves to.
+//! which every `git-*` helper symlink resolves to. The guard also binds it over
+//! the shell inside a private mount namespace, because Git's local transport
+//! spawns `git-upload-pack '<path>'` through an absolute `/bin/sh` with `-c`; that
+//! one command shape is translated into a brokered exec argv by `sh_lane`.
 //!
 //! It forwards argv, Git's own environment and its ACTUAL stdin, stdout and
 //! stderr to the caller-domain guard parent over an inherited `AF_UNIX`
@@ -31,6 +34,7 @@
 #[path = "../client_protocol.rs"]
 mod client_protocol;
 mod raw_fd_io;
+mod sh_lane;
 
 use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::AsRawFd;
@@ -128,6 +132,14 @@ fn run() -> Result<u8, String> {
     if argv.len() > MAX_ARGS {
         return Err("too many arguments".into());
     }
+    // The guard binds this client over the shell Git's local transport execs by
+    // absolute path. That one command shape becomes an ordinary brokered exec;
+    // anything else is refused, so this is never a general command channel.
+    let argv = if sh_lane::is_shell_argv(&argv) {
+        sh_lane::translate(&argv)?
+    } else {
+        argv
+    };
     let exec_fd = fd_from_env(EXEC_FD_ENV)?;
     let sock = RawFdIo::socket(exec_fd)?;
 

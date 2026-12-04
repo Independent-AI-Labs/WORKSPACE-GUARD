@@ -318,3 +318,75 @@ fn parse_args_merge_ordered_ff_modes() {
             .merge_abort
     );
 }
+
+#[test]
+fn transport_helper_operand_becomes_the_repo_location() {
+    // Real Git enters the operand directory itself. The ownership lock and
+    // toplevel resolution must target that same repo, not the caller's cwd.
+    for helper in ["upload-pack", "receive-pack", "upload-archive"] {
+        let args = bytes(&["git", helper, "/srv/source/.git"]);
+        let state = parse_args(&args).unwrap();
+        assert_eq!(
+            repo_location_args(&state),
+            &[OsString::from("-C"), OsString::from("/srv/source/.git")],
+            "{helper}"
+        );
+    }
+}
+
+#[test]
+fn transport_helper_options_precede_the_operand() {
+    let args = bytes(&[
+        "git",
+        "upload-pack",
+        "--strict",
+        "--timeout=30",
+        "--stateless-rpc",
+        "/srv/source",
+    ]);
+    let state = parse_args(&args).unwrap();
+    assert_eq!(
+        repo_location_args(&state),
+        &[OsString::from("-C"), OsString::from("/srv/source")]
+    );
+}
+
+#[test]
+fn transport_helper_without_an_operand_adds_no_location() {
+    let args = bytes(&["git", "upload-pack", "--advertise-refs"]);
+    let state = parse_args(&args).unwrap();
+    assert!(repo_location_args(&state).is_empty());
+}
+
+#[test]
+fn the_transport_operand_is_applied_after_a_leading_location_option() {
+    // Real Git enters the operand directory even when a leading -C says
+    // otherwise, so the operand is appended last and wins the resolution.
+    let args = bytes(&["git", "-C", "/srv/other", "upload-pack", "/srv/source"]);
+    let state = parse_args(&args).unwrap();
+    assert_eq!(
+        repo_location_args(&state),
+        &[
+            OsString::from("-C"),
+            OsString::from("/srv/other"),
+            OsString::from("-C"),
+            OsString::from("/srv/source")
+        ]
+    );
+}
+
+#[test]
+fn other_subcommands_do_not_gain_a_location_from_their_operands() {
+    for args in [
+        bytes(&["git", "clone", "/srv/source", "/srv/dst"]),
+        bytes(&["git", "log", "/srv/source"]),
+        bytes(&["git", "status", "/srv/source"]),
+    ] {
+        let state = parse_args(&args).unwrap();
+        assert!(
+            repo_location_args(&state).is_empty(),
+            "unexpected location: {:?}",
+            repo_location_args(&state)
+        );
+    }
+}

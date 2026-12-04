@@ -411,6 +411,12 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
                     }
                 }
             }
+            if TRANSPORT_LOCATION_SUBCOMMANDS.contains(&resolved.as_str()) {
+                if let Some(dir) = transport_operand(&argv[i + 1..]) {
+                    state.location_args.push(OsString::from("-C"));
+                    state.location_args.push(OsString::from_vec(dir.to_vec()));
+                }
+            }
         }
 
         i += 1;
@@ -444,6 +450,22 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
     }
 
     Ok(state)
+}
+
+/// Git's transport helpers name their repository as a bare directory operand
+/// (`git upload-pack <dir>`) rather than through a leading location option. Real
+/// Git enters that directory itself, so the ownership lock and toplevel
+/// resolution must target it too; resolving from the caller's cwd would answer
+/// for the enclosing repo instead of the one being served.
+const TRANSPORT_LOCATION_SUBCOMMANDS: [&str; 3] = ["upload-pack", "receive-pack", "upload-archive"];
+
+/// The first bare operand after a transport helper. Every option these three
+/// accept is either a flag or an attached `--name=value`, so a token that does
+/// not start with `-` is the directory.
+fn transport_operand<'a>(rest: &[&'a [u8]]) -> Option<&'a [u8]> {
+    rest.iter()
+        .copied()
+        .find(|a| !a.is_empty() && !a.starts_with(b"-"))
 }
 
 /// The leading global options that change WHERE git locates the repository

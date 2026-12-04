@@ -1300,8 +1300,10 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   it by name at run time and shall fail closed with exit 3 and a remediation
   hint when it is absent.
 - **REQ-GGUARD-186**: The guard binary shall carry exactly
-  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep`
-  in the `host-exec` deployment class. `sealed/git` and `git-ssh-wrapper` shall
+  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid,cap_sys_admin=ep`
+  in the `host-exec` deployment class. `cap_sys_admin` is held only to unshare the
+  private mount namespace of SPEC-GIT-WSGIT 7.6 and shall never be loaned to the
+  Git child. `sealed/git` and `git-ssh-wrapper` shall
   carry no file capability. `sealed/git` shall be `root:root` mode `0700`, or
   `0710` with a `wsgit` execute-only ACL. The guard binary's execute access shall
   be restricted per REQ-GGUARD-211. Drift from this state shall be reported as

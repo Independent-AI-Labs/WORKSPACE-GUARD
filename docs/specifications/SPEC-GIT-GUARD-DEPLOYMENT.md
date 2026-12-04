@@ -10,8 +10,10 @@
 The `host-exec` class is amended by [SPEC-GIT-WSGIT](SPEC-GIT-WSGIT.md). Where
 this file and SPEC-GIT-WSGIT disagree, SPEC-GIT-WSGIT governs.
 
-- The guard carries **six** capabilities:
-  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid=ep`.
+- The guard carries **seven** capabilities:
+  `cap_setpcap,cap_chown,cap_dac_override,cap_fowner,cap_setuid,cap_setgid,cap_sys_admin=ep`.
+  `cap_sys_admin` is held only to unshare the private mount namespace that gives
+  the confined Git child an execable `/bin/sh` (SPEC-GIT-WSGIT 7.6).
 - `sealed/git` and `git-ssh-wrapper` carry **no** file capability. The
   `cap_dac_override` loan to `git.original` described below is withdrawn.
 - Real Git runs as the dedicated `wsgit` identity with an empty capability set

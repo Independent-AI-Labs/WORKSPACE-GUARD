@@ -68,7 +68,7 @@ fi
 
 _raw="$(getcap /usr/bin/git)"
 _line="${_raw%%$'\n'*}"
-for _cap in cap_chown cap_dac_override cap_fowner cap_setpcap cap_setuid cap_setgid; do
+for _cap in cap_chown cap_dac_override cap_fowner cap_setpcap cap_setuid cap_setgid cap_sys_admin; do
     if [[ "$_line" != *"$_cap"* ]]; then
         echo "ERROR: /usr/bin/git missing $_cap (got '${_line:-none}')" >&2
         exit 1
