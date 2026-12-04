@@ -231,7 +231,7 @@ fn seqpacket_keeps_two_requests_separate() {
 #[test]
 fn serve_ready_is_a_noop_when_nothing_is_pending() {
     let mut ch = ExecChannel::new().expect("channel");
-    assert!(ch.serve_ready(), "an idle channel must stay usable");
+    assert!(ch.serve_ready(None), "an idle channel must stay usable");
 }
 
 #[test]

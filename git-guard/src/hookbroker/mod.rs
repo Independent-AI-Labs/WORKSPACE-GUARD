@@ -426,7 +426,7 @@ pub fn service(
         };
         if exec_ready {
             if let Some(e) = exec.as_mut() {
-                if !e.serve_ready() {
+                if !e.serve_ready(git_dir) {
                     e.drain_pending();
                     exec = None;
                 }

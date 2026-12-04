@@ -16,6 +16,14 @@ use crate::args::ArgState;
 /// Returns None for any other subcommand, or when no target can be determined.
 #[cfg(feature = "capability-mode")]
 pub(crate) fn init_clone_target(argv_os: &[OsString], state: Option<&ArgState>) -> Option<PathBuf> {
+    let target = target_positional(argv_os, state)?;
+    Some(anchor(target, std::env::current_dir().ok()?))
+}
+
+/// The raw target operand of an `init` or `clone`, possibly relative. Shared so
+/// the scope decision and the git-dir resolution parse argv identically.
+#[cfg(feature = "capability-mode")]
+fn target_positional(argv_os: &[OsString], state: Option<&ArgState>) -> Option<PathBuf> {
     let sub = state?.subcommand.as_deref()?;
     if sub != "init" && sub != "clone" {
         return None;
@@ -58,7 +66,7 @@ pub(crate) fn init_clone_target(argv_os: &[OsString], state: Option<&ArgState>) 
         }
         positionals.push(PathBuf::from(arg));
     }
-    let target = match sub {
+    match sub {
         "init" => positionals.first().cloned(),
         "clone" => positionals.get(1).cloned().or_else(|| {
             positionals.first().and_then(|repo| {
@@ -67,12 +75,37 @@ pub(crate) fn init_clone_target(argv_os: &[OsString], state: Option<&ArgState>) 
             })
         }),
         _ => None,
-    }?;
-    Some(if target.is_absolute() {
+    }
+}
+
+#[cfg(feature = "capability-mode")]
+fn anchor(target: PathBuf, base: PathBuf) -> PathBuf {
+    if target.is_absolute() {
         target
     } else {
-        std::env::current_dir().ok()?.join(target)
-    })
+        base.join(target)
+    }
+}
+
+/// The directory Git will be in when it creates the repo: the cwd relocated by
+/// every leading `-C`. Git applies those before the subcommand, so a bare
+/// `git -C /srv/x init` creates /srv/x/.git, not a repo under the caller's cwd.
+#[cfg(feature = "capability-mode")]
+fn base_dir(state: Option<&ArgState>) -> Option<PathBuf> {
+    let mut base = std::env::current_dir().ok()?;
+    let loc = crate::args::repo_location_args(state?);
+    let mut i = 0;
+    while i < loc.len() {
+        if loc[i].as_encoded_bytes() == b"-C" {
+            if let Some(p) = loc.get(i + 1) {
+                base = anchor(PathBuf::from(p), base);
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Some(base)
 }
 
 /// The git dir an `init` or `clone` will create, or None for any other verb.
@@ -96,8 +129,13 @@ pub(crate) fn init_clone_git_dir(
     if sub != "init" && sub != "clone" {
         return None;
     }
-    // A bare `git init` creates the repo in the cwd.
-    let target = init_clone_target(argv_os, state).or_else(|| std::env::current_dir().ok())?;
+    // A bare `git init` creates the repo in the directory Git will be in, which
+    // a leading -C relocates.
+    let base = base_dir(state)?;
+    let target = match target_positional(argv_os, state) {
+        Some(t) => anchor(t, base.clone()),
+        None => base.clone(),
+    };
 
     let mut separate: Option<PathBuf> = None;
     let mut bare = false;
@@ -130,11 +168,7 @@ pub(crate) fn init_clone_git_dir(
         None if bare => target.clone(),
         None => target.join(".git"),
     };
-    Some(if dir.is_absolute() {
-        dir
-    } else {
-        std::env::current_dir().ok()?.join(dir)
-    })
+    Some(anchor(dir, base))
 }
 
 #[cfg(all(test, feature = "capability-mode"))]
@@ -231,6 +265,35 @@ mod tests {
         let a = argv(&["init"]);
         let s = state(&["init"]);
         assert_eq!(init_clone_git_dir(&a, Some(&s)), Some(cwd().join(".git")));
+    }
+
+    #[test]
+    fn a_leading_dash_c_relocates_the_created_repo() {
+        // Git applies -C before the subcommand, so `git -C /srv/x init` creates
+        // /srv/x/.git. Anchoring at the caller's cwd aimed the ownership split
+        // and every brokered subcommand at the wrong repository.
+        let a = argv(&["-C", "/srv/x", "init", "-q"]);
+        let s = state(&["-C", "/srv/x", "init", "-q"]);
+        assert_eq!(
+            init_clone_git_dir(&a, Some(&s)),
+            Some(PathBuf::from("/srv/x/.git"))
+        );
+        let a = argv(&["-C", "/srv", "clone", "u", "repo"]);
+        let s = state(&["-C", "/srv", "clone", "u", "repo"]);
+        assert_eq!(
+            init_clone_git_dir(&a, Some(&s)),
+            Some(PathBuf::from("/srv/repo/.git"))
+        );
+    }
+
+    #[test]
+    fn stacked_dash_c_pairs_accumulate() {
+        let a = argv(&["-C", "/srv", "-C", "x", "init"]);
+        let s = state(&["-C", "/srv", "-C", "x", "init"]);
+        assert_eq!(
+            init_clone_git_dir(&a, Some(&s)),
+            Some(PathBuf::from("/srv/x/.git"))
+        );
     }
 
     #[test]

@@ -147,7 +147,7 @@ impl ExecChannel {
     ///
     /// The policy child is NOT waited for here. Blocking would stall every
     /// other client on the channel for the lifetime of one helper.
-    pub fn serve_ready(&mut self) -> bool {
+    pub fn serve_ready(&mut self, git_dir: Option<&Path>) -> bool {
         let mut fds = [PollFd::new(self.server.as_fd(), PollFlags::POLLIN)];
         let zero = PollTimeout::try_from(0).expect("static poll timeout");
         match poll(&mut fds, zero) {
@@ -167,7 +167,7 @@ impl ExecChannel {
             }
         };
         self.served += 1;
-        match spawn_policy_child(&req, fds) {
+        match spawn_policy_child(&req, fds, git_dir) {
             Some(pid) => {
                 self.pending.push((pid, reply));
                 true
@@ -304,7 +304,7 @@ fn record_deny(reason: &str) {
 /// held and the child may run the full engine before execve. It installs the
 /// received descriptors as 0, 1 and 2, so real Git writes its pack straight to
 /// the transport Git opened. The parent reaps it later (`reap_pending`).
-fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3]) -> Option<Pid> {
+fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3], git_dir: Option<&Path>) -> Option<Pid> {
     match crate::linux_ffi::fork() {
         Err(_) => None,
         Ok(Some(pid)) => {
@@ -325,6 +325,19 @@ fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3]) -> Option<Pid> {
             }
             if chdir(req.cwd.as_str()).is_err() {
                 crate::linux_ffi::exit_now(BROKER_FAIL as i32);
+            }
+            // The parent's validated git dir, handed to the child so it never
+            // re-resolves from the client's cwd. Git does not chdir into a repo
+            // it is creating: `clone` runs index-pack from the caller's cwd and
+            // names the new repo through GIT_DIR, which is dropped from the
+            // forwarded set. Re-resolving there answered for the ENCLOSING repo,
+            // so index-pack stored the fetched objects in it and the clone's own
+            // store stayed empty ("nonexistent object"). The value is the
+            // parent's own resolution, never the request's, so a caller still
+            // cannot aim the brokered Git at an unchecked repository. Set only
+            // in this forked child, which is single-threaded and about to exec.
+            if let Some(gd) = git_dir {
+                std::env::set_var("GIT_DIR", gd);
             }
             let brokered = crate::exec_env::BrokeredExec {
                 env: &req.env,
