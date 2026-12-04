@@ -177,14 +177,38 @@ fn two_concurrent_clients_get_their_own_responses() {
     drop(a.stdin.take());
     drop(b.stdin.take());
 
-    let (_req_a, rights_a) = recv_request(&server);
-    let (_req_b, rights_b) = recv_request(&server);
-    close_received(&rights_a[..3]);
-    close_received(&rights_b[..3]);
+    let (req1, rights1) = recv_request(&server);
+    let (req2, rights2) = recv_request(&server);
+    close_received(&rights1[..3]);
+    close_received(&rights2[..3]);
 
-    // Answer the SECOND request first: ordering must not matter.
-    respond_fd(rights_b[3], 9, b"second");
-    respond_fd(rights_a[3], 7, b"first");
+    // Both clients share one channel and race to send, so arrival order is not
+    // identity. Match each request by its own argv before answering.
+    let https_rights;
+    let pack_rights;
+    if req1.contains("ARG remote-https\n") {
+        assert!(
+            req2.contains("ARG index-pack\n"),
+            "second request is not index-pack: {req2}"
+        );
+        https_rights = rights1;
+        pack_rights = rights2;
+    } else {
+        assert!(
+            req1.contains("ARG index-pack\n"),
+            "first request is neither client: {req1}"
+        );
+        assert!(
+            req2.contains("ARG remote-https\n"),
+            "second request is not remote-https: {req2}"
+        );
+        https_rights = rights2;
+        pack_rights = rights1;
+    }
+
+    // Answer the index-pack request first: ordering must not matter.
+    respond_fd(pack_rights[3], 9, b"second");
+    respond_fd(https_rights[3], 7, b"first");
 
     let out_a = a.wait_with_output().expect("wait a");
     let out_b = b.wait_with_output().expect("wait b");
