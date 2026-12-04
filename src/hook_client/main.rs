@@ -28,7 +28,10 @@ use std::process::ExitCode;
 use client_protocol::{field, pct, read_line, MAX_TEXT};
 
 /// Protocol version. Both ends must agree exactly.
-const MAGIC: &str = "WSGH1";
+///
+/// WSGH2 carries only the exit code. The hook writes its own output straight to
+/// the inherited caller descriptors, so there are no output blobs to replay.
+const MAGIC: &str = "WSGH2";
 /// Descriptor number env vars. Guard-owned; a caller forging them gains
 /// nothing because the parent only ever executes verified root-owned hooks.
 const REQ_FD_ENV: &str = "WORKSPACE_GUARD_HOOK_REQ_FD";
@@ -124,16 +127,6 @@ fn fd_from_env(key: &str) -> Result<u32, String> {
     Ok(n)
 }
 
-fn read_exact<R: Read>(r: &mut R, len: usize) -> Result<Vec<u8>, String> {
-    if len > MAX_IO {
-        return Err("blob exceeds the protocol limit".into());
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .map_err(|e| format!("body read: {e}"))?;
-    Ok(buf)
-}
-
 fn run() -> Result<u8, String> {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
@@ -203,20 +196,9 @@ fn run() -> Result<u8, String> {
     let code: u8 = field(&read_line(&mut resp)?, "EXIT ")?
         .parse()
         .map_err(|_| "EXIT is not a byte".to_string())?;
-    let out_len: usize = field(&read_line(&mut resp)?, "OUTLEN ")?
-        .parse()
-        .map_err(|_| "OUTLEN is not a number".to_string())?;
-    let err_len: usize = field(&read_line(&mut resp)?, "ERRLEN ")?
-        .parse()
-        .map_err(|_| "ERRLEN is not a number".to_string())?;
-    let out = read_exact(&mut resp, out_len)?;
-    let err = read_exact(&mut resp, err_len)?;
-    io::stdout()
-        .write_all(&out)
-        .map_err(|e| format!("stdout: {e}"))?;
-    io::stderr()
-        .write_all(&err)
-        .map_err(|e| format!("stderr: {e}"))?;
+    // The hook already wrote to the caller's stdout and stderr through the
+    // inherited descriptors, in its own order and on its own streams. There is
+    // nothing to replay: re-emitting captured blobs here would reorder them.
     Ok(code)
 }
 

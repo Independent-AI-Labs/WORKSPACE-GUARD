@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use nix::fcntl::OFlag;
 use nix::unistd::pipe2;
 
-const MAGIC: &str = "WSGH1";
+const MAGIC: &str = "WSGH2";
 
 /// Spawn the client with two inherited pipes and return the parent ends plus
 /// the child status. `response` is what the parent writes back.
@@ -107,34 +107,29 @@ fn roundtrip(
     )
 }
 
-fn response(code: u8, stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
-    let mut r = format!(
-        "{MAGIC}\nEXIT {code}\nOUTLEN {}\nERRLEN {}\n",
-        stdout.len(),
-        stderr.len()
-    )
-    .into_bytes();
-    r.extend_from_slice(stdout);
-    r.extend_from_slice(stderr);
-    r
+/// WSGH2 carries only the exit code. The hook writes its own output to the
+/// inherited caller descriptors, so there are no blobs to replay.
+fn response(code: u8) -> Vec<u8> {
+    format!("{MAGIC}\nEXIT {code}\n").into_bytes()
 }
 
 #[test]
-fn client_forwards_the_hook_path_and_relays_streams_and_code() {
-    let (code, stdout, stderr) = roundtrip(
-        "/repo/.git/hooks/pre-commit",
-        &response(3, b"hook-out", b"hook-err"),
-        None,
-    );
+fn client_forwards_the_hook_path_and_relays_the_code() {
+    let (code, stdout, stderr) = roundtrip("/repo/.git/hooks/pre-commit", &response(3), None);
     assert_eq!(code, 3);
-    assert_eq!(stdout, b"hook-out");
-    assert_eq!(stderr, b"hook-err");
+    assert!(
+        stdout.is_empty(),
+        "the client must not replay an output blob: {stdout:?}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "the client must not replay an error blob: {stderr:?}"
+    );
 }
 
 #[test]
 fn client_relays_a_zero_exit() {
-    let (code, stdout, stderr) =
-        roundtrip("/repo/.git/hooks/commit-msg", &response(0, b"", b""), None);
+    let (code, stdout, stderr) = roundtrip("/repo/.git/hooks/commit-msg", &response(0), None);
     assert_eq!(code, 0);
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
@@ -142,7 +137,7 @@ fn client_relays_a_zero_exit() {
 
 #[test]
 fn client_refuses_a_truncated_response() {
-    let truncated = format!("{MAGIC}\nEXIT 0\nOUTLEN 99\nERRLEN 0\nshort").into_bytes();
+    let truncated = format!("{MAGIC}\nEXIT ").into_bytes();
     let (code, _stdout, stderr) = roundtrip("/repo/.git/hooks/pre-commit", &truncated, None);
     assert_eq!(code, 126);
     assert!(!stderr.is_empty());
@@ -150,9 +145,21 @@ fn client_refuses_a_truncated_response() {
 
 #[test]
 fn client_refuses_a_version_mismatch() {
-    let bad = b"WSGH0\nEXIT 0\nOUTLEN 0\nERRLEN 0\n".to_vec();
+    let bad = b"WSGH0\nEXIT 0\n".to_vec();
     let (code, _stdout, _stderr) = roundtrip("/repo/.git/hooks/pre-commit", &bad, None);
     assert_eq!(code, 126);
+}
+
+#[test]
+fn client_refuses_the_superseded_wsg1_capture_protocol() {
+    // A WSGH1 parent still sends OUTLEN/ERRLEN blobs. Replaying them is the
+    // defect that reordered every failing report, so the client must refuse
+    // the old version rather than accept a mixed-generation pair.
+    let old = b"WSGH1\nEXIT 0\nOUTLEN 0\nERRLEN 0\n".to_vec();
+    let (code, stdout, stderr) = roundtrip("/repo/.git/hooks/pre-commit", &old, None);
+    assert_eq!(code, 126);
+    assert!(stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stderr).contains("version mismatch"));
 }
 
 #[test]

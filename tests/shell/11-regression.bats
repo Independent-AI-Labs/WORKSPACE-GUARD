@@ -572,7 +572,7 @@ teardown() { guard_teardown; }
     rg -qF 'if !privileged && wsgit_drop' "$e" 2>"$DEVNULL"
     rg -qF 'confined_git_gets_the_guard_owned_hook_path' "$e" 2>"$DEVNULL"
     # The broker runs the hook in the caller domain, where git is the guard.
-    local h="$GUARD_ROOT/git-guard/src/hookbroker/mod.rs"
+    local h="$GUARD_ROOT/git-guard/src/hookbroker/run.rs"
     rg -qF 'cmd.env("PATH", HOOK_PATH)' "$h" 2>"$DEVNULL"
 }
 

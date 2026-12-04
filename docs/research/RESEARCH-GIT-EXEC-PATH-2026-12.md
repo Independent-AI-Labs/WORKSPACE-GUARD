@@ -97,6 +97,14 @@ was a real defect and is now fixed, but it was only the first of two barriers.
 `child::run_with_timeout`, which returns a completed `o.stdout`, then writes
 `EXIT`, `OUTLEN`, `ERRLEN` and the captured bytes back. Nothing streams.
 
+**Superseded.** That buffering is the defect. Draining
+the two streams separately and replaying them as two blocks reordered every
+failing report: a CI gate writes its header to stderr and its violation list to
+stdout, so the header landed away from its details. The hook broker now uses
+`child::run_passthrough` and `WSGH2`, which carries only the exit code; the hook
+inherits the caller's descriptors and writes in its own order. `MAX_IO` still
+bounds the request and the forwarded stdin. See SPEC-GIT-WSGIT 7.1.
+
 ### 3.8 The capless precedent works
 
 `getcap /usr/lib/workspace-guard/hookbin/bash` returns nothing. That binary is
@@ -342,8 +350,9 @@ where a rule could diverge.
 ### 6.5 Interaction with the hook broker
 
 Both channels are serviced by the same parent loop (`hookbroker::service` polls
-both descriptors). The hook protocol stays `WSGH1` and unchanged. The exec
-protocol gets its own magic (`WSGE1`) and its own request shape, because it
+both descriptors). The hook protocol is now `WSGH2` and carries only the exit
+code, because the hook writes to the inherited caller descriptors (see 3.7). The
+exec protocol gets its own magic (`WSGE1`) and its own request shape, because it
 carries descriptors and must not be confused with a hook request. Each channel
 keeps its own request counter: a hook flood must not exhaust the exec budget,
 and a long fetch must not exhaust the hook budget.

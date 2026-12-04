@@ -426,17 +426,31 @@ pub(crate) fn run(argv_os: &[OsString], brokered: Brokered<'_>) -> Result<(), Gu
         #[cfg(feature = "capability-mode")]
         let git_dir = {
             let t = trace_start("resolve_git_dir+lock");
-            let gd = gitdir::resolve_git_dir(args::repo_location_args(&state));
+            // init/clone create their repo during this invocation, so the
+            // startup rev-parse answers for the ENCLOSING repo. Aim at the
+            // target instead; see exec_scope::init_clone_git_dir for why.
+            let creating = exec_scope::init_clone_git_dir(argv_os, Some(&state));
+            let gd = creating
+                .clone()
+                .or_else(|| gitdir::resolve_git_dir(args::repo_location_args(&state)));
             if let Some(ref g) = gd {
-                // A nested wsgit invocation holds no capability; the parent
-                // guard owns the lock and reconcile (REQ-GGUARD-194).
-                if !wsgit::is_wsgit_caller() {
-                    let wt = gitdir::resolve_worktree(args::repo_location_args(&state));
-                    gitdir::lock_at(g, wt.as_deref())?;
+                // A target that does not exist yet cannot be locked or checked.
+                // The post-exec relock claims it once Git has created it.
+                if g.exists() {
+                    // A nested wsgit invocation holds no capability; the parent
+                    // guard owns the lock and reconcile (REQ-GGUARD-194).
+                    if !wsgit::is_wsgit_caller() {
+                        let wt = if creating.is_some() {
+                            g.parent().map(|p| p.to_path_buf())
+                        } else {
+                            gitdir::resolve_worktree(args::repo_location_args(&state))
+                        };
+                        gitdir::lock_at(g, wt.as_deref())?;
+                    }
+                    let t = trace_start("check_sealed_repo");
+                    sealed_repo::check_sealed_repo(sub, g)?;
+                    trace_end(t, "check_sealed_repo");
                 }
-                let t = trace_start("check_sealed_repo");
-                sealed_repo::check_sealed_repo(sub, g)?;
-                trace_end(t, "check_sealed_repo");
             }
             trace_end(t, "resolve_git_dir+lock");
             gd

@@ -73,7 +73,42 @@ pub fn run_with_timeout(
     stdin_payload: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<ChildOutput, RunError> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_inner(cmd, stdin_payload, timeout, true)
+}
+
+/// Same bounded execution, but the child writes straight to this process's
+/// stdout and stderr instead of into pipes.
+///
+/// Capture is only correct when the caller consumes the bytes: the exec broker
+/// returns a Git subcommand's stdout to Git. A hook's output is destined for the
+/// user, and Git does not capture it. Real Git is exec'd with inherited stdio,
+/// so an unbrokered hook writes directly to the caller's terminal. Capturing a
+/// hook and replaying it afterwards reorders the report, because the two streams
+/// are drained separately and emitted as two blocks. Passing the descriptors
+/// through preserves both the write order and the stream identity, and is what
+/// the hook would have done without a broker.
+#[cfg(feature = "capability-mode")]
+pub fn run_passthrough(
+    cmd: &mut Command,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<ExitStatus, RunError> {
+    run_inner(cmd, stdin_payload, timeout, false).map(|out| out.status)
+}
+
+fn run_inner(
+    cmd: &mut Command,
+    stdin_payload: Option<Vec<u8>>,
+    timeout: Duration,
+    capture: bool,
+) -> Result<ChildOutput, RunError> {
+    if capture {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        // Inherited stdio leaves `child.stdout`/`child.stderr` as None, so the
+        // reader threads below are never spawned and nothing is buffered.
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     }

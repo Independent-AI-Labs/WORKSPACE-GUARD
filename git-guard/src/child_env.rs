@@ -106,6 +106,12 @@ pub(crate) fn should_drop_child_env(key: &str, privileged: bool) -> bool {
 /// Its evidence is written to the audit sink without echoing to stderr and
 /// `/dev/tty`, which keeps one commit from flooding the caller on every
 /// nested `git` invocation. Stripping and the evidence record are unchanged.
+///
+/// The marker is always injected by the guard, never forwarded from a caller:
+/// `exec_env::build_envp` sets it for the Git child, and `hookbroker::execute`
+/// sets it for a brokered hook. The hook path needs its own injection because
+/// the broker clears the environment and forwards only `GIT_*`, so a marker
+/// inherited from Git would not survive into the hook.
 pub(crate) fn is_nested_session() -> bool {
     std::env::var_os(crate::SESSION_ENV).is_some_and(|v| v == "1")
 }

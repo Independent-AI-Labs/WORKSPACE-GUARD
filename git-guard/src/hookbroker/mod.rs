@@ -9,16 +9,25 @@
 //! semantics are untouched. Each hook execs the capless client, which forwards
 //! the invocation over two pipes this parent inherited into Git. The parent
 //! executes the hook as the original caller through the guarded shell, where it
-//! is scanned and audited, and returns the result.
+//! is scanned and audited, and returns the exit code.
+//!
+//! Only the exit code travels back. The hook inherits this parent's stdout and
+//! stderr, so its report reaches the caller in the order written and on the
+//! stream written to. Git does not capture hook output and real Git is exec'd
+//! with inherited stdio, so this is exactly what an unbrokered hook does.
+//! Capturing the two streams and replaying them as two blocks reordered every
+//! failing report: a header written to stderr landed away from its details on
+//! stdout. The exec broker is different and still captures, because Git consumes
+//! a subcommand's stdout.
 //!
 //! There is no rendezvous on the filesystem: the descriptors are inherited, so
 //! the peer is provably a descendant of this invocation. Every refusal returns
 //! a failing exit code so Git aborts. Nothing falls back to an unguarded shell.
 
 use std::ffi::CString;
+use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use nix::fcntl::OFlag;
@@ -27,7 +36,11 @@ use nix::sys::stat::{fchmod, Mode};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{pipe2, read, write, Pid};
 
-const MAGIC: &str = "WSGH1";
+/// Protocol version. Both ends must agree exactly.
+///
+/// WSGH2 carries only the exit code. The hook writes its own output straight to
+/// the inherited caller descriptors, so there are no output blobs to replay.
+const MAGIC: &str = "WSGH2";
 /// Guard-owned PATH for the confined Git child. The capless hook client is
 /// installed as `hookbin/bash`, so a hook's `#!/usr/bin/env bash` resolves to it
 /// without any hook being modified. The client is not a shell.
@@ -324,56 +337,19 @@ fn write_all(fd: &OwnedFd, mut buf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn respond(fd: &OwnedFd, code: u8, out: &[u8], err: &[u8]) -> Result<(), String> {
-    let head = format!(
-        "{MAGIC}\nEXIT {code}\nOUTLEN {}\nERRLEN {}\n",
-        out.len(),
-        err.len()
-    );
-    write_all(fd, head.as_bytes())?;
-    write_all(fd, out)?;
-    write_all(fd, err)
+/// Return the hook's exit code. Its output already reached the caller through
+/// the inherited descriptors, in the hook's own order and on its own streams.
+fn respond(fd: &OwnedFd, code: u8) -> Result<(), String> {
+    write_all(fd, format!("{MAGIC}\nEXIT {code}\n").as_bytes())
 }
 
+/// A refusal is the broker's own diagnostic, so it goes straight to the caller's
+/// stderr instead of into a response blob. Written to the descriptor itself, not
+/// through the print macros: the broker's contract is the inherited caller
+/// descriptors, and the macros route through a Rust sink that can be captured.
 fn refuse(fd: &OwnedFd, reason: &str) -> Result<(), String> {
-    respond(
-        fd,
-        REFUSED,
-        b"",
-        format!("hook broker: {reason}\n").as_bytes(),
-    )
-}
-
-/// Execute the verified hook as the original caller through the guarded shell.
-fn execute(path: &Path, req: &Request) -> (u8, Vec<u8>, Vec<u8>) {
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg(path);
-    cmd.args(&req.args);
-    cmd.current_dir(&req.cwd);
-    cmd.env_clear();
-    for (k, v) in &req.env {
-        if k.starts_with("GIT_") {
-            cmd.env(k, v);
-        }
-    }
-    cmd.env("PATH", HOOK_PATH);
-    let home = match crate::exec_env::hook_home() {
-        Ok(h) => h,
-        Err(e) => return (BROKER_FAIL, Vec::new(), crate::exec_env::broker_err(&e)),
-    };
-    cmd.env("HOME", home);
-    match crate::child::run_with_timeout(&mut cmd, Some(req.stdin.clone()), HOOK_TIMEOUT) {
-        Ok(o) => {
-            let code = o.status.code().unwrap_or(BROKER_FAIL as i32);
-            let code = u8::try_from(code).unwrap_or(BROKER_FAIL);
-            (code, o.stdout, o.stderr)
-        }
-        Err(e) => (
-            BROKER_FAIL,
-            Vec::new(),
-            crate::exec_env::broker_err(&format!("execution failed: {e}")),
-        ),
-    }
+    let _ = std::io::stderr().write_all(format!("hook broker: {reason}\n").as_bytes());
+    respond(fd, REFUSED)
 }
 
 /// Service hook and exec requests until the Git child exits. The parent stays
@@ -486,8 +462,8 @@ pub fn service(
         served += 1;
         let outcome = match verify_hook(&req, gd) {
             Ok(path) => {
-                let (code, out, err) = execute(&path, &req);
-                respond(&ch.resp_write, code, &out, &err)
+                let code = execute(&path, &req);
+                respond(&ch.resp_write, code)
             }
             Err(e) => refuse(&ch.resp_write, &e),
         };
@@ -499,6 +475,9 @@ pub fn service(
         }
     }
 }
+
+mod run;
+use run::execute;
 
 #[cfg(test)]
 #[path = "tests.rs"]

@@ -1,3 +1,5 @@
+use std::os::fd::AsRawFd;
+
 use super::{field, unpct, verify_hook, Request, ALLOWED_HOOKS, MAX_ARGS};
 
 fn req(name: &str, path: &str) -> Request {
@@ -131,4 +133,161 @@ fn service_without_channels_leaves_the_child_for_the_caller_to_reap() {
     let status = waitpid(pid, None).expect("caller reap");
     assert!(matches!(status, WaitStatus::Exited(_, 9)));
     assert!(child.wait().is_err());
+}
+
+/// Serializes the tests that redirect this process's own descriptors. fd 1 and
+/// 2 are process-global, so two such tests running in parallel would capture
+/// each other's output.
+static FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn write_hook(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let path = dir.join("pre-commit");
+    std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).expect("write hook");
+    path
+}
+
+#[test]
+fn execute_injects_the_guard_session_marker_and_ignores_a_caller_supplied_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out = tmp.path().join("observed");
+    // A caller-supplied marker must not survive: the client forwards only GIT_*
+    // names and execute() drops everything else before injecting its own value.
+    let hook = write_hook(
+        tmp.path(),
+        &format!(
+            "printf 'marker=%s\\n' \"${{WORKSPACE_GUARD_SESSION:-absent}}\" > '{}'\n\
+             printf 'author=%s\\n' \"${{GIT_AUTHOR_NAME:-absent}}\" >> '{}'",
+            out.display(),
+            out.display()
+        ),
+    );
+    let mut r = req("pre-commit", hook.to_str().expect("hook path"));
+    r.cwd = tmp.path().to_string_lossy().into_owned();
+    r.env = vec![
+        ("WORKSPACE_GUARD_SESSION".to_string(), "evil".to_string()),
+        ("GIT_AUTHOR_NAME".to_string(), "canonical".to_string()),
+    ];
+    let code = super::execute(&hook, &r);
+    assert_eq!(code, 0);
+    let seen = std::fs::read_to_string(&out).expect("hook observation");
+    assert!(
+        seen.contains("marker=1\n"),
+        "the guard must inject its own canonical marker, got: {seen}"
+    );
+    assert!(
+        !seen.contains("marker=evil"),
+        "a caller-supplied marker must never win, got: {seen}"
+    );
+    assert!(
+        seen.contains("author=canonical\n"),
+        "Git's own variables must still reach the hook, got: {seen}"
+    );
+}
+
+#[test]
+fn execute_returns_the_hooks_own_exit_code() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hook = write_hook(tmp.path(), "exit 7");
+    let mut r = req("pre-commit", hook.to_str().expect("hook path"));
+    r.cwd = tmp.path().to_string_lossy().into_owned();
+    assert_eq!(super::execute(&hook, &r), 7);
+}
+
+#[test]
+fn hook_output_keeps_its_write_order_across_both_streams() {
+    // The defect: capture drained stdout and stderr separately and the client
+    // replayed all stdout then all stderr, so a report's header (stderr) landed
+    // away from its details (stdout). Pass-through must reproduce the exact
+    // interleaving the hook wrote. Both descriptors aim at one file so the
+    // order is observable.
+    //
+    // fd 1 and 2 are process-global, so the harness's own progress output from
+    // other parallel tests lands in the same file. The assertion is therefore on
+    // the relative order of four unique tokens, not on the whole file. Under
+    // capture none of them reach the file at all, so the test still fails.
+    let _guard = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let captured = tmp.path().join("captured");
+    let hook = write_hook(
+        tmp.path(),
+        "printf 'WSORDER-ONE\\n'\nprintf 'WSORDER-TWO\\n' >&2\n\
+         printf 'WSORDER-THREE\\n'\nprintf 'WSORDER-FOUR\\n' >&2",
+    );
+    let mut r = req("pre-commit", hook.to_str().expect("hook path"));
+    r.cwd = tmp.path().to_string_lossy().into_owned();
+
+    let file = std::fs::File::create(&captured).expect("create capture");
+    let saved_out = nix::unistd::dup(1).expect("save stdout");
+    let saved_err = nix::unistd::dup(2).expect("save stderr");
+    nix::unistd::dup2(file.as_raw_fd(), 1).expect("redirect stdout");
+    nix::unistd::dup2(file.as_raw_fd(), 2).expect("redirect stderr");
+    let code = super::execute(&hook, &r);
+    nix::unistd::dup2(saved_out, 1).expect("restore stdout");
+    nix::unistd::dup2(saved_err, 2).expect("restore stderr");
+    drop(file);
+    nix::unistd::close(saved_out).expect("close saved stdout");
+    nix::unistd::close(saved_err).expect("close saved stderr");
+
+    assert_eq!(code, 0);
+    let seen = std::fs::read_to_string(&captured).expect("read capture");
+    let tokens = [
+        "WSORDER-ONE",
+        "WSORDER-TWO",
+        "WSORDER-THREE",
+        "WSORDER-FOUR",
+    ];
+    let mut last: Option<usize> = None;
+    for t in tokens {
+        let at = seen
+            .find(t)
+            .unwrap_or_else(|| panic!("hook output {t} never reached the caller: {seen}"));
+        if let Some(prev) = last {
+            assert!(
+                at > prev,
+                "hook output must keep its write order across both streams: {seen}"
+            );
+        }
+        last = Some(at);
+    }
+}
+
+#[test]
+fn a_broker_refusal_reports_on_stderr_and_returns_the_refused_code() {
+    let _guard = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let captured = tmp.path().join("refusal");
+    let (read_end, write_end) = nix::unistd::pipe2(nix::fcntl::OFlag::empty()).expect("pipe");
+    let file = std::fs::File::create(&captured).expect("create capture");
+    let saved_err = nix::unistd::dup(2).expect("save stderr");
+    nix::unistd::dup2(file.as_raw_fd(), 2).expect("redirect stderr");
+    super::refuse(&write_end, "unit-test refusal").expect("refuse");
+    nix::unistd::dup2(saved_err, 2).expect("restore stderr");
+    drop(file);
+    nix::unistd::close(saved_err).expect("close saved stderr");
+    drop(write_end);
+
+    let seen = std::fs::read_to_string(&captured).expect("read capture");
+    assert!(
+        seen.contains("hook broker: unit-test refusal"),
+        "the refusal reason must reach the caller, got: {seen}"
+    );
+    let mut buf = vec![0u8; 64];
+    let n = nix::unistd::read(read_end.as_raw_fd(), &mut buf).expect("read response");
+    let text = String::from_utf8(buf[..n].to_vec()).expect("utf8 response");
+    assert_eq!(text, "WSGH2\nEXIT 126\n");
+    drop(read_end);
+}
+
+#[test]
+fn the_response_carries_only_the_exit_code() {
+    let (read_end, write_end) = nix::unistd::pipe2(nix::fcntl::OFlag::empty()).expect("pipe");
+    super::respond(&write_end, 9).expect("respond");
+    drop(write_end);
+    let mut buf = vec![0u8; 64];
+    let n = nix::unistd::read(read_end.as_raw_fd(), &mut buf).expect("read response");
+    let text = String::from_utf8(buf[..n].to_vec()).expect("utf8 response");
+    assert_eq!(text, "WSGH2\nEXIT 9\n");
+    assert!(!text.contains("OUTLEN"), "no output blob may remain");
+    assert!(!text.contains("ERRLEN"), "no error blob may remain");
+    drop(read_end);
 }

@@ -568,6 +568,31 @@ scanned and audited. Git keeps its own dispatch order, arguments, message file,
 stdin and abort semantics. Protocol: `src/hook_client/main.rs` and
 `git-guard/src/hookbroker/mod.rs`.
 
+Only the exit code travels back, over `WSGH2`. The hook inherits the parent's
+stdout and stderr, so its report reaches the caller in the order written and on
+the stream written to. This matches §7.2, where the exec frontend passes the
+client's real descriptors 0, 1 and 2: Git does not capture hook output, and real
+Git is exec'd with inherited stdio, so an unbrokered hook writes straight to the
+caller's terminal.
+
+`WSGH1` captured both streams and returned them as `OUTLEN`/`ERRLEN` blobs, which
+the client replayed as all stdout then all stderr. That reordered every failing
+report, because a CI gate writes its header to stderr (`ci_fail`) and its
+violation list to stdout. The header landed in a different block from its
+details, and the block was pushed out of the visible window by the warning flood
+described below. Capture is correct only where the caller consumes the bytes;
+for a hook there is no such consumer.
+
+The broker also injects the guard's canonical `WORKSPACE_GUARD_SESSION=1` into
+the hook, exactly as `exec_env::build_envp` does for the Git child. The client
+forwards only Git's own `GIT_*` names and the broker clears the environment, so
+a marker inherited from Git does not survive into the hook. Without the
+injection `is_nested_session()` was false on every nested `git` call inside a
+brokered hook, and each one re-reported the guard's own canonical identity to
+stderr and `/dev/tty`. The value is never taken from the request, so a caller
+cannot smuggle it. It grants no bypass: `is_wsgit_caller()` also requires the
+wsgit uid, and the broker runs the hook as the original caller.
+
 The earlier text of this section said a hook reaches the guard through the
 exec-path symlink and the guard sees euid `wsgit`. That path is unreachable for
 the same kernel reason and was superseded by the broker. It is corrected here
@@ -658,6 +683,19 @@ outside one. The frontend adds a channel and grants no privilege.
   and the parent's re-injection filter. The parent injects `GIT_DIR` from its OWN
   resolved git dir, so a forged value cannot aim the brokered Git at a repository
   the engine never checked.
+- **`init` and `clone` resolve the target rather than the enclosing repo.** The startup
+  `rev-parse --absolute-git-dir` runs before the new repository exists, so it
+  answers for the repo containing the cwd. Injecting that value misdirected every
+  brokered subcommand: `index-pack` wrote the fetched objects into the enclosing
+  repository, the new repository's own object store stayed empty, and `clone`
+  aborted with `trying to write ref 'refs/heads/main' with nonexistent object`.
+  It also left the new repository without the ownership split, because the
+  post-exec relock aimed at the enclosing git dir. `exec_scope::init_clone_git_dir`
+  now derives the git dir from the same argv the scope decision already validates
+  (`--bare` makes the target itself the git dir; `--separate-git-dir` wins; a bare
+  `init` uses the cwd). The value stays guard-owned and is never read from the
+  request. A target that does not exist yet is not locked or sealed-checked at
+  startup; the post-exec relock claims it once Git has created it.
 - **Peer identity.** `SO_PEERCRED` names the requesting process; its pid is
   recorded with every decision.
 - **No alternate path.** With no channel, or on any refusal, the client exits 126
