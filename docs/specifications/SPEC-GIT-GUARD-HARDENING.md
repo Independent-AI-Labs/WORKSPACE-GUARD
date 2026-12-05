@@ -310,7 +310,8 @@ a REQ-GGUARD-112 runtime warning, never swallowed.
 The registry is provisioned by `make deploy-guard` (REQ-GGUARD-182),
 mutated only through the sudo-gated `workspace-yaml-edit` editor (REQ-YE-301
 schema, REQ-YE-800 immutable-flag preservation, REQ-YE-600 mutation audit), and
-reconciled with `.git/hooks/*` and the tier registries under REQ-GGUARD-178. An
+reconciled with the `.git/hooks` directory, its installed hook stages and the
+tier registries under REQ-GGUARD-178. An
 honored exemption lifts only the CI quality-contract and hook layer
 (REQ-GGUARD-180): destructive-command, dangerous-config-key, environment,
 `.git` ownership-lock, and protected-destination rules remain enforced, and the

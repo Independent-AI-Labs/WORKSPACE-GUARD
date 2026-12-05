@@ -1232,15 +1232,20 @@ guard. Operator discipline alone is insufficient.
   deployed for exemption files). A missed reconcile shall halt the
   pipeline, never silently pass.
 - **REQ-GGUARD-178**: `chattr +i` shall be retained ONLY for
-  `.git/hooks/*` (untracked, auto-executed), the tier registries
+  the `.git/hooks` directory and its installed hook stages (untracked,
+  auto-executed), the tier registries
   (`ci/config/project_enforcement.yaml`,
   `workspace/config/project_enforcement.yaml`), and the exempt-project registry
   (`/etc/workspace-guard/exempt-projects.yaml`, REQ-GGUARD-179): paths that never
-  change via `git pull`. The guard shall emit a typed
+  change via `git pull`. Git's own `*.sample` templates are excluded: every
+  `git init` and `clone` copies them from `/usr/share/git-core/templates/hooks/`,
+  and Git dispatches hooks by exact stage name, so a `.sample` file is never
+  executed and sealing it would protect nothing. The guard shall emit a typed
   `reconcile-protected-path-drift` REQ-GGUARD-112 warning
   when reconcile finds these missing root ownership or the immutable
   flag; re-applying `+i` remains a root-run repair action
-  (`install-hooks-recursive`) and stays outside guard duties.
+  (`sudo make -C <workspace-root> install-hooks-recursive`, a target of the
+  workspace-root Makefile) and stays outside guard duties.
 
 ---
 

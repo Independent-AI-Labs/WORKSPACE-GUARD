@@ -1244,7 +1244,9 @@ Union of, in order:
    filename patterns, which every CI exemption file matches;
 2. `<repo>/config/*.yaml` (policy configs; tracked or not, since untracked
    policy files have no git audit trail and need reconcile most);
-3. `.git/hooks/*`, the two tier registries, and the exempt-project registry
+3. the `.git/hooks` directory and its installed hook stages (Git's inert
+   `*.sample` templates are excluded), the two tier registries, and the
+   exempt-project registry
    (REQ-GGUARD-179): ownership + immutable
    check only (warn on drift, REQ-GGUARD-178; `+i` re-apply stays a
    root-run repair action).
@@ -1342,7 +1344,8 @@ alone.
 
 Per guarded repo: `chown root:root config/ config/*.yaml`,
 `chmod 0755 config/`, `chattr -i` tracked policy files (drop the
-flag), keep `+i` on `.git/hooks/*` + registries. Delivered as a
+flag), keep `+i` on the `.git/hooks` directory, its installed hook stages
+(Git's `*.sample` templates are excluded) and the registries. Delivered as a
 `/tmp` operator script; never a committed target (AGENTS.md).
 
 The exempt-project registry is provisioned once per host rather than per repo:

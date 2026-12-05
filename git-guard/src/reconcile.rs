@@ -23,13 +23,15 @@
 //!       the worktree, with the same prune set as gitdir.rs.
 //!
 //!   WARN-ONLY (stderr, never alters the exit code; REQ-GGUARD-178):
-//!     - `.git/hooks/*` missing root ownership or the immutable flag.
+//!     - the `.git/hooks` directory and its installed hook stages missing root
+//!       ownership or the immutable flag. Git's inert `*.sample` templates are
+//!       excluded: Git dispatches hooks by exact stage name, so they never run.
 //!     - the tier registries (`ci/config/project_enforcement.yaml`,
 //!       `workspace/config/project_enforcement.yaml` under the
 //!       workspace root) missing root ownership or the immutable flag.
 //!     Re-applying `+i` remains a root-run repair action
-//!     (`install-hooks-recursive`), not a guard duty: the guard does
-//!     not carry CAP_LINUX_IMMUTABLE.
+//!     (`sudo make -C <workspace-root> install-hooks-recursive`), not a guard
+//!     duty: the guard does not carry CAP_LINUX_IMMUTABLE.
 //!
 //! Symlinks are never followed (lstat first, matching gitdir.rs);
 //! symlink entries in the strict set are skipped with a warning.
@@ -274,16 +276,41 @@ fn assert_owner_mode(path: &Path, meta: &fs::Metadata, mode: u32, drift: &mut Ve
     }
 }
 
-/// Warn when any `.git/hooks/` entry is not root-owned or lacks the
+/// Warn when an installed `.git/hooks/` entry is not root-owned or lacks the
 /// immutable flag (REQ-GGUARD-178). Non-blocking by design.
 fn warn_hooks_drift(git_dir: &Path) {
+    for path in hook_policy_paths(git_dir) {
+        warn_if_unlocked(&path);
+    }
+}
+
+/// The hooks directory plus every installed hook.
+///
+/// Git's own `*.sample` templates are excluded. Every `git init` and `clone`
+/// copies them from `/usr/share/git-core/templates/hooks/`, and Git dispatches
+/// hooks by exact stage name, so a `.sample` file is never executed. The
+/// requirement seals what is auto-executed; an inert example is not that, and
+/// the hook installer never seals them.
+fn hook_policy_paths(git_dir: &Path) -> Vec<PathBuf> {
     let hooks = git_dir.join("hooks");
-    warn_if_unlocked(&hooks);
+    let mut out = vec![hooks.clone()];
     if let Ok(entries) = fs::read_dir(&hooks) {
         for ent in entries.flatten() {
-            warn_if_unlocked(&ent.path());
+            let path = ent.path();
+            if !is_sample_template(&path) {
+                out.push(path);
+            }
         }
     }
+    out
+}
+
+/// True for Git's inert example hooks, which are never dispatched by stage name.
+fn is_sample_template(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".sample"))
+        .unwrap_or(false)
 }
 
 /// Warn when a tier registry (workspace level) or the host
@@ -322,13 +349,13 @@ fn warn_if_unlocked(path: &Path) {
     }
     if meta.st_uid() != 0 || meta.st_gid() != 0 {
         warn(&format!(
-            "{}: not root-owned; repair: sudo make install-hooks-recursive",
+            "{}: not root-owned; repair: sudo make -C <workspace-root> install-hooks-recursive",
             path.display()
         ));
     }
     if immutable_flag(path) == Some(false) {
         warn(&format!(
-            "{}: immutable flag missing; repair: sudo make install-hooks-recursive",
+            "{}: immutable flag missing; repair: sudo make -C <workspace-root> install-hooks-recursive",
             path.display()
         ));
     }
@@ -361,141 +388,5 @@ fn warn(msg: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mutating_subcommands_are_classified() {
-        for sub in [
-            "am",
-            "apply",
-            "cherry-pick",
-            "checkout",
-            "clean",
-            "merge",
-            "pull",
-            "rebase",
-            "reset",
-            "restore",
-            "revert",
-            "stash",
-            "submodule",
-            "switch",
-        ] {
-            assert!(is_mutating(sub), "{sub} must be classified mutating");
-        }
-    }
-
-    #[test]
-    fn non_mutating_subcommands_are_classified() {
-        for sub in [
-            "commit", "status", "log", "diff", "fetch", "push", "show", "branch", "tag",
-        ] {
-            assert!(!is_mutating(sub), "{sub} must not be classified mutating");
-        }
-    }
-
-    #[test]
-    fn immutable_flag_unknown_for_missing_path() {
-        assert_eq!(
-            immutable_flag(Path::new("/nonexistent-guard-test-path")),
-            None
-        );
-    }
-
-    #[test]
-    fn immutable_flag_reads_real_file() {
-        let dir = std::env::temp_dir().join(format!("guard-reconcile-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("plain.txt");
-        fs::write(&f, b"x").unwrap();
-        // A freshly created temp file is never immutable; the ioctl must
-        // succeed and report Some(false) on any filesystem that supports
-        // inode flags, and None where unsupported. Both are acceptable,
-        // but Some(true) is impossible here.
-        assert_ne!(immutable_flag(&f), Some(true));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn write_locked_unknown_for_missing_path() {
-        assert_eq!(
-            write_locked(Path::new("/nonexistent-guard-test-path")),
-            None
-        );
-    }
-
-    #[test]
-    fn write_locked_reads_real_file_and_directory() {
-        let dir =
-            std::env::temp_dir().join(format!("guard-reconcile-wlock-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("plain.txt");
-        fs::write(&f, b"x").unwrap();
-        // Neither a fresh file nor its parent directory carries +i or +a,
-        // so the reader must not report a lock. None is acceptable where
-        // the filesystem exposes no inode flags.
-        assert_ne!(write_locked(&f), Some(true));
-        assert_ne!(write_locked(&dir), Some(true));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn run_out_of_scope_repo_yields_no_drift() {
-        let dir =
-            std::env::temp_dir().join(format!("guard-reconcile-scope-{}", std::process::id()));
-        let git_dir = dir.join(".git");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::create_dir_all(dir.join("config")).unwrap();
-        fs::write(dir.join("config/policy.yaml"), b"k: v\n").unwrap();
-        // /tmp is outside the workspace and not a provisioned remote:
-        // reconcile must not touch it and must report no drift.
-        let drift = run(&git_dir);
-        assert!(drift.is_empty(), "unexpected drift: {:?}", drift);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn root_created_git_dir_is_not_ownership_drift() {
-        use std::os::unix::fs::PermissionsExt;
-        // lock_at exempts root from the ownership split, so a git dir root
-        // creates (clone, init) is never locked. run() must use the same rule
-        // or every root clone dies with exit 74 on a fresh 0755 git dir.
-        let base = match crate::wsroot::classify_workspace_root(env!("CARGO_MANIFEST_DIR")) {
-            crate::wsroot::WorkspaceRoot::Full(r) => std::path::PathBuf::from(r),
-            crate::wsroot::WorkspaceRoot::None => std::env::temp_dir(),
-        };
-        let dir = base.join(format!("guard-reconcile-root-{}", std::process::id()));
-        let git_dir = dir.join(".git");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let drift = run(&git_dir);
-        let ownership: Vec<&String> = drift
-            .iter()
-            .filter(|d| d.contains("git dir mode is") || d.contains("git-dir ACL absent"))
-            .collect();
-        if nix::unistd::geteuid().as_raw() == 0 {
-            assert!(ownership.is_empty(), "root is exempt: {:?}", drift);
-        } else if crate::wsroot::is_workspace_path(&dir.to_string_lossy()) {
-            assert!(!ownership.is_empty(), "non-root drift must be reported");
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn glob_match_semantics() {
-        assert!(glob_match("*_exceptions.yaml", "quality_exceptions.yaml"));
-        assert!(glob_match("*_exceptions.yaml", "_exceptions.yaml"));
-        assert!(!glob_match("*_exceptions.yaml", "exceptions.yaml"));
-        assert!(!glob_match("*_exceptions.yaml", "quality_exceptions.yml"));
-        assert!(glob_match("exemption_files.yaml", "exemption_files.yaml"));
-        assert!(!glob_match("exemption_files.yaml", "other.yaml"));
-        assert!(glob_match("*", "anything"));
-    }
-
-    #[test]
-    fn missing_git_dir_parent_yields_no_drift() {
-        let drift = run(Path::new("/"));
-        assert!(drift.is_empty());
-    }
-}
+#[path = "reconcile_tests.rs"]
+mod tests;
