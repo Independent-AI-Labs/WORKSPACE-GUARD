@@ -319,7 +319,10 @@ fn is_locked_policy_follows_the_declared_path_lists() {
     for name in [
         "quality_exceptions.yaml",
         "banned_words_exceptions.yaml",
+        "banned_words_exceptions_v5.yaml",
         "sensitive_files_exceptions.yaml",
+        "file_classifications.yaml",
+        "markdown_docs.yaml",
         "coverage_thresholds.yaml",
         "file_length_limits.yaml",
         "dead_code.yaml",
@@ -345,7 +348,7 @@ fn is_locked_policy_follows_the_declared_path_lists() {
             "{name} is ordinary worktree, not declared policy"
         );
     }
-    assert_eq!(declared.len(), 9);
+    assert_eq!(declared.len(), 12);
 }
 
 #[test]

@@ -69,6 +69,9 @@ glob_patterns:
   "dead_code.yaml": 0o644
   "*_excludes.yaml": 0o644
   "exemption_files.yaml": 0o644
+  '*_exceptions_v5.yaml': 420
+  file_classifications.yaml: 420
+  markdown_docs.yaml: 420
 
 absolute_file_paths:
   "~/.gitconfig": 0o644
