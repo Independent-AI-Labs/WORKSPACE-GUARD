@@ -1231,6 +1231,12 @@ submodule` (update), `reset/clean` (root-only paths);
 Read-only porcelains (`status, log, diff, fetch, show, ...`) skip
 reconcile: zero added latency on the hot path.
 
+`clone` and `init` are not in the mutating set: they create a tree rather than
+rewrite an existing one. The policy-directory invariant is still established
+for them, by the pre-exec ownership lock and the worktree ACL walk
+(SPEC-GIT-WSGIT 4.4.2), so a fresh clone never waits for a later mutating
+porcelain to become protected.
+
 ### 8.3 Manifest
 
 Union of, in order:
@@ -1242,8 +1248,17 @@ Union of, in order:
    YAML at runtime (REQ-GGUARD-172 dependency ceiling), so the CI
    `exemption_files.yaml` manifest is honored through these compiled
    filename patterns, which every CI exemption file matches;
-2. `<repo>/config/*.yaml` (policy configs; tracked or not, since untracked
-   policy files have no git audit trail and need reconcile most);
+2. the policy directories declared in `config/shared_locked_paths.yaml` as
+   `policy_dir_paths` and compiled to `POLICY_DIR_PATHS` (`config/`): the
+   directory itself, plus its **direct** children ending in the policy child
+   suffix (`.yaml`). Tracked or not, since untracked policy files have no git
+   audit trail and need reconcile most. Non-`.yaml` children (`*.example`,
+   `*.toml`, `*.bak.*`) and subdirectories are not policy and keep their owner.
+   The rule is non-recursive and applies only at the repository root; a nested
+   `src/config/` is never touched. The same declaration drives the pre-exec
+   ownership lock and the worktree ACL walk, because a root-owned file in an
+   agent-writable directory can be unlinked and recreated (SPEC-GIT-WSGIT
+   4.4.2, attack surface S21);
 3. the `.git/hooks` directory and its installed hook stages (Git's inert
    `*.sample` templates are excluded), the two tier registries, and the
    exempt-project registry
@@ -1257,7 +1272,7 @@ Union of, in order:
 lstat(path)
   missing                       -> skip (not every repo has every file)
   symlink (any kind)            -> WARN, skip (audit C3: never follow)
-  directory (config/, hooks/)   -> chown root:root, chmod 0755
+  directory (POLICY_DIR_PATHS, hooks/) -> chown root:root, chmod 0755
   regular file                  -> chown root:root, chmod 0644
                                    (preserve exec bit for hooks:
                                     0755 when any x bit was set)

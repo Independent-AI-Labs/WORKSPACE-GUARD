@@ -71,3 +71,59 @@ pub(crate) fn claim(path: &Path, meta: &fs::Metadata, mode: u32) -> std::io::Res
     }
     Ok(())
 }
+
+/// Claim the declared policy directories (SPEC-GIT-WSGIT 4.4.2,
+/// REQ-GGUARD-238). The directory itself is the control: POSIX unlink
+/// permission comes from the parent, so a root-owned policy file inside an
+/// agent-writable directory can be removed and recreated agent-owned without
+/// a write ever touching the original inode.
+///
+/// Non-recursive, and only at the repository root. The directory and its
+/// direct children ending in `POLICY_DIR_CHILD_SUFFIX` are claimed; every
+/// other child keeps its own owner, so `*.example`, `*.toml`, `*.bak.*` and
+/// subdirectories stay agent-editable.
+pub(crate) fn lock_policy_dirs(root: &Path, drift: &mut Vec<String>) {
+    for entry in crate::POLICY_DIR_PATHS {
+        let dir = root.join(entry);
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Err(e) = claim(&dir, &meta, super::DIR_MODE) {
+            drift.push(format!("{}: policy dir lock failed: {e}", dir.display()));
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                drift.push(format!("{}: policy dir read failed: {e}", dir.display()));
+                continue;
+            }
+        };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => continue,
+            };
+            if !name.ends_with(crate::reconcile::POLICY_DIR_CHILD_SUFFIX) {
+                continue;
+            }
+            let ent_meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    drift.push(format!("{}: policy stat failed: {e}", path.display()));
+                    continue;
+                }
+            };
+            if ent_meta.is_symlink() || !ent_meta.is_file() {
+                continue;
+            }
+            if let Err(e) = claim(&path, &ent_meta, super::FILE_MODE) {
+                drift.push(format!("{}: policy lock failed: {e}", path.display()));
+            }
+        }
+    }
+}

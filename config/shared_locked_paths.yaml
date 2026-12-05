@@ -82,3 +82,5 @@ absolute_file_paths:
   "/root/.gitconfig": 0o644
   "/root/.ssh/authorized_keys": 0o600
   "/root/.ssh/config": 0o644
+policy_dir_paths:
+  - config

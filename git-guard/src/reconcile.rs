@@ -15,8 +15,10 @@
 //! Two enforcement classes:
 //!
 //!   STRICT (drift -> caller exits EX_IOERR 74):
-//!     - `<repo>/config/` directory (root:root 0o755) and its direct
-//!       `*.yaml` children (root:root 0o644): the repo policy set.
+//!     - the declared policy directories (`POLICY_DIR_PATHS`, `config/`):
+//!       the directory root:root 0o755 and its direct children ending in
+//!       `POLICY_DIR_CHILD_SUFFIX` root:root 0o644. Non-recursive; other
+//!       children keep their own owner (REQ-GGUARD-238).
 //!     - files matching the compiled LOCKED_GLOB_PATTERNS
 //!       (e.g. `*_exceptions.yaml`, `exemption_files.yaml`) and
 //!       LOCKED_INDIVIDUAL_FILE_PATHS (e.g. `.gitmodules`) anywhere in
@@ -133,40 +135,50 @@ fn in_scope(toplevel: &Path) -> bool {
     crate::wsroot::is_workspace_path(&s) || crate::remote::repo_targets_provisioned_host(&s)
 }
 
-/// `<repo>/config/` and its direct `*.yaml` children (non-recursive;
-/// SPEC-GIT-GUARD section 8.4).
+/// Child suffix that makes a direct child of a policy directory policy.
+/// One definition, shared with the ownership lock and the worktree ACL walk
+/// (REQ-GGUARD-238).
+pub const POLICY_DIR_CHILD_SUFFIX: &str = ".yaml";
+
+/// The declared policy directories (SPEC-GIT-WSGIT 4.4.2): the directory
+/// itself plus its direct children ending in `POLICY_DIR_CHILD_SUFFIX`.
+/// Non-recursive, and only at the repository root. Every other child keeps
+/// its own owner and grants: `*.example`, `*.toml`, `*.bak.*` and
+/// subdirectories are not policy (REQ-GGUARD-238).
 fn reconcile_config_policy(toplevel: &Path, drift: &mut Vec<String>) {
-    let dir = toplevel.join("config");
-    let meta = match fs::symlink_metadata(&dir) {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-    if meta.is_symlink() {
-        warn(&format!("{}: symlink, skipped", dir.display()));
-        return;
-    }
-    if !meta.is_dir() {
-        return;
-    }
-    assert_owner_mode(&dir, &meta, DIR_MODE, drift);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for ent in entries.flatten() {
-            let path = ent.path();
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_owned(),
-                None => continue,
-            };
-            if !name.ends_with(".yaml") {
-                continue;
-            }
-            match fs::symlink_metadata(&path) {
-                Ok(m) if m.is_symlink() => {
-                    warn(&format!("{}: symlink, skipped", path.display()));
+    for entry in crate::POLICY_DIR_PATHS {
+        let dir = toplevel.join(entry);
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_symlink() {
+            warn(&format!("{}: symlink, skipped", dir.display()));
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        assert_owner_mode(&dir, &meta, DIR_MODE, drift);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n.to_owned(),
+                    None => continue,
+                };
+                if !name.ends_with(POLICY_DIR_CHILD_SUFFIX) {
+                    continue;
                 }
-                Ok(m) if m.is_file() => {
-                    assert_owner_mode(&path, &m, FILE_MODE, drift);
+                match fs::symlink_metadata(&path) {
+                    Ok(m) if m.is_symlink() => {
+                        warn(&format!("{}: symlink, skipped", path.display()));
+                    }
+                    Ok(m) if m.is_file() => {
+                        assert_owner_mode(&path, &m, FILE_MODE, drift);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }

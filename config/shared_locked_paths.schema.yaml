@@ -35,3 +35,7 @@ fields:
     required: false
     default: "{}"
     description: "Absolute paths (with an optional leading ~ for the current user $HOME, or a literal /root/ path for root) of files OUTSIDE the repo tree that the home-lock program chowns to root:root and mode-sets. Covers ~/.gitconfig, ~/.config/git/config, ~/.gitconfig.local, ~/.ssh/authorized_keys, ~/.ssh/config, plus /root/ equivalents. Private id_* keys and shell rc files are deliberately NOT listed. Key = absolute or ~ -prefixed path, value = octal mode (e.g. 0o644 for gitconfig, 0o600 for authorized_keys)."
+  - path: policy_dir_paths
+    type: list<string>
+    required: true
+    description: Policy directories at the repository root. The directory itself is locked root:root 0755 with no named ACL grant, and its direct children ending in .yaml are locked root:root 0644. Non-recursive. Other children keep their own owner and grants. Runtime and application configuration must not live here. See SPEC-GIT-WSGIT 4.4.2 and REQ-GGUARD-238.

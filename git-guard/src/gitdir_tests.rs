@@ -457,3 +457,49 @@ fn glob_trees_handles_root_is_file() {
     lock_worktree_globs(&f, &mut drift);
     assert!(drift.is_empty(), "a non-directory root is skipped");
 }
+
+#[test]
+fn lock_policy_dirs_claims_the_directory_and_its_yaml_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("config");
+    fs::create_dir_all(&config).unwrap();
+    let policy = config.join("shell_guard_policy.yaml");
+    fs::write(&policy, b"x").unwrap();
+    let template = config.join("agent-git-identity.example");
+    fs::write(&template, b"x").unwrap();
+    let nested = root.join("src").join("config");
+    fs::create_dir_all(&nested).unwrap();
+    let nested_file = nested.join("app.yaml");
+    fs::write(&nested_file, b"x").unwrap();
+
+    let mut drift = Vec::new();
+    chown::lock_policy_dirs(root, &mut drift);
+
+    if nix::unistd::geteuid().as_raw() == 0 {
+        assert!(drift.is_empty(), "unexpected drift: {drift:?}");
+        let d = fs::symlink_metadata(&config).unwrap();
+        assert_eq!(
+            (d.st_uid(), d.st_gid()),
+            (0, 0),
+            "the directory is the control"
+        );
+        assert_eq!(d.st_mode() & 0o777, 0o755);
+        let p = fs::symlink_metadata(&policy).unwrap();
+        assert_eq!((p.st_uid(), p.st_gid()), (0, 0));
+        assert_eq!(p.st_mode() & 0o777, 0o644);
+        let t = fs::symlink_metadata(&template).unwrap();
+        assert_ne!(t.st_uid(), 0, "a non-policy child keeps its own owner");
+        let n = fs::symlink_metadata(&nested_file).unwrap();
+        assert_ne!(
+            n.st_uid(),
+            0,
+            "the declaration is repository-root-relative: src/config is ordinary worktree"
+        );
+    } else {
+        assert!(
+            drift.iter().any(|d| d.contains("policy dir lock failed")),
+            "an unprivileged lock must surface the ownership failure: {drift:?}"
+        );
+    }
+}

@@ -216,19 +216,77 @@ The worktree stays agent-owned. Git runs as `wsgit`, so it needs access.
 Ownership is **never** changed here.
 
 The access ACL preserves each entry's existing owner, group and other bits and
-adds one named user:
+names both principals:
 
 ```
 user::<existing owner bits>
 user:wsgit:rwx
+user:<agent>:rwx
 group::<existing group bits>
-mask::rwx
+mask::<existing group bits>
 other::<existing other bits>
 ```
+
+The agent is named because a cloned worktree is created by the agent's own
+`git clone`; without that grant the agent cannot edit the checkout it just made.
+The mask is never widened beyond the entry's existing group bits.
 
 This matters: a scratch repository created `0700` must not become world-readable
 because Git ran in it. The earlier fixed `group::rwx / other::r-x` form widened
 every tree it touched and is withdrawn.
+
+#### 4.4.1 Policy entries carry no named grant
+
+An entry that is locked policy is stripped of every named user instead:
+
+```
+user::<existing owner bits>
+group::<existing group bits>
+mask::<existing group bits>
+other::<existing other bits>
+```
+
+Policy is identified from the compiled lists in `config/shared_locked_paths.yaml`
+(`LOCKED_RECURSIVE_TREE_PATHS`, `LOCKED_INDIVIDUAL_FILE_PATHS`,
+`LOCKED_GLOB_PATTERNS`), from root ownership of a directory, and from the
+policy-directory rule in 4.4.2. The guard parses no YAML at runtime
+(REQ-GGUARD-172 dependency ceiling).
+
+#### 4.4.2 Policy directories: the parent is the control
+
+A root-owned policy file is **not** protected while its parent directory is
+agent-writable. POSIX unlink permission comes from the directory rather than
+the file: the agent can remove a root-owned `0644` policy file and recreate it
+agent-owned, without a write ever touching the original inode. A file-level
+write check cannot observe this (attack surface S21).
+
+`<repo>/config/` is therefore a policy directory, declared once in
+`config/shared_locked_paths.yaml` as `policy_dir_paths` and compiled to
+`POLICY_DIR_PATHS`. The rule is structural and non-recursive:
+
+- the directory itself is root-owned `0755` and carries no named grant;
+- its **direct** children whose name ends in the policy child suffix (`.yaml`)
+  are root-owned `0644` policy files and carry no named grant;
+- every other child keeps its own owner and its own grants.
+
+The third bullet is essential. `config/` legitimately holds non-policy
+entries: `*.example` templates, `*.toml` account files, `*.bak.*` copies, and
+subdirectories such as `himalaya/`, `aide/`, `auditd/`, `sandbox/`, `systemd/`.
+Those stay agent-editable. Propagating the directory's policy state to every
+child would strip their grants and is forbidden.
+
+The rule applies only at the repository root. A nested `src/config/` is ordinary
+worktree and is never locked.
+
+One declaration enforces the rule in three places: the ownership lock
+(`gitdir::lock_at`), the worktree ACL walk (`gitacl::own_worktree_acls`), and
+post-exec reconcile (SPEC-GIT-GUARD 8.3). The lock runs on the pre-exec path, so
+a fresh clone is covered without waiting for a mutating porcelain.
+
+**Runtime and application configuration shall not live in `config/`.** A file
+the agent must create or replace at runtime cannot satisfy this rule, because
+the directory no longer permits create or unlink. Such configuration belongs in
+a separate directory outside the policy tree.
 
 Default ACLs are set **only on directories Git must write** (the worktree root
 and the git dir), so new entries inherit access for both principals:
@@ -255,8 +313,11 @@ Git sets `umask(0o002)` in the child, so files it creates keep group write. The
 child's only supplementary group is `wsgit` (section 3.1 step 4), so group write
 does not cross users.
 
-The walk prunes `.git`, `.venv`, `node_modules` and `target`. Real Git never
-reads or writes them, and `.git` is handled by the ownership split.
+The walk prunes `.git`, `.venv`, `node_modules`, `target`, `.boot-linux` and
+`.boot-macos`. Real Git never reads or writes them, and `.git` is handled by the
+ownership split. Symlinks are never granted: the write would follow them.
+Immutable and append-only entries are skipped, because a write grant would strip
+the control protecting guard policy.
 
 ### 4.5 ACL implementation
 
@@ -941,6 +1002,7 @@ of 2026-11-28; each control requires a guest probe before adoption.
 | S2 | `setxattr` follows a `.git` symlink → arbitrary ACL grant | `lsetxattr`/`lgetxattr` + refuse before write | 4.5, 4.6 |
 | S3 | `.git` gitfile gets directory mode `0o775` | branch on file type; lock gitfile `0o644`; resolve real gitdir | 4.6 |
 | S4 | Grant applied before the scope check → caller-chosen path ACL'd | scope selects the identity: out of scope runs capless as the caller, no grant | 4.7 |
+| S21 | Agent-writable `config/` directory → unlink and recreate a root-owned policy file agent-owned, defeating every file-level lock | `config/` is a root-owned policy directory with no named grant; direct `*.yaml` children are policy; runtime config lives outside `config/` | 4.4.2 |
 
 ### 13.2 Confinement and cross-user
 
@@ -1053,6 +1115,7 @@ attack surface register:
 | G31 | a privileged invocation brokers its hooks, so a hook's `git` is the guard and a hook subprocess that closes inherited descriptors still works (7.4, REQ-GGUARD-233) | IMPLEMENTED: `exec.rs` creates the hook channel for a privileged in-scope caller; `exec_env` injects the hook client PATH for it. Regression 27 pins both |
 | G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged |
 | G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | IMPLEMENTED: `read_ppid_of(client)` reads `/proc/<client>/status`; `run()` passes the SO_PEERCRED client pid. Repairs the 064/183/184 exemptions through the frontend |
+| G35 | a policy directory is claimed at the directory, so a root-owned policy file cannot be unlinked and recreated by the agent (4.4.2, REQ-GGUARD-238, S21) | PLANNED: `POLICY_DIR_PATHS` compiled from `policy_dir_paths` drives `gitdir::lock_at`, `gitacl::own_worktree_acls` and reconcile. The executing probe must attempt a real unlink and recreate rather than a file-level write check |
 
 Evidence: `make test-vm-guard`, disposable QEMU guest, 12 vCPU / 12g, exit 0,
 `1 passed in 200.39s`, "Tier 3 complete" and "QEMU guest E2E complete". Probe

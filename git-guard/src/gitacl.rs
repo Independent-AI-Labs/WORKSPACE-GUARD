@@ -344,12 +344,27 @@ pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Ve
             worktree.display()
         ));
     }
-    grant_entries(worktree, wsgit, agent, false, drift);
+    grant_entries(worktree, worktree, wsgit, agent, false, false, drift);
 }
 
 /// Access-ACL pass over the children of `dir`. `locked` propagates: once a
 /// directory is policy, every entry below it is policy too.
-fn grant_entries(dir: &Path, wsgit: Uid, agent: Uid, locked: bool, drift: &mut Vec<String>) {
+///
+/// `policy_dir` is the declared policy-directory state (SPEC-GIT-WSGIT 4.4.2,
+/// REQ-GGUARD-238). It does NOT propagate to every child: only direct children
+/// ending in `POLICY_DIR_CHILD_SUFFIX` are policy, so `*.example`, `*.toml`,
+/// `*.bak.*` and subdirectories keep their grants. `root` is the worktree root,
+/// because the declaration is repository-root-relative: a nested `src/config/`
+/// is ordinary worktree.
+fn grant_entries(
+    dir: &Path,
+    root: &Path,
+    wsgit: Uid,
+    agent: Uid,
+    locked: bool,
+    policy_dir: bool,
+    drift: &mut Vec<String>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -377,7 +392,12 @@ fn grant_entries(dir: &Path, wsgit: Uid, agent: Uid, locked: bool, drift: &mut V
             continue;
         }
         let ent_mode = ent_meta.st_mode() & 0o777;
-        let policy = locked || is_locked_policy(name, &ent_meta);
+        let declared_dir =
+            dir == root && ent_meta.is_dir() && crate::POLICY_DIR_PATHS.contains(&name);
+        let policy_child = policy_dir
+            && ent_meta.is_file()
+            && name.ends_with(crate::reconcile::POLICY_DIR_CHILD_SUFFIX);
+        let policy = locked || declared_dir || policy_child || is_locked_policy(name, &ent_meta);
         let entries = if policy {
             policy_entries_preserving(ent_mode)
         } else {
@@ -387,7 +407,8 @@ fn grant_entries(dir: &Path, wsgit: Uid, agent: Uid, locked: bool, drift: &mut V
             drift.push(format!("{}: worktree ACL failed: {e}", path.display()));
         }
         if ent_meta.is_dir() {
-            grant_entries(&path, wsgit, agent, policy, drift);
+            let child_locked = if declared_dir { false } else { policy };
+            grant_entries(&path, root, wsgit, agent, child_locked, declared_dir, drift);
         }
     }
 }

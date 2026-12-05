@@ -359,3 +359,53 @@ fn ensure_git_dir_acl_grants_wsgit_write() {
     assert!(grants_named_user(&raw, Uid::from_raw(4242), PERM_RWX));
     assert!(!grants_named_user(&raw, Uid::from_raw(1000), PERM_WRITE));
 }
+
+#[test]
+fn policy_directory_names_nobody_and_keeps_non_policy_children_granted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let config = root.join("config");
+    fs::create_dir_all(config.join("himalaya")).expect("config subdir");
+    let policy = config.join("shell_guard_policy.yaml");
+    fs::write(&policy, b"x").expect("policy");
+    let template = config.join("agent-git-identity.example");
+    fs::write(&template, b"x").expect("template");
+    let account = config.join("account.toml");
+    fs::write(&account, b"x").expect("toml");
+    let backup = config.join("coverage_thresholds.yaml.bak.1");
+    fs::write(&backup, b"x").expect("backup");
+    let nested = root.join("src").join("config");
+    fs::create_dir_all(&nested).expect("nested");
+    let nested_file = nested.join("app.yaml");
+    fs::write(&nested_file, b"x").expect("nested file");
+
+    let agent = Uid::from_raw(1000);
+    assert!(walk(root).is_empty(), "walk must not report drift");
+
+    let dir_acl = acl_of(&config).expect("the policy directory must carry an ACL");
+    assert!(
+        !grants_named_user(&dir_acl, agent, PERM_WRITE),
+        "the policy directory must not grant the agent write: unlink permission \
+         comes from the directory, so a grant here defeats every file-level lock \
+         (REQ-GGUARD-238, S21)"
+    );
+    let policy_acl = acl_of(&policy).expect("policy file ACL");
+    assert!(
+        !grants_named_user(&policy_acl, agent, PERM_WRITE),
+        "a direct .yaml child of a policy directory is policy"
+    );
+
+    for kept in [&template, &account, &backup, &nested_file] {
+        let raw = acl_of(kept).expect("a non-policy entry must be granted");
+        assert!(
+            grants_named_user(&raw, agent, PERM_RWX),
+            "{} is not policy and must stay agent-editable",
+            kept.display()
+        );
+    }
+    let sub = acl_of(&config.join("himalaya")).expect("subdir ACL");
+    assert!(
+        grants_named_user(&sub, agent, PERM_RWX),
+        "a subdirectory of a policy directory is not policy: the rule is non-recursive"
+    );
+}

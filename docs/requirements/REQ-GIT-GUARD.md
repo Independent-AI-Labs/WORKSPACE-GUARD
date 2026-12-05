@@ -1217,8 +1217,9 @@ guard. Operator discipline alone is insufficient.
   step and no operator action.
 - **REQ-GGUARD-176**: After any mutating porcelain exits, the guard
   shall reconcile the policy manifest (union of WORKSPACE-CI
-  `config/exemption_files.yaml` and the repo's `config/*.yaml` policy
-  set): re-assert `root:root` and mode `0644` (regular files) via its
+  `config/exemption_files.yaml`, the compiled locked-path globs, and the
+  declared policy directories of REQ-GGUARD-238): re-assert `root:root` and
+  mode `0644` (regular files) via its
   own `cap_chown`/`cap_fowner` (never loaned onward), never following
   symlinks (`AT_SYMLINK_NOFOLLOW`; symlink entries are skipped with a typed
   `reconcile-symlink-skipped` REQ-GGUARD-112 warning). Rationale: git's
@@ -1702,6 +1703,26 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   client pid shall deny, and shall never fall back to `self`. An executing unit
   test shall assert that an explicit pid reads that process's status and that an
   unreadable pid returns nothing.
+- **REQ-GGUARD-238**: A policy directory shall be protected at the directory as
+  well as at its files. POSIX unlink permission derives from the parent
+  directory, so an agent-writable `config/` lets the agent remove a root-owned
+  `0644` policy file and recreate it agent-owned without writing the original
+  inode. The guard shall therefore claim every directory declared in
+  `config/shared_locked_paths.yaml` `policy_dir_paths` (compiled to
+  `POLICY_DIR_PATHS`) as `root:root 0755` with no named ACL grant, and shall
+  treat its **direct** children ending in the policy child suffix (`.yaml`) as
+  `root:root 0644` policy with no named grant. The rule is non-recursive and
+  applies only at the repository root; a nested `src/config/` is ordinary
+  worktree. Every other child (`*.example`, `*.toml`, `*.bak.*`, subdirectories)
+  shall keep its own owner and its own grants; propagating the directory's
+  policy state to all children is forbidden. One declaration shall drive the
+  pre-exec ownership lock, the worktree ACL walk, and post-exec reconcile, so
+  the three cannot disagree and a fresh clone is protected without a mutating
+  porcelain. Runtime and application configuration shall not reside in a policy
+  directory. An executing test shall attempt a real unlink and recreate of a
+  root-owned policy file inside an agent-writable policy-directory fixture and
+  assert refusal; a file-level write check alone is not sufficient evidence,
+  because it passes while this bypass is open.
 
 ---
 
