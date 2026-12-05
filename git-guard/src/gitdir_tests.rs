@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn needs_lock_flags_non_root_owned() {
-    assert!(needs_lock(1000, 1000));
-    assert!(needs_lock(1000, 0));
-    assert!(!needs_lock(0, 0));
+    assert!(chown::needs_lock(1000, 1000));
+    assert!(chown::needs_lock(1000, 0));
+    assert!(!chown::needs_lock(0, 0));
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn cpath_rejects_nul_byte() {
     use std::os::unix::ffi::OsStringExt;
     let bad = std::ffi::OsString::from_vec(vec![b'a', 0, b'b']);
     let p = PathBuf::from(bad);
-    let res = cpath(&p);
+    let res = chown::cpath(&p);
     assert!(res.is_err());
 }
 
@@ -144,8 +144,13 @@ fn is_hook_file_detects_hooks() {
 
 #[test]
 fn glob_files_no_crash_on_various_inputs() {
-    lock_worktree_globs(Path::new("/nonexistent-path-1234"));
-    lock_worktree_globs(tempfile::tempdir().unwrap().path());
+    let mut drift = Vec::new();
+    lock_worktree_globs(Path::new("/nonexistent-path-1234"), &mut drift);
+    assert_eq!(drift.len(), 1, "an unreadable root must be reported");
+    let dir = tempfile::tempdir().unwrap();
+    let mut clean = Vec::new();
+    lock_worktree_globs(dir.path(), &mut clean);
+    assert!(clean.is_empty(), "an empty readable root reports nothing");
 }
 
 #[test]
@@ -165,7 +170,7 @@ fn glob_files_finds_nested_exceptions() {
     fs::create_dir_all(&sub).unwrap();
     fs::write(sub.join("deep_exceptions.yaml"), b"x").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 
     assert!(root.join("quality_exceptions.yaml").exists());
     assert!(root.join("other.txt").exists());
@@ -186,7 +191,7 @@ fn glob_files_skips_dotgit() {
     let exc = root.join("quality_exceptions.yaml");
     fs::write(&exc, b"x").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
     assert!(exc.exists());
 }
 
@@ -200,7 +205,7 @@ fn glob_files_handles_symlink_exceptions_file() {
     let link = root.join("link_exceptions.yaml");
     std::os::unix::fs::symlink(&real_file, &link).unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 
     assert!(real_file.exists());
     assert!(link.exists());
@@ -214,7 +219,7 @@ fn glob_files_handles_broken_symlink() {
     let link = root.join("broken_exceptions.yaml");
     std::os::unix::fs::symlink("/nonexistent", &link).unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 }
 
 #[test]
@@ -226,7 +231,7 @@ fn glob_files_multiple_patterns_independent() {
     fs::write(root.join("bar_exceptions.yaml"), b"x").unwrap();
     fs::write(root.join("other.txt"), b"x").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 
     assert!(root.join("foo_exceptions.yaml").exists());
     assert!(root.join("bar_exceptions.yaml").exists());
@@ -246,14 +251,19 @@ fn glob_files_deeply_nested() {
     let deep_file = cur.join("deep_exceptions.yaml");
     fs::write(&deep_file, b"x").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
     assert!(deep_file.exists());
 }
 
 #[test]
 fn glob_trees_no_crash_on_nonexistent() {
-    lock_worktree_globs(Path::new("/nonexistent-path-1234"));
-    lock_worktree_globs(tempfile::tempdir().unwrap().path());
+    let mut drift = Vec::new();
+    lock_worktree_globs(Path::new("/nonexistent-path-1234"), &mut drift);
+    assert_eq!(drift.len(), 1, "an unreadable root must be reported");
+    let dir = tempfile::tempdir().unwrap();
+    let mut clean = Vec::new();
+    lock_worktree_globs(dir.path(), &mut clean);
+    assert!(clean.is_empty(), "an empty readable root reports nothing");
 }
 
 #[test]
@@ -265,7 +275,7 @@ fn glob_trees_skips_dotgit() {
     fs::create_dir_all(&git_dir).unwrap();
     fs::write(git_dir.join("config"), b"[core]").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 
     assert!(git_dir.join("config").exists());
 }
@@ -279,7 +289,7 @@ fn glob_trees_does_not_lock_plain_dirs() {
     fs::create_dir_all(&normal).unwrap();
     fs::write(normal.join("main.rs"), b"fn main() {}").unwrap();
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 
     assert!(normal.join("main.rs").exists());
 }
@@ -427,13 +437,15 @@ fn glob_trees_does_not_crash_on_large_dir_hierarchy() {
         fs::write(sub.join("file.txt"), b"x").unwrap();
     }
 
-    lock_worktree_globs(root);
+    lock_worktree_globs(root, &mut Vec::new());
 }
 
 #[test]
 fn glob_trees_handles_empty_root() {
     let dir = tempfile::tempdir().unwrap();
-    lock_worktree_globs(dir.path());
+    let mut drift = Vec::new();
+    lock_worktree_globs(dir.path(), &mut drift);
+    assert!(drift.is_empty());
 }
 
 #[test]
@@ -441,5 +453,7 @@ fn glob_trees_handles_root_is_file() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("not_a_dir");
     fs::write(&f, b"x").unwrap();
-    lock_worktree_globs(&f);
+    let mut drift = Vec::new();
+    lock_worktree_globs(&f, &mut drift);
+    assert!(drift.is_empty(), "a non-directory root is skipped");
 }

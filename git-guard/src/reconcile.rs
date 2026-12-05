@@ -378,8 +378,17 @@ pub(crate) fn write_locked(path: &Path) -> Option<bool> {
 
 /// The one reviewed ioctl wrapper (REQ-GGUARD-121); any error means
 /// "unknown", never a locked inode.
+///
+/// `O_NOFOLLOW` is required: following a symlink would read the target's
+/// flags and report a link as locked, or an unlocked target as the link's
+/// state. The caller walks a tree the agent controls.
 fn inode_flags(path: &Path) -> Option<u32> {
-    let fd = fs::File::open(path).ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
     crate::linux_ffi::immutable_flags(fd.as_fd()).ok()
 }
 

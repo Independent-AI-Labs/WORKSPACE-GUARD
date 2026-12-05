@@ -136,7 +136,7 @@ fn apply_dir(
                 None => continue,
             };
             if is_policy_name(&name) {
-                crate::gitdir::lock_root_tree(&path, git_dir);
+                crate::gitdir::lock_root_tree(&path, git_dir, drift);
             } else {
                 own_mutable_tree(&path, wsgit, drift);
             }

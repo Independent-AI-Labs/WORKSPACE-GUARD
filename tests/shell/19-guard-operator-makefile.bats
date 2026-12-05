@@ -35,8 +35,11 @@ teardown() { guard_teardown; }
     local recipe
     recipe="$(make -n build-guard 2>&1)"
     [[ "$recipe" == *'rm -f '*'/target/release/workspace-guard'* ]]
-    [[ "$recipe" == *'guard-release-exec install-git-guard build-only'* ]]
+    [[ "$recipe" == *'scripts/install-git-guard build-only'* ]]
     [[ "${recipe%%install-git-guard build-only*}" == *'rm -f '* ]]
+    # build-only compiles; it must not install anything from the checkout.
+    [[ "$recipe" != *'install-host-exec'* ]]
+    [[ "$recipe" != *'guard-release-exec'* ]]
 }
 
 @test "deploy-guard runs the orchestrator through the pinned deploy stage" {
@@ -77,12 +80,16 @@ teardown() { guard_teardown; }
     ! grep -q 'target/release/workspace-yaml-edit" "$(YAML_EDIT)"' "$mk"
 }
 
-@test "root-mode Makefile targets execute from the published release" {
+@test "install and uninstall Makefile targets execute from the published release" {
     local mk="$GUARD_ROOT/Makefile"
-    grep -q 'guard-release-exec install-git-guard build-only' "$mk"
     grep -q 'guard-release-exec install-git-guard uninstall' "$mk"
     grep -q 'guard-release-exec uninstall-shell-guard' "$mk"
     grep -q 'guard-release-exec uninstall-lock-runtime' "$mk"
+    # Building is not installing: build-only runs from the checkout, the same
+    # way build-shell-guard does, so the guest gate can build the tree under
+    # test without a published release of that same tree.
+    ! grep -q 'guard-release-exec install-git-guard build-only' "$mk"
+    grep -q 'scripts/install-git-guard build-only' "$mk"
 }
 
 @test "no script stages a checkout copy for root execution (HG-16)" {

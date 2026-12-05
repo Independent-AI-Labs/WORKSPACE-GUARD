@@ -2,9 +2,11 @@
 #
 # This repo owns the installation of every host guard (git, shell, binary
 # lock). The git guard install logic lives in scripts/install-git-guard and
-# scripts/lib/guard-*.sh; root modes run from the published immutable release
-# through scripts/guard-release-exec. Only the deploy orchestrator may read the
-# checkout, via scripts/guard-deploy-stage, pinned to origin/main (HG-16).
+# scripts/lib/guard-*.sh; install and uninstall modes run from the published
+# immutable release through scripts/guard-release-exec. Build-only compiles
+# from the checkout, like build-shell-guard, and installs nothing. Only the
+# deploy orchestrator may read the checkout for an install, via
+# scripts/guard-deploy-stage, pinned to origin/main (HG-16).
 # WORKSPACE-CI is consumed only as the immutable artifact that supplies the
 # Rust toolchain and the contract checks the git guard calls.
 #
@@ -341,6 +343,11 @@ test-podman-provision: init-check ## Podman host-provision E2E only (phases 0-4,
 # =============================================================================
 
 build-guard: ## Build git-guard binary (ROOT)
+	# Build-only compiles and claims target/; it installs nothing. It runs
+	# from the checkout exactly like build-shell-guard, because requiring a
+	# published release of the tree under test in order to build that tree
+	# is circular and broke the QEMU guest gate. Install and uninstall modes
+	# still run only from the published immutable release (HG-16).
 	if [ "$$(id -u)" != "0" ]; then \
 		echo "ERROR: build-guard needs root (install consumes target/ artifacts): sudo make build-guard" >&2; \
 		exit 1; \
@@ -349,7 +356,7 @@ build-guard: ## Build git-guard binary (ROOT)
 		"$(_GG_DIR)/target/release/workspace-guard.mode" \
 		"$(_GG_DIR)/target/x86_64-unknown-linux-musl/release/workspace-guard" \
 		"$(_GG_DIR)/target/x86_64-unknown-linux-musl/release/workspace-guard.mode"
-	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" CARGO_TARGET_DIR="$(_GG_DIR)/target" RUSTUP_HOME="$(RUSTUP_HOME)" CARGO_HOME="$(CARGO_HOME)" PATH="$(_CARGO_BOOT):$$PATH" $(SCRIPT_BASH) scripts/guard-release-exec install-git-guard build-only
+	WORKSPACE_GUARD_ROOT="$(REPO_ROOT)" CI_DIR="$(CI_DIR)" CARGO_TARGET_DIR="$(_GG_DIR)/target" RUSTUP_HOME="$(RUSTUP_HOME)" CARGO_HOME="$(CARGO_HOME)" PATH="$(_CARGO_BOOT):$$PATH" $(SCRIPT_BASH) scripts/install-git-guard build-only
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(REPO_ROOT)/target/agent"
 	install -d -o "$${SUDO_USER:-root}" -m 0755 "$(_GG_DIR)/target/agent"
 

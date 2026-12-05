@@ -5,10 +5,11 @@
 # logic lives here.
 #
 # Modes: install-host-exec | check-host-exec | check-host | uninstall | build-only
-# Root modes run through scripts/guard-release-exec from the published
-# immutable release when invoked from the Makefile. The sealed tree,
-# dpkg-divert slots, and /usr/lib/git-core
-# exec-path guard follow the same scheme as install-shell-guard.
+# Install and uninstall modes run through scripts/guard-release-exec from the
+# published immutable release when invoked from the Makefile. build-only
+# compiles from the checkout and installs nothing, so it runs directly, the
+# same way build-shell-guard does. The sealed tree, the dpkg-divert slots and
+# the /usr/lib/git-core exec-path guard follow the install-shell-guard scheme.
 set -euo pipefail
 
 _SELF="${BASH_SOURCE[0]:-$0}"

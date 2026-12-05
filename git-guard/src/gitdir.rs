@@ -72,18 +72,16 @@
 //! NOT hardcoded in Rust.  Edit the YAML and rebuild; no code changes
 //! needed to add or remove a locked path.
 
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::os::linux::fs::MetadataExt;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nix::fcntl::AtFlags;
-use nix::unistd::{chown, fchownat, Gid, Uid};
-
 use crate::GIT_ORIGINAL_PATH;
+
+#[path = "gitdir_chown.rs"]
+mod chown;
 
 /// Mode for regular files: world-readable, root-writable only.
 const FILE_MODE: u32 = 0o644;
@@ -154,9 +152,11 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     // root-owned and the exec path refuses to run real Git.
     let wsgit = crate::wsgit::wsgit_ids();
     if let Some((uid, _)) = wsgit {
-        let agent = fs::metadata(&toplevel)
-            .map(|m| Uid::from_raw(m.st_uid()))
-            .unwrap_or_else(|_| Uid::from_raw(0));
+        // The agent principal is the calling identity, never the worktree
+        // root's owner. A clone runs real Git as wsgit, so the root it creates
+        // is wsgit-owned; deriving the principal from it named wsgit twice and
+        // dropped the agent grant entirely.
+        let agent = nix::unistd::geteuid();
         // `rev-parse --absolute-git-dir` always resolves a `.git` gitfile to
         // its target directory, so the gitfile itself would never be owned.
         // Pass the gitfile when the worktree has one: it is a root-owned
@@ -184,18 +184,23 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
         }
     }
 
+    // A failed claim leaves a policy path agent-owned. Reporting success
+    // there is the defect REQ-GGUARD-198 forbids, so every lock failure is
+    // collected and aborts the invocation.
+    let mut drift = Vec::new();
+
     // 1. Recursive tree paths. The git dir uses the ownership split
     // (REQ-GGUARD-188/189/190): root owns policy paths, wsgit owns mutable
     // state.
     for entry in crate::LOCKED_RECURSIVE_TREE_PATHS {
         if *entry == ".git" {
             if wsgit.is_none() {
-                lock_tree(git_dir, git_dir);
+                lock_tree(git_dir, git_dir, &mut drift);
             }
         } else {
             let path = toplevel.join(entry);
             if path.exists() {
-                lock_tree(&path, &path);
+                lock_tree(&path, &path, &mut drift);
             }
         }
     }
@@ -204,7 +209,14 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     for &(file_path, mode) in crate::LOCKED_INDIVIDUAL_FILE_PATHS {
         let path = toplevel.join(file_path);
         if path.exists() && !path.is_symlink() {
-            lock_file(&path, mode);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if let Err(e) = chown::claim(&path, &meta, mode) {
+                        drift.push(format!("{}: lock failed: {e}", path.display()));
+                    }
+                }
+                Err(e) => drift.push(format!("{}: lock stat failed: {e}", path.display())),
+            }
         }
     }
 
@@ -213,8 +225,18 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     // is unconditional: edits to locked policy files go through the
     // root-gated workspace-yaml-edit binary (SPEC-YAML-EDIT); there is
     // no unseal skip list.
-    lock_worktree_globs(&toplevel);
-    Ok(())
+    lock_worktree_globs(&toplevel, &mut drift);
+    if drift.is_empty() {
+        return Ok(());
+    }
+    for d in &drift {
+        eprintln!("guard: policy lock drift: {d}");
+    }
+    Err(crate::GuardError::GuardUnavailable(format!(
+        "the policy ownership lock could not be applied to {}; \
+         real Git was not run. Run sudo make deploy-guard.",
+        toplevel.display()
+    )))
 }
 
 /// True when the ownership lock applies to the repo at `toplevel`: repos
@@ -245,49 +267,71 @@ fn is_pruned_dir(name: &str) -> bool {
 /// Previously each pattern triggered its own full worktree walk (7+
 /// traversals per lock pass); now every entry is visited once and
 /// matched against all patterns.
-fn lock_worktree_globs(root: &Path) {
-    match fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_symlink() => {
-            let _ = lchown_root(root);
+fn lock_worktree_globs(root: &Path, drift: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) => {
+            drift.push(format!("{}: lock stat failed: {e}", root.display()));
+            return;
         }
-        Ok(meta) if meta.is_dir() => {
-            if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
-                if name != ".git"
-                    && crate::LOCKED_RECURSIVE_TREE_GLOB_PATTERNS
-                        .iter()
-                        .any(|p| glob_match(p, name))
-                {
-                    lock_tree(root, root);
-                    return;
-                }
-            }
-            if let Ok(entries) = fs::read_dir(root) {
-                for ent in entries.flatten() {
-                    let path = ent.path();
-                    let file_name = match path.file_name().and_then(|n| n.to_str()) {
-                        Some(n) => n.to_owned(),
-                        None => continue,
-                    };
-                    if path.is_dir() && !is_pruned_dir(&file_name) {
-                        lock_worktree_globs(&path);
-                    } else if path.is_file() {
-                        for &(pattern, mode) in crate::LOCKED_GLOB_PATTERNS {
-                            if glob_match(pattern, &file_name) {
-                                lock_file(&path, mode);
-                                break;
+    };
+    if meta.is_symlink() {
+        if let Err(e) = chown::lchown_root(root) {
+            drift.push(format!("{}: lock failed: {e}", root.display()));
+        }
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
+        if name != ".git"
+            && crate::LOCKED_RECURSIVE_TREE_GLOB_PATTERNS
+                .iter()
+                .any(|p| glob_match(p, name))
+        {
+            lock_tree(root, root, drift);
+            return;
+        }
+    }
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) => {
+            drift.push(format!("{}: lock read failed: {e}", root.display()));
+            return;
+        }
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let file_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_owned(),
+            None => continue,
+        };
+        if path.is_dir() && !is_pruned_dir(&file_name) {
+            lock_worktree_globs(&path, drift);
+        } else if path.is_file() {
+            for &(pattern, mode) in crate::LOCKED_GLOB_PATTERNS {
+                if glob_match(pattern, &file_name) {
+                    match fs::symlink_metadata(&path) {
+                        Ok(m) => {
+                            if let Err(e) = chown::claim(&path, &m, mode) {
+                                drift.push(format!("{}: lock failed: {e}", path.display()));
                             }
                         }
+                        Err(e) => {
+                            drift.push(format!("{}: lock stat failed: {e}", path.display()));
+                        }
                     }
+                    break;
                 }
             }
         }
-        _ => {}
     }
 }
 
 /// Simple filename-only glob matching. Supports `*` as a wildcard that
 /// matches any sequence of characters (including empty).
-fn glob_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
     if pattern == "*" {
         return true;
     }
@@ -332,41 +376,50 @@ fn file_lock_mode(st_mode: u32) -> u32 {
 /// themselves but not descended into: they hold content-addressed
 /// data, not policy input, and skipping them keeps the per-invocation
 /// cost proportional to the policy surface rather than the repo size.
-fn lock_tree(path: &Path, git_dir: &Path) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            let _ = lchown_root(path);
+fn lock_tree(path: &Path, git_dir: &Path, drift: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            drift.push(format!("{}: lock stat failed: {e}", path.display()));
+            return;
         }
-        Ok(meta) if meta.is_dir() => {
-            lock_dir(path, DIR_MODE);
-            let pruned = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| GITDIR_PRUNE_DIR_NAMES.contains(&n))
-                .unwrap_or(false);
-            if pruned {
-                return;
+    };
+    let mode = if meta.is_dir() {
+        DIR_MODE
+    } else if is_hook_file(path, git_dir) && !meta.is_symlink() {
+        HOOK_FILE_MODE
+    } else {
+        file_lock_mode(meta.st_mode())
+    };
+    if let Err(e) = chown::claim(path, &meta, mode) {
+        drift.push(format!("{}: lock failed: {e}", path.display()));
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let pruned = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| GITDIR_PRUNE_DIR_NAMES.contains(&n))
+        .unwrap_or(false);
+    if pruned {
+        return;
+    }
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            for ent in entries.flatten() {
+                lock_tree(&ent.path(), git_dir, drift);
             }
-            if let Ok(entries) = fs::read_dir(path) {
-                for ent in entries.flatten() {
-                    lock_tree(&ent.path(), git_dir);
-                }
-            }
         }
-        Ok(meta) if meta.is_file() && is_hook_file(path, git_dir) && !meta.is_symlink() => {
-            lock_file(path, HOOK_FILE_MODE);
-        }
-        Ok(meta) => {
-            lock_file(path, file_lock_mode(meta.st_mode()));
-        }
-        Err(_) => {}
+        Err(e) => drift.push(format!("{}: lock read failed: {e}", path.display())),
     }
 }
 
 /// Root-ownership lock for a policy subtree, used by the ownership split
 /// (REQ-GGUARD-188). Hook files keep their executable mode.
-pub(crate) fn lock_root_tree(path: &Path, git_dir: &Path) {
-    lock_tree(path, git_dir);
+pub(crate) fn lock_root_tree(path: &Path, git_dir: &Path, drift: &mut Vec<String>) {
+    lock_tree(path, git_dir, drift);
 }
 
 /// Resolve the absolute git dir for this invocation. Called ONCE per
@@ -403,94 +456,6 @@ fn rev_parse_path(location: &[OsString], flag: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(s))
-}
-
-fn lock_dir(path: &Path, mode: u32) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            let _ = lchown_root(path);
-        }
-        Ok(meta) => {
-            if needs_lock(meta.st_uid(), meta.st_gid()) {
-                let chown_res = chown_root(path);
-                let chmod_res = if chown_res.is_ok() {
-                    chmod(path, mode)
-                } else {
-                    Ok(())
-                };
-                let _ = (chown_res, chmod_res);
-            } else if meta.st_uid() == 0 && meta.st_gid() == 0 && (meta.st_mode() & 0o777) != mode {
-                let _ = chmod(path, mode);
-            }
-        }
-        Err(_) => {}
-    }
-}
-
-fn lock_file(path: &Path, mode: u32) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            let _ = lchown_root(path);
-        }
-        Ok(meta) => {
-            let cur_mode = meta.st_mode() & 0o777;
-            if needs_lock(meta.st_uid(), meta.st_gid()) {
-                let chown_res = chown_root(path);
-                let _ = if chown_res.is_ok() {
-                    chmod(path, mode)
-                } else {
-                    Ok(())
-                };
-            } else if meta.st_uid() == 0 && meta.st_gid() == 0 && cur_mode != mode {
-                let _ = chmod(path, mode);
-            }
-        }
-        Err(_) => {}
-    }
-}
-
-fn needs_lock(uid: u32, gid: u32) -> bool {
-    uid != 0 || gid != 0
-}
-
-fn cpath(path: &Path) -> std::io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul byte in path"))
-}
-
-/// chown(2) following symlinks, used only on paths already verified
-/// non-symlink by the caller (lock_dir/lock_file check `meta.is_symlink()`
-/// first and divert symlinks to lchown_root). Uses nix::unistd::chown,
-/// which is safe: no pointer juggling, no raw errno.
-fn chown_root(path: &Path) -> std::io::Result<()> {
-    chown(path, Some(Uid::from_raw(0)), Some(Gid::from_raw(0)))
-        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
-}
-
-/// lchown(2) semantics without following symlinks: required for symlinks so
-/// we chown the link itself rather than the target. `fchownat(2)` with
-/// `AT_SYMLINK_NOFOLLOW` is exactly `lchown`; nix exposes this safely, so no
-/// unsafe block is needed (REQ-GGUARD-121). The path is passed as a `CStr`, so
-/// non-UTF-8 bytes survive unchanged.
-fn lchown_root(path: &Path) -> std::io::Result<()> {
-    let c = cpath(path)?;
-    fchownat(
-        None,
-        c.as_c_str(),
-        Some(Uid::from_raw(0)),
-        Some(Gid::from_raw(0)),
-        AtFlags::AT_SYMLINK_NOFOLLOW,
-    )
-    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
-}
-
-/// chmod(2) using std::fs::set_permissions, which is safe and
-/// symlink-following (matches the prior libc::chmod behaviour). Callers
-/// check `meta.is_symlink()` before calling, so this never operates on a
-/// symlink.
-fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
-    let perms = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, perms)
 }
 
 #[cfg(test)]

@@ -319,6 +319,9 @@ bash scripts/podman/e2e-policy-matrix.sh
 echo "==> Tier 3: Git identity attack-surface gates (SPEC-GIT-WSGIT 13)..."
 bash scripts/podman/e2e-wsgit-surfaces.sh
 
+echo "==> Tier 3: per-claim hardening verification (AUDIT-HARDENING-2026-11)..."
+bash scripts/podman/e2e-claims.sh
+
 # Optional caller-supplied probe, run while the guard is still installed.
 # The claim matrix lives outside the repo (60ad9d7) and needs the live guard;
 # after the uninstall below there is nothing left to measure. It runs through

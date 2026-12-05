@@ -18,6 +18,7 @@ use crate::linux_ffi;
 pub const TAG_USER_OBJ: u16 = 0x01;
 pub const TAG_USER: u16 = 0x02;
 pub const TAG_GROUP_OBJ: u16 = 0x04;
+pub const TAG_GROUP: u16 = 0x08;
 pub const TAG_MASK: u16 = 0x10;
 pub const TAG_OTHER: u16 = 0x20;
 
@@ -64,6 +65,13 @@ pub fn encode(entries: &[AclEntry]) -> Vec<u8> {
     out
 }
 
+/// Decode a raw ACL attribute, rejecting any structurally invalid encoding.
+///
+/// Version and length alone are not enough: a duplicate named entry or an
+/// unknown tag would let a malformed grant pass for a valid one, and the
+/// kernel's own parser is not the only consumer of this buffer. The base
+/// entries must appear exactly once, a mask is required whenever a named
+/// entry exists, and a named id must be unique within its tag.
 pub fn decode(buf: &[u8]) -> Option<Vec<AclEntry>> {
     if buf.len() < 4 || buf.len() % ENTRY_LEN != 4 % ENTRY_LEN {
         return None;
@@ -78,8 +86,32 @@ pub fn decode(buf: &[u8]) -> Option<Vec<AclEntry>> {
         let tag = u16::from_le_bytes([rest[0], rest[1]]);
         let perm = u16::from_le_bytes([rest[2], rest[3]]);
         let id = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+        if perm & !7 != 0 {
+            return None;
+        }
+        match tag {
+            TAG_USER_OBJ | TAG_GROUP_OBJ | TAG_MASK | TAG_OTHER => {
+                if id != NO_ID || out.iter().any(|e: &AclEntry| e.tag == tag) {
+                    return None;
+                }
+            }
+            TAG_USER | TAG_GROUP => {
+                if id == NO_ID || out.iter().any(|e: &AclEntry| e.tag == tag && e.id == id) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
         out.push(AclEntry::new(tag, perm, id));
         rest = &rest[ENTRY_LEN..];
+    }
+    let named = out.iter().any(|e| e.tag == TAG_USER || e.tag == TAG_GROUP);
+    let has = |tag: u16| out.iter().any(|e| e.tag == tag);
+    if !has(TAG_USER_OBJ) || !has(TAG_GROUP_OBJ) || !has(TAG_OTHER) {
+        return None;
+    }
+    if named && !has(TAG_MASK) {
+        return None;
     }
     Some(out)
 }
@@ -138,14 +170,36 @@ pub fn mutable_dir_entries(wsgit: Uid) -> Vec<AclEntry> {
     ]
 }
 
-/// Access ACL that adds `wsgit` rwx while preserving the existing owner,
-/// group and other permission bits. Used for trees the guard does not own.
-pub fn access_entries_preserving(mode: u32, wsgit: Uid) -> Vec<AclEntry> {
+/// Access ACL that adds `wsgit` and the owning agent while preserving the
+/// existing owner, group and other permission bits. Used for worktree entries
+/// the guard does not own.
+///
+/// Both principals are named. A clone runs real Git as `wsgit`, so every file
+/// it writes is `wsgit`-owned; naming only `wsgit` left the agent with the
+/// `other` bits and made the whole cloned worktree read-only.
+pub fn access_entries_preserving(mode: u32, wsgit: Uid, agent: Uid) -> Vec<AclEntry> {
     vec![
         AclEntry::new(TAG_USER_OBJ, ((mode >> 6) & 7) as u16, NO_ID),
         AclEntry::new(TAG_USER, PERM_RWX, wsgit.as_raw()),
+        AclEntry::new(TAG_USER, PERM_RWX, agent.as_raw()),
         AclEntry::new(TAG_GROUP_OBJ, ((mode >> 3) & 7) as u16, NO_ID),
         AclEntry::new(TAG_MASK, PERM_RWX, NO_ID),
+        AclEntry::new(TAG_OTHER, (mode & 7) as u16, NO_ID),
+    ]
+}
+
+/// Access ACL for a locked worktree policy entry: no named principal at all.
+///
+/// The mask equals the existing group bits, so removing a named grant cannot
+/// widen the mode. This is what takes the `wsgit` write grant away from
+/// exemption registries and thresholds: the Git identity must not be able to
+/// rewrite the policy that judges it.
+pub fn policy_entries_preserving(mode: u32) -> Vec<AclEntry> {
+    let group = ((mode >> 3) & 7) as u16;
+    vec![
+        AclEntry::new(TAG_USER_OBJ, ((mode >> 6) & 7) as u16, NO_ID),
+        AclEntry::new(TAG_GROUP_OBJ, group, NO_ID),
+        AclEntry::new(TAG_MASK, group, NO_ID),
         AclEntry::new(TAG_OTHER, (mode & 7) as u16, NO_ID),
     ]
 }
@@ -173,7 +227,9 @@ pub fn read_acl(path: &Path, attr: &CString) -> std::io::Result<Option<Vec<u8>>>
     }
 }
 
-/// Write the ACL only when it differs from the desired encoding.
+/// Write the ACL only when it differs from the desired encoding, then read it
+/// back and require an exact match. A `setxattr` that returns success without
+/// the intended bytes on disk is not a grant (REQ-GGUARD-191).
 pub fn ensure_acl(path: &Path, attr: &CString, entries: &[AclEntry]) -> std::io::Result<()> {
     let want = encode(entries);
     if let Some(current) = read_acl(path, attr)? {
@@ -181,7 +237,21 @@ pub fn ensure_acl(path: &Path, attr: &CString, entries: &[AclEntry]) -> std::io:
             return Ok(());
         }
     }
-    linux_ffi::set_xattr(path, attr, &want)
+    linux_ffi::set_xattr(path, attr, &want)?;
+    match read_acl(path, attr)? {
+        Some(got) if got == want => Ok(()),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{}: ACL read-back differs from the written encoding",
+                path.display()
+            ),
+        )),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: ACL absent after a successful write", path.display()),
+        )),
+    }
 }
 
 /// Ensure the `.git` directory ACL (REQ-GGUARD-189).
@@ -202,9 +272,40 @@ const WORKTREE_PRUNE_NAMES: &[&str] = &[
     ".boot-macos",
 ];
 
-/// Grant `wsgit` access to every existing worktree entry, preserving each
-/// entry's own permission bits, and set default ACLs on directories so new
-/// entries inherit the grant. Ownership is never changed here.
+/// True when a worktree entry is locked policy and must carry no named grant.
+///
+/// Two sources, both already declared: the path lists compiled from
+/// `config/shared_locked_paths.yaml`, and root ownership of a directory.
+/// Root ownership is the lock state `gitdir::lock_*` itself applies, so a
+/// root-owned directory is a policy tree. Granting the agent write on such a
+/// directory would let it unlink and recreate the root-owned policy files
+/// inside, which ownership alone does not prevent.
+fn is_locked_policy(name: &str, meta: &fs::Metadata) -> bool {
+    if meta.is_dir() && meta.st_uid() == 0 {
+        return true;
+    }
+    if crate::LOCKED_RECURSIVE_TREE_PATHS.contains(&name) {
+        return true;
+    }
+    if crate::LOCKED_INDIVIDUAL_FILE_PATHS
+        .iter()
+        .any(|(path, _)| *path == name)
+    {
+        return true;
+    }
+    crate::LOCKED_GLOB_PATTERNS
+        .iter()
+        .any(|(pattern, _)| crate::gitdir::glob_match(pattern, name))
+}
+
+/// Grant `wsgit` and the owning agent access to ordinary worktree entries,
+/// preserving each entry's own permission bits. Locked policy entries are
+/// stripped of every named grant instead. Ownership is never changed here.
+///
+/// A default ACL is set on the worktree root only. Spec 4.4 limits default
+/// ACLs to the worktree root and the git dir: a default is a permanent
+/// inherited grant, so setting one on every directory would hand `wsgit`
+/// access to secrets the agent writes later anywhere in the tree (S8).
 ///
 /// Symlinks are never granted: the write follows them, so a link into the
 /// root-deployed trust boundary would be aimed at an arbitrary target.
@@ -214,7 +315,10 @@ const WORKTREE_PRUNE_NAMES: &[&str] = &[
 pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Vec<String>) {
     let meta = match fs::symlink_metadata(worktree) {
         Ok(m) => m,
-        Err(_) => return,
+        Err(e) => {
+            drift.push(format!("{}: worktree stat failed: {e}", worktree.display()));
+            return;
+        }
     };
     if meta.is_symlink() || !meta.is_dir() {
         return;
@@ -226,7 +330,7 @@ pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Ve
     if let Err(e) = ensure_acl(
         worktree,
         &access_attr(),
-        &access_entries_preserving(mode, wsgit),
+        &access_entries_preserving(mode, wsgit, agent),
     ) {
         drift.push(format!("{}: worktree ACL failed: {e}", worktree.display()));
     }
@@ -240,9 +344,18 @@ pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Ve
             worktree.display()
         ));
     }
-    let entries = match fs::read_dir(worktree) {
+    grant_entries(worktree, wsgit, agent, false, drift);
+}
+
+/// Access-ACL pass over the children of `dir`. `locked` propagates: once a
+/// directory is policy, every entry below it is policy too.
+fn grant_entries(dir: &Path, wsgit: Uid, agent: Uid, locked: bool, drift: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => {
+            drift.push(format!("{}: worktree read failed: {e}", dir.display()));
+            return;
+        }
     };
     for ent in entries.flatten() {
         let path = ent.path();
@@ -264,221 +377,21 @@ pub fn own_worktree_acls(worktree: &Path, wsgit: Uid, agent: Uid, drift: &mut Ve
             continue;
         }
         let ent_mode = ent_meta.st_mode() & 0o777;
-        if let Err(e) = ensure_acl(
-            &path,
-            &access_attr(),
-            &access_entries_preserving(ent_mode, wsgit),
-        ) {
+        let policy = locked || is_locked_policy(name, &ent_meta);
+        let entries = if policy {
+            policy_entries_preserving(ent_mode)
+        } else {
+            access_entries_preserving(ent_mode, wsgit, agent)
+        };
+        if let Err(e) = ensure_acl(&path, &access_attr(), &entries) {
             drift.push(format!("{}: worktree ACL failed: {e}", path.display()));
         }
         if ent_meta.is_dir() {
-            own_worktree_acls(&path, wsgit, agent, drift);
+            grant_entries(&path, wsgit, agent, policy, drift);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_decode_roundtrip() {
-        let entries = git_dir_entries(Uid::from_raw(4242));
-        let bytes = encode(&entries);
-        assert_eq!(bytes.len(), 4 + entries.len() * ENTRY_LEN);
-        assert_eq!(decode(&bytes), Some(entries));
-    }
-
-    #[test]
-    fn decode_rejects_bad_version_and_truncation() {
-        let entries = git_dir_entries(Uid::from_raw(4242));
-        let mut bytes = encode(&entries);
-        bytes[0] = 3;
-        assert_eq!(decode(&bytes), None);
-        let bytes = encode(&entries);
-        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(decode(&[]), None);
-    }
-
-    #[test]
-    fn grants_named_user_matches_only_the_named_uid() {
-        let bytes = encode(&git_dir_entries(Uid::from_raw(4242)));
-        assert!(grants_named_user(&bytes, Uid::from_raw(4242), PERM_RWX));
-        assert!(!grants_named_user(&bytes, Uid::from_raw(4243), PERM_RWX));
-        assert!(!grants_named_user(&[], Uid::from_raw(4242), PERM_RWX));
-    }
-
-    #[test]
-    fn git_dir_acl_keeps_group_and_other_read_only() {
-        let entries = git_dir_entries(Uid::from_raw(4242));
-        let group = entries.iter().find(|e| e.tag == TAG_GROUP_OBJ).unwrap();
-        let other = entries.iter().find(|e| e.tag == TAG_OTHER).unwrap();
-        let mask = entries.iter().find(|e| e.tag == TAG_MASK).unwrap();
-        assert_eq!(group.perm, PERM_RX);
-        assert_eq!(other.perm, PERM_RX);
-        assert_eq!(mask.perm, PERM_RWX);
-    }
-
-    #[test]
-    fn worktree_default_acl_names_both_principals_and_an_explicit_mask() {
-        let entries = default_entries_preserving(0o755, Uid::from_raw(4242), Uid::from_raw(1000));
-        let named: Vec<u32> = entries
-            .iter()
-            .filter(|e| e.tag == TAG_USER)
-            .map(|e| e.id)
-            .collect();
-        assert_eq!(named, vec![4242, 1000]);
-        let mask = entries.iter().find(|e| e.tag == TAG_MASK).unwrap();
-        assert_eq!(mask.perm, PERM_RWX);
-    }
-
-    #[test]
-    fn preserving_acl_keeps_owner_group_and_other_bits() {
-        let entries = access_entries_preserving(0o640, Uid::from_raw(4242));
-        let owner = entries.iter().find(|e| e.tag == TAG_USER_OBJ).unwrap();
-        let group = entries.iter().find(|e| e.tag == TAG_GROUP_OBJ).unwrap();
-        let other = entries.iter().find(|e| e.tag == TAG_OTHER).unwrap();
-        assert_eq!(owner.perm, 6);
-        assert_eq!(group.perm, 4);
-        assert_eq!(other.perm, 0);
-        assert!(grants_named_user(
-            &encode(&entries),
-            Uid::from_raw(4242),
-            PERM_RWX
-        ));
-    }
-
-    #[test]
-    fn ensure_acl_writes_then_is_idempotent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wsgit = Uid::from_raw(4242);
-        let attr = access_attr();
-        let entries = access_entries_preserving(0o755, wsgit);
-        assert_eq!(read_acl(dir.path(), &attr).unwrap(), None);
-        ensure_acl(dir.path(), &attr, &entries).expect("first write");
-        let first = read_acl(dir.path(), &attr).unwrap().expect("acl present");
-        assert!(grants_named_user(&first, wsgit, PERM_RWX));
-        ensure_acl(dir.path(), &attr, &entries).expect("second write");
-        let second = read_acl(dir.path(), &attr).unwrap().expect("acl present");
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn preserving_default_acl_grants_both_identities() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let entries = default_entries_preserving(0o700, Uid::from_raw(4242), Uid::from_raw(1000));
-        ensure_acl(dir.path(), &default_attr(), &entries).expect("default acl");
-        let default = read_acl(dir.path(), &default_attr())
-            .unwrap()
-            .expect("default");
-        assert!(grants_named_user(&default, Uid::from_raw(4242), PERM_RWX));
-        assert!(grants_named_user(&default, Uid::from_raw(1000), PERM_RWX));
-        let other = decode(&default)
-            .unwrap()
-            .into_iter()
-            .find(|e| e.tag == TAG_OTHER)
-            .unwrap();
-        assert_eq!(other.perm, 0);
-    }
-
-    fn walk(dir: &Path) -> Vec<String> {
-        let mut drift = Vec::new();
-        own_worktree_acls(dir, Uid::from_raw(4242), Uid::from_raw(1000), &mut drift);
-        drift
-    }
-
-    fn acl_of(path: &Path) -> Option<Vec<u8>> {
-        read_acl(path, &access_attr()).expect("acl read")
-    }
-
-    #[test]
-    fn worktree_walk_prunes_build_trees_and_boot_overlays() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        for pruned in [
-            ".git",
-            ".venv",
-            "node_modules",
-            "target",
-            ".boot-linux",
-            ".boot-macos",
-        ] {
-            let sub = root.join(pruned);
-            fs::create_dir_all(&sub).expect("pruned dir");
-            fs::write(sub.join("inner"), b"x").expect("inner");
-        }
-        let src = root.join("src");
-        fs::create_dir_all(&src).expect("src");
-        let kept = src.join("keep.rs");
-        fs::write(&kept, b"x").expect("kept");
-
-        assert!(walk(root).is_empty(), "walk must not report drift");
-        let raw = acl_of(&kept).expect("tracked entry must be granted");
-        assert!(grants_named_user(&raw, Uid::from_raw(4242), PERM_RWX));
-        for pruned in [
-            ".git",
-            ".venv",
-            "node_modules",
-            "target",
-            ".boot-linux",
-            ".boot-macos",
-        ] {
-            let sub = root.join(pruned);
-            assert_eq!(acl_of(&sub), None, "{pruned} must not be granted");
-            assert_eq!(acl_of(&sub.join("inner")), None, "{pruned}/inner");
-        }
-    }
-
-    #[test]
-    fn worktree_walk_never_grants_a_symlink_or_its_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("repo");
-        fs::create_dir_all(&root).expect("repo");
-        let outside = dir.path().join("outside");
-        fs::write(&outside, b"x").expect("outside");
-        let link = root.join("link");
-        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
-
-        assert!(walk(&root).is_empty());
-        // A symlink carries no ACL attribute of its own on most filesystems
-        // (EOPNOTSUPP); either way it must never hold a grant.
-        let link_acl = read_acl(&link, &access_attr());
-        assert!(
-            !matches!(link_acl, Ok(Some(_))),
-            "the link itself must stay ungranted: {link_acl:?}"
-        );
-        assert_eq!(
-            acl_of(&outside),
-            None,
-            "the link target must stay ungranted"
-        );
-    }
-
-    #[test]
-    fn worktree_walk_preserves_entry_permission_bits() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let f = root.join("policy.yaml");
-        fs::write(&f, b"x").expect("file");
-        fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).expect("mode");
-
-        assert!(walk(root).is_empty());
-        let entries = decode(&acl_of(&f).expect("acl")).expect("decode");
-        let owner = entries.iter().find(|e| e.tag == TAG_USER_OBJ).unwrap();
-        let group = entries.iter().find(|e| e.tag == TAG_GROUP_OBJ).unwrap();
-        let other = entries.iter().find(|e| e.tag == TAG_OTHER).unwrap();
-        assert_eq!((owner.perm, group.perm, other.perm), (6, 4, 0));
-        let default = read_acl(root, &default_attr()).unwrap().expect("default");
-        assert!(grants_named_user(&default, Uid::from_raw(1000), PERM_RWX));
-    }
-
-    #[test]
-    fn ensure_git_dir_acl_grants_wsgit_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        ensure_git_dir_acl(dir.path(), Uid::from_raw(4242)).expect("git dir acl");
-        let raw = read_acl(dir.path(), &access_attr()).unwrap().expect("acl");
-        assert!(grants_named_user(&raw, Uid::from_raw(4242), PERM_RWX));
-        assert!(!grants_named_user(&raw, Uid::from_raw(1000), PERM_WRITE));
-    }
-}
+#[path = "gitacl_tests.rs"]
+mod tests;
