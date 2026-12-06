@@ -1490,3 +1490,33 @@ The assertion was corrected. The product needed no change.
 - REQ-GGUARD-238 added; REQ-GGUARD-176 manifest wording corrected.
 - WORKSPACE-BROWSER SPEC-ARCHITECTURE 4 and 9, REQ-PROVISIONING FR-2.x, PLAN 3.2
   and README: runtime config relocated to `runtime/`, with the reason recorded.
+
+## The clone editability defect, and the verification failure that hid it
+
+The reported problem was that a cloned checkout could not be edited. The
+directory-lock pass above closed a different defect and was declared done
+without measuring a fresh clone. That was a verification failure, recorded here
+so the reasoning is auditable.
+
+Measured on a real fresh clone after the directory lock deployed: `config/` was
+`root:root 0755` and the policy unlink was refused, yet
+`config/agent-git-identity.example` and `config/aide` carried a base-only ACL
+with no agent grant. A second git invocation granted them. The walk itself was
+correct; the ordering was the defect. `lock_at` ran `gitown::apply`, which
+carries the worktree ACL walk, before the ownership claims, so the walk
+classified the tree while Git still owned `config/`.
+
+Fix (`bb44d19`): the ownership split and ACL walk now run last in `lock_at`,
+after the recursive tree, individual file, policy directory and glob claims.
+
+Verified after deploy, on a brand-new clone with no second invocation:
+
+- `config/` `root:root 0755`; policy unlink refused with no immutable flag.
+- Template, `aide/`, `git-guard/src`, `Makefile`, `README.md` all agent-editable.
+- A real append into the template succeeded.
+
+Existing repositories were **not** repaired by the deploy itself: the shell ACL
+migration left `WSCLONEPROBE`, `WSACL` and `WSVERIFY` with locked `config/`
+children. One guard-mediated git invocation per repository runs the reordered
+lock and heals them. Measured across the workspace: 35 repositories healed,
+0 non-policy `config/` entries still locked.
