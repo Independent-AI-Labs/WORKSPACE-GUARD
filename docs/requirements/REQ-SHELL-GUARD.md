@@ -381,7 +381,11 @@ handled by `make deploy-guard`.
   and `VAR=value` assignments). Names appearing as intermediate path
   components (`.venv/lib/python3.11/...`) or as arguments to other
   commands (`grep name pyproject.toml`, `command -v python3`) shall NOT
-  match. A path-qualified interpreter executable (`/opt/venv/python`,
+  match. Hyphenated derivatives of interpreter names (`node-gyp`,
+  `node-pre-gyp`, `python3-config`) are distinct tool binaries and shall
+  NOT match: the interpreter name must be a complete token, and the
+  character following it must be neither a word character nor `-`.
+  A path-qualified interpreter executable (`/opt/venv/python`,
   `/opt/venv/python3`) IS an invocation: it shall be blocked when it
   carries an inline form (`-c`, `-e`, stdin `-`, `<`, or a heredoc),
   while `/opt/venv/python path/to/script.py` remains permitted. Leading
@@ -391,6 +395,9 @@ handled by `make deploy-guard`.
   payloads, `exec`, `eval`, and equivalent inline forms shall be blocked.
   `uv` is the only sanctioned Python launcher; it does not authorize inline
   code. The same rule applies to every general-purpose interpreter.
+  Package-manager lifecycle bodies spawned as `sh -c '<body>'` (e.g. npm's
+  `node-gyp rebuild`) arrive as `-c` command text and are scanned in command
+  scope; the script-body channel does not apply to them.
 
  - **REQ-SHG-314**: Inline code shall not be used in any guarded execution
    context. This includes interpreter `-c`/`-e`/stdin forms, heredocs carrying

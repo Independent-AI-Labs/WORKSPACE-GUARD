@@ -376,3 +376,20 @@ cases:
     expect: blocked
     rule: interp-inline-code
     ctx: untrusted-script
+  - id: node-gyp-rebuild-ok
+    input: node-gyp rebuild
+    expect: allowed
+  - id: node-gyp-connector-ok
+    input: true && node-gyp rebuild
+    expect: allowed
+  - id: python3-config-ok
+    input: python3-config --cflags
+    expect: allowed
+  - id: node-bare-blocked
+    input: node
+    expect: blocked
+    rule: alt-interp
+  - id: nodejs-eval-blocked
+    input: nodejs -e 1
+    expect: blocked
+    rule: alt-interp

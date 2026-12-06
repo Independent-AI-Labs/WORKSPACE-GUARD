@@ -237,6 +237,10 @@ scanned byte-exactly (REQ-SHG-205, REQ-SHG-703).
 - Word boundaries (`\b`) delimit command names: `\bpkill\b` matches
   `sudo pkill -f x`, `/usr/bin/pkill x`, and `$(pkill x)`, but not
   `pkillx`.
+- Interpreter-name rules (group 13) use a complete-token boundary
+  `([^[:word:]-]|$)` instead of `\b`: a hyphen continuation names a
+  different tool, so `node-gyp` and `python3-config` do not match
+  `node`/`python`.
 - **Connector context is spelled in the pattern** (REQ-SHG-206):
   `\|\s*(tail|head)\b` fires only after a pipe; `\|\|\s*(true|:)\b`
   only after `||`. Bare `tail file` and bare `true` after `;` never
@@ -302,7 +306,7 @@ The pattern groups (exact regexes live in
                               irb|node|nodejs|deno|bun|php[0-9.]*|
                               lua[0-9.]*|luajit|tclsh|wish|expect|
                               Rscript|raku|julia|awk|gawk|mawk|
-                              nawk)\b                      → BLOCK
+                              nawk)([^[:word:]-]|$)          → BLOCK
                                (scope: command and untrusted-script,
                                REQ-SHG-313)
 14. ALL CLEAR → sanitise env, execve real shell
@@ -312,7 +316,10 @@ Group 13 closes the interpreter-escape vector in command text and untrusted
 script bodies: an interpreter is an unscanned command channel that voids
 groups 1-12. Trusted-tier status does not authorize inline interpreter code.
 Technology mixing uses an approved extension-qualified isolated script or a
-compiled implementation.
+compiled implementation. Package-manager lifecycle bodies spawned as
+`sh -c '<body>'` (e.g. npm's `node-gyp rebuild`) arrive as command text and
+are scanned in command scope; hyphenated tool names such as `node-gyp` are
+not interpreter invocations and pass.
 
 Group 2 closes the shell-escape vector: the guarded pair cannot be
 used as a springboard to an unguarded interpreter. Nested `bash` /

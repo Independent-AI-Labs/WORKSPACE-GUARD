@@ -61,10 +61,6 @@ patterns:
   - id: suppress-swallow
     regex: '(\|\||\|&?)\s*(true\b|:)'
     hint: "handle the exit code explicitly instead of masking it"
-  - id: alt-interp
-    regex: (^|([\n;|&`]|&&|\|\||\$\()\s*|\b(sudo|doas|env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b(\s+(-[^;|&\s]*|[A-Za-z_]+=\S*))*\s+)(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|irb|node|nodejs|deno|bun|php[0-9.]*|lua[0-9.]*|luajit|tclsh|wish|expect|Rscript|raku|julia|awk|gawk|mawk|nawk)\b
-    hint: interpreters are an unscanned command channel, run them from a script or the operator shell
-    scope: command
   - id: podman-command
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(sudo|doas|env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?(real-)?podman\b
     hint: run the approved Podman harness script - container shells are not an agent command channel
@@ -92,6 +88,13 @@ patterns:
   - id: port-kill
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?((fuser\b[^\x3b|&]*\s-[^\x3b|&\s]*k)|((lsof|ss|netstat)\b([^\x3b|&]*[|])+[^\x3b|&]*\bkill\b))
     hint: use kill <pid> on the specific process - port and file-use kills are an operator operation
+    scope: command
+  - id: alt-shell
+    regex: (?m)(^|#!|[\x3b&|(`]|\b(env|exec|command|sudo|nohup|xargs|nice|timeout)\s+(-\S+\s+)*)\s*(\S*/)?(zsh|dash|fish|nu|ksh93?|mksh|csh|tcsh|ash|yash|rc|elvish|xonsh|pwsh|powershell)(\s|[\x3b&|)`]|\z)
+    hint: only bash/sh are permitted on this host
+  - id: alt-interp
+    regex: (^|([\n;|&`]|&&|\|\||\$\()\s*|\b(sudo|doas|env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b(\s+(-[^;|&\s]*|[A-Za-z_]+=\S*))*\s+)(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|irb|node|nodejs|deno|bun|php[0-9.]*|lua[0-9.]*|luajit|tclsh|wish|expect|Rscript|raku|julia|awk|gawk|mawk|nawk)([^[:word:]-]|$)
+    hint: interpreters are an unscanned command channel, run them from a script or the operator shell
     scope: command
   - id: report-port-kill
     regex: \bfuser\b[^\x3b|&]*\s-k\b
@@ -123,6 +126,3 @@ patterns:
     hint: compose run reconciles dependencies unless --no-deps is passed
     scope: both
     mode: report
-  - id: alt-shell
-    regex: (?m)(^|#!|[\x3b&|(`]|\b(env|exec|command|sudo|nohup|xargs|nice|timeout)\s+(-\S+\s+)*)\s*(\S*/)?(zsh|dash|fish|nu|ksh93?|mksh|csh|tcsh|ash|yash|rc|elvish|xonsh|pwsh|powershell)(\s|[\x3b&|)`]|\z)
-    hint: only bash/sh are permitted on this host

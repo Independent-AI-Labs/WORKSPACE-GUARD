@@ -1552,3 +1552,34 @@ build artifacts directly under `target/`, which is a declared prune tree. The
 agent's own build path was confirmed working (`target/agent/debug` is
 `agent:agent 0775`, `cargo check` exit 0), so those artifacts sit outside the
 grant walk by design.
+
+## Ownership drift in an existing checkout, and the full on-disk scan
+
+A space-safe scan over every repository's tracked worktree files then found one
+repository still broken: `WORKSPACE-OS`, 277 files without an agent grant. The
+cause was ownership drift rather than the ACL rules. Ordinary directories such as
+`src/app/core/conversions`, `tests/storage/drives` and `vendored/sqlite3mc-wasm`
+were `root:root`, and the root-owned-directory policy heuristic treats a
+root-owned directory as policy for its whole subtree.
+
+The declaration was checked before acting: `recursive_tree_paths` is `.git`,
+`individual_file_paths` is `.gitmodules`, `policy_dir_paths` is `config`. Nothing
+declares `vendored/`; the guard's "vendored" tier names an exempt-registry tier
+rather than a repository tree. The remedy was therefore an ownership repair of
+ordinary worktree entries back to `wsgit:wsgit`, leaving declared policy alone. No
+control was weakened and no rule was changed.
+
+Two operator passes repaired 1057 then 10 entries. Final measurement:
+
+- 54 repositories, 54 clean, 0 dirty, 0 directory holes.
+- 28,541 tracked worktree files checked, all agent-editable.
+- `WORKSPACE-OS/config` still `root:root 0755`.
+
+Two verifier defects were corrected during this pass rather than counted as
+product failures: a word-splitting loop that broke on filenames containing
+spaces, and a final `stat` that assumed `.gitmodules` exists in every repository.
+
+The root-owned-directory heuristic remains over-broad: any root-run build or test
+inside a worktree can make an ordinary directory root-owned and strip its subtree.
+That is recorded as a design weakness for operator decision, since narrowing it
+would change a documented control.

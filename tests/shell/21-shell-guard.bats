@@ -459,6 +459,17 @@ PY"
     [ "$output" = "allowed-script" ]
 }
 
+@test "shell-guard: npm-style lifecycle with a hyphenated tool name passes" {
+    require_root_guard
+    mkdir -p "$TEST_TMPDIR/fakebin"
+    printf '#!/bin/sh\necho lifecycle-ran\n' > "$TEST_TMPDIR/fakebin/node-gyp"
+    chmod +x "$TEST_TMPDIR/fakebin/node-gyp"
+    run env PATH="$TEST_TMPDIR/fakebin:/usr/bin:/bin" "$BATS_FILE_TMPDIR/shg" -c 'node-gyp rebuild'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lifecycle-ran"* ]]
+    [[ "$output" != *"BLOCKED"* ]]
+}
+
 @test "shell-guard: blocks kill with two-digit signal (kill-mass)" {
     require_root_guard
     run shg -c 'kill -15 1234'
