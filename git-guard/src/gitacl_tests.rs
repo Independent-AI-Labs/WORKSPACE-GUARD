@@ -409,3 +409,43 @@ fn policy_directory_names_nobody_and_keeps_non_policy_children_granted() {
         "a subdirectory of a policy directory is not policy: the rule is non-recursive"
     );
 }
+
+#[test]
+fn parent_walk_never_descends_into_a_nested_repository() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let nested = root.join("clone");
+    let config = nested.join("config");
+    fs::create_dir_all(nested.join(".git")).expect("git dir");
+    fs::create_dir_all(&config).expect("config");
+    let template = config.join("agent-git-identity.example");
+    fs::write(&template, b"x").expect("template");
+    fs::write(config.join("shell_guard_policy.yaml"), b"x").expect("policy");
+
+    let agent = Uid::from_raw(1000);
+    let mut drift = Vec::new();
+    if nix::unistd::geteuid().as_raw() == 0 {
+        // Reproduce the live defect: the nested config/ is root-owned, so the
+        // root-owned-directory rule classified it as policy from the parent and
+        // blanket-stripped every child, undoing the nested repo's own grants.
+        nix::unistd::chown(
+            &config,
+            Some(Uid::from_raw(0)),
+            Some(nix::unistd::Gid::from_raw(0)),
+        )
+        .expect("chown");
+        own_worktree_acls(root, Uid::from_raw(4242), agent, &mut drift);
+        let raw = acl_of(&template).expect("the nested repo keeps its own ACL");
+        assert!(
+            grants_named_user(&raw, agent, PERM_RWX),
+            "a parent walk must not strip a nested repository's non-policy grants"
+        );
+    } else {
+        own_worktree_acls(root, Uid::from_raw(4242), agent, &mut drift);
+        assert!(
+            acl_of(&template).is_none(),
+            "a parent walk must not write ACLs inside a nested repository"
+        );
+    }
+    assert!(drift.is_empty(), "unexpected drift: {drift:?}");
+}

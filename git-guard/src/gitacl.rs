@@ -388,6 +388,15 @@ fn grant_entries(
         if ent_meta.is_symlink() {
             continue;
         }
+        // A nested repository owns its own worktree, and its own guard
+        // invocation runs the lock and the grant walk. Descending from the
+        // parent classified the nested repo's root-owned config/ as policy
+        // through the root-owned-directory rule and blanket-stripped every
+        // child, undoing the nested repo's grants. Measured: a parent
+        // `git status` re-locked a clone that its own `git status` had healed.
+        if ent_meta.is_dir() && path.join(".git").exists() {
+            continue;
+        }
         if crate::reconcile::write_locked(&path) == Some(true) {
             continue;
         }
