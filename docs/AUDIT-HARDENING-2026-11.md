@@ -1453,15 +1453,25 @@ Two unit tests were proven RED against the undeclared state and GREEN after the
 declaration: the directory carries no agent write grant while non-policy
 children keep theirs, and the ownership lock surfaces failure when unprivileged.
 
-### Residual gap, stated rather than papered over
+### Executing unlink probe (REQ-GGUARD-238 satisfied)
 
-REQ-GGUARD-238 requires an executing test that attempts a real unlink and
-recreate of a root-owned policy file. That destructive probe was **not** run.
-The create probe above measures the same permission bit, and the ownership and
-ACL assertions pin the state that makes unlink fail, but neither performs the
-unlink. G35 is therefore recorded PARTIAL. The requirement stands unchanged;
-the gap is owed, and a fixture-level unlink attempt needs an unprivileged
-execution context that the current test harness does not provide.
+The destructive probe was then run against a root-owned policy file in the
+disposable `WSACL` clone, as the unprivileged agent:
+
+- Target: the 15-byte swallow-exemptions manifest, `root:root 0644`, inside a
+  `root:root 0755` directory.
+- `lsattr` reported `--------------e-------`: **no immutable flag**. This matters,
+  because an immutable flag would also refuse the unlink and would prove nothing
+  about the directory rule.
+- `rm` returned `Permission denied` and the file survived unchanged.
+- A follow-up create in the same directory was also refused.
+- Control: an unlink of an agent-owned file in an agent-writable directory
+  succeeded, so the probe exercises a real removal path and the refusal above is
+  meaningful.
+
+With no immutable flag present, the refusal can only come from the directory
+permission. That is the exact mechanism S21 described, now closed. G35 is
+IMPLEMENTED.
 
 An earlier verifier assertion also failed for the wrong reason: it demanded that
 WORKSPACE-BROWSER have no `config/` directory at all. The directory correctly
