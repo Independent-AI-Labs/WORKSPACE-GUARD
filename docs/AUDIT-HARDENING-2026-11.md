@@ -1520,3 +1520,35 @@ migration left `WSCLONEPROBE`, `WSACL` and `WSVERIFY` with locked `config/`
 children. One guard-mediated git invocation per repository runs the reordered
 lock and heals them. Measured across the workspace: 35 repositories healed,
 0 non-policy `config/` entries still locked.
+
+## The parent walk undid the heal
+
+That heal did not hold. Measured next: `git -C WSACL status` left the template
+editable, then `git -C projects status` locked it again. Three non-policy files
+per clone were affected, in every clone including a brand-new one. The earlier
+"35 healed" claim was therefore wrong as a statement of durable state.
+
+Cause: the enclosing `projects/` repository is itself a worktree, and its grant
+walk descended into each nested clone. It reached the clone's root-owned
+`config/`, classified it as policy through the root-owned-directory rule, and
+propagated that state to every descendant, stripping the grants the clone's own
+invocation had just written.
+
+Fix (`d0ce07e`): the walk skips any subdirectory containing a `.git` entry. Each
+repository owns its own worktree and its own guard invocation runs the lock and
+the grant walk. The regression test was proven RED with the boundary check
+removed and GREEN with it restored; as root it chowns the nested `config/` to
+root to reproduce the live classification.
+
+Verified after deploy, in the order that exposed the defect: heal every
+repository, then walk the parent, then measure.
+
+- `WSACL`, `WSVERIFY`, `WSCLONEPROBE`, `WSCLONEFRESH`: 77 files each, 0 locked.
+- `WORKSPACE-GUARD`: 78 files, 0 locked.
+- Every `config/` directory still locked, so protection was not traded away.
+
+One verifier assertion was corrected during this pass: it counted root-owned
+build artifacts directly under `target/`, which is a declared prune tree. The
+agent's own build path was confirmed working (`target/agent/debug` is
+`agent:agent 0775`, `cargo check` exit 0), so those artifacts sit outside the
+grant walk by design.
