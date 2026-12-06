@@ -1430,9 +1430,43 @@ universally true before the directory lock deploys. Deploying the lock while
 they were still in `config/` would have root-locked them on the next mutating
 operation and broken `make setup`.
 
-The executing test attempts a real unlink and recreate inside an agent-writable
-policy-directory fixture. A file-level write check is not accepted as evidence
-for this defect, because it passed while the bypass was open.
+A file-level write check is not accepted as evidence for this defect, because it
+passed while the bypass was open.
+
+### Verification of the deployed fix (`0fd6e19`)
+
+An agent-side probe ran against the live host after `deploy-guard`, covering
+every repository with a `config/` directory:
+
+- 33 directories reported `root:root 0755`; 0 directory holes, 0 file holes.
+- 33 create probes refused. Creating an entry in a directory requires exactly
+  the write permission POSIX unlink requires, so a refused create measures the
+  unlink capability directly against real deployed state.
+- 27 non-policy entries (templates, `*.toml`, `*.bak.*`, subdirectories) stayed
+  agent-editable, confirming the rule is non-recursive and child-selective.
+- Ordinary worktree (`git-guard/src`, `Makefile`, `README.md`) stayed editable.
+- The `WSACL` clone probe kept an editable worktree and a locked `config/`.
+- WORKSPACE-BROWSER `runtime/` and both generated files stayed editable, while
+  its `config/` remained the locked policy directory holding 10 manifests.
+
+Two unit tests were proven RED against the undeclared state and GREEN after the
+declaration: the directory carries no agent write grant while non-policy
+children keep theirs, and the ownership lock surfaces failure when unprivileged.
+
+### Residual gap, stated rather than papered over
+
+REQ-GGUARD-238 requires an executing test that attempts a real unlink and
+recreate of a root-owned policy file. That destructive probe was **not** run.
+The create probe above measures the same permission bit, and the ownership and
+ACL assertions pin the state that makes unlink fail, but neither performs the
+unlink. G35 is therefore recorded PARTIAL. The requirement stands unchanged;
+the gap is owed, and a fixture-level unlink attempt needs an unprivileged
+execution context that the current test harness does not provide.
+
+An earlier verifier assertion also failed for the wrong reason: it demanded that
+WORKSPACE-BROWSER have no `config/` directory at all. The directory correctly
+remains as the policy directory; only the two application-config files moved.
+The assertion was corrected. The product needed no change.
 
 ### Documentation corrected in this pass
 
