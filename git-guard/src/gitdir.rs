@@ -151,38 +151,6 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     // Git at all. Without a provisioned wsgit identity the tree stays
     // root-owned and the exec path refuses to run real Git.
     let wsgit = crate::wsgit::wsgit_ids();
-    if let Some((uid, _)) = wsgit {
-        // The agent principal is the calling identity, never the worktree
-        // root's owner. A clone runs real Git as wsgit, so the root it creates
-        // is wsgit-owned; deriving the principal from it named wsgit twice and
-        // dropped the agent grant entirely.
-        let agent = nix::unistd::geteuid();
-        // `rev-parse --absolute-git-dir` always resolves a `.git` gitfile to
-        // its target directory, so the gitfile itself would never be owned.
-        // Pass the gitfile when the worktree has one: it is a root-owned
-        // policy file (REQ-GGUARD-211, S3), and apply() follows its pointer
-        // to the real git dir afterwards.
-        let gitfile = caller_worktree.unwrap_or(&toplevel).join(".git");
-        let own_target = if fs::symlink_metadata(&gitfile)
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
-            gitfile.as_path()
-        } else {
-            git_dir
-        };
-        let drift = crate::gitown::apply(own_target, uid, agent);
-        if !drift.is_empty() {
-            for d in &drift {
-                eprintln!("guard: git-dir ownership drift: {d}");
-            }
-            return Err(crate::GuardError::GuardUnavailable(format!(
-                "the Git ownership split could not be applied to {}; \
-                 real Git was not run. Run sudo make deploy-guard.",
-                git_dir.display()
-            )));
-        }
-    }
 
     // A failed claim leaves a policy path agent-owned. Reporting success
     // there is the defect REQ-GGUARD-198 forbids, so every lock failure is
@@ -231,6 +199,46 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     // root-gated workspace-yaml-edit binary (SPEC-YAML-EDIT); there is
     // no unseal skip list.
     lock_worktree_globs(&toplevel, &mut drift);
+
+    // 6. Ownership split and worktree ACLs, AFTER every ownership claim above.
+    // The ACL walk classifies a policy directory by its declared name and its
+    // owner, so running it first made a fresh clone classify `config/` while
+    // Git still owned it: the children were stripped of the agent grant and a
+    // second invocation was needed to repair them. Claiming ownership first
+    // makes the clone leave the tree correct in one pass (REQ-GGUARD-238).
+    if let Some((uid, _)) = wsgit {
+        // The agent principal is the calling identity, never the worktree
+        // root's owner. A clone runs real Git as wsgit, so the root it creates
+        // is wsgit-owned; deriving the principal from it named wsgit twice and
+        // dropped the agent grant entirely.
+        let agent = nix::unistd::geteuid();
+        // `rev-parse --absolute-git-dir` always resolves a `.git` gitfile to
+        // its target directory, so the gitfile itself would never be owned.
+        // Pass the gitfile when the worktree has one: it is a root-owned
+        // policy file (REQ-GGUARD-211, S3), and apply() follows its pointer
+        // to the real git dir afterwards.
+        let gitfile = caller_worktree.unwrap_or(&toplevel).join(".git");
+        let own_target = if fs::symlink_metadata(&gitfile)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            gitfile.as_path()
+        } else {
+            git_dir
+        };
+        let own_drift = crate::gitown::apply(own_target, uid, agent);
+        if !own_drift.is_empty() {
+            for d in &own_drift {
+                eprintln!("guard: git-dir ownership drift: {d}");
+            }
+            return Err(crate::GuardError::GuardUnavailable(format!(
+                "the Git ownership split could not be applied to {}; \
+                 real Git was not run. Run sudo make deploy-guard.",
+                git_dir.display()
+            )));
+        }
+    }
+
     if drift.is_empty() {
         return Ok(());
     }
