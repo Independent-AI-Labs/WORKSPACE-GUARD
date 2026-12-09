@@ -1696,3 +1696,24 @@ decision to the old always-parent behavior. A `file://` clone claim is added
 to `scripts/podman/e2e-claims.sh`. The live clone GREEN requires the operator
 redeploy (`sudo make deploy-guard`); the installed guard still reproduces the
 RED until then.
+
+## Wave 1 status, 2026-12-09
+
+- **T1-2 (hook report ordering).** Proven by the live commits in this session:
+  the `check-unstaged` gate runs first, auto-stages the whole tree, and fails
+  the first attempt with "Nothing was pre-staged"; the identical re-run then
+  executes the remaining gates in order and commits. The ordering is the
+  documented one-path flow, observed on every commit here.
+- **T1-4.** Closed as superseded per the 2026-12-09 review. No code change.
+- **T3-8 / T1-3 / N6.** A self-verifying root script is prepared at
+  `/tmp/opencode/operator-wave1-repair.sh`: it diagnoses the sealed-git
+  capability and the audit-sink ownership, removes the six disposable probe
+  clones (`WSACL`, `WSBARE`, `WSCLONEFRESH`, `WSCLONEPROBE`, `WSTEST1`,
+  `WSVERIFY`), enforces the documented audit-sink invariant, and re-measures.
+  The foreign packs in `projects/.git` are diagnosed only; their deletion is
+  an operator decision because a pack may be referenced by an alternate.
+  Agent-side measurement before handoff: `/usr/bin/git` holds the seven
+  workload caps, `/usr/lib/git-core/git` is a capless regular file, the six
+  probe clones' `.git/hooks` are `root:root`, and `projects/.git` holds 16
+  packs. The sealed dir and audit dir are root-only, so their interior probe
+  runs inside the script as root.
