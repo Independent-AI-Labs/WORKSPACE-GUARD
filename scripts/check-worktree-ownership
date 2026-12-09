@@ -89,9 +89,10 @@ check_repo() {
             .gitmodules) continue ;;
         esac
         local path="$repo/$file"
+        # A deleted worktree file is normal git state, not an ownership defect;
+        # there is nothing present to measure. This invariant covers present
+        # files only.
         if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-            printf 'FAIL: %s tracked file missing: %s\n' "$rel" "$file" >&2
-            failures=$((failures + 1))
             continue
         fi
         # A symlink is edited by unlink+recreate in its parent directory, so
