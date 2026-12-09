@@ -449,3 +449,39 @@ fn parent_walk_never_descends_into_a_nested_repository() {
     }
     assert!(drift.is_empty(), "unexpected drift: {drift:?}");
 }
+
+#[test]
+fn root_owned_ordinary_dir_is_not_locked_policy() {
+    if nix::unistd::geteuid().as_raw() != 0 {
+        eprintln!("skip: root-only ownership classification");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let ordinary = root.join("src-tree");
+    fs::create_dir(&ordinary).expect("ordinary dir");
+    nix::unistd::chown(
+        &ordinary,
+        Some(Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(0)),
+    )
+    .expect("chown ordinary");
+    let meta = fs::symlink_metadata(&ordinary).expect("meta");
+    assert!(
+        !is_locked_policy("src-tree", &meta),
+        "an incidental root-owned ordinary dir must stay agent-editable"
+    );
+    let cfg = root.join("config");
+    fs::create_dir(&cfg).expect("config dir");
+    nix::unistd::chown(
+        &cfg,
+        Some(Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(0)),
+    )
+    .expect("chown config");
+    let meta = fs::symlink_metadata(&cfg).expect("meta");
+    assert!(
+        is_locked_policy("config", &meta),
+        "a declared root-owned policy dir stays locked"
+    );
+}

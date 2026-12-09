@@ -281,8 +281,15 @@ const WORKTREE_PRUNE_NAMES: &[&str] = &[
 /// directory would let it unlink and recreate the root-owned policy files
 /// inside, which ownership alone does not prevent.
 fn is_locked_policy(name: &str, meta: &fs::Metadata) -> bool {
+    // A root-owned directory is locked policy only when its name is declared
+    // (config/, .git). An incidental root-owned ordinary directory, e.g. left
+    // by a root-run build, is worktree content: locking it blanket-stripped the
+    // agent grant from its whole subtree and broke editability (N10). Declared
+    // policy is the single source of truth; ordinary entries get the access
+    // grant instead.
     if meta.is_dir() && meta.st_uid() == 0 {
-        return true;
+        return crate::POLICY_DIR_PATHS.contains(&name)
+            || crate::LOCKED_RECURSIVE_TREE_PATHS.contains(&name);
     }
     if crate::LOCKED_RECURSIVE_TREE_PATHS.contains(&name) {
         return true;
