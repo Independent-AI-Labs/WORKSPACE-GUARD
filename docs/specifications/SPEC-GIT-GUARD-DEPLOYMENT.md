@@ -35,12 +35,15 @@ deployment target for the Git identity work.
 | sandbox-service | `make install-sandbox` | systemd `AmbientCapabilities` |
 
 One host runs one git class. Two git classes on one host is forbidden.
-Both classes provide exactly `cap_setpcap`, `cap_chown`, `cap_dac_override`,
-and `cap_fowner`. Host-exec requires those capabilities in Effective and
-Permitted with `NoNewPrivileges=0`. Sandbox-service supplies them in Ambient
-and Permitted; the guard promotes them to Effective after verification. Only
-`cap_dac_override` is loaned to `git.original`, and only for exact subcommands
-in the compiled capability-loan category. Unknown and no-subcommand
+The host-exec class carries the seven workload capabilities listed above
+(`cap_setpcap`, `cap_chown`, `cap_dac_override`, `cap_fowner`, `cap_setuid`,
+`cap_setgid`, `cap_sys_admin`) in Effective and Permitted with
+`NoNewPrivileges=0`; `cap_sys_admin` serves only the confined child's private
+mount view (SPEC-GIT-WSGIT 7.6). Sandbox-service supplies its set in Ambient
+and Permitted; the guard promotes them to Effective after verification. The
+`cap_dac_override` loan to `git.original` is withdrawn: real Git runs as the
+dedicated `wsgit` identity with an empty capability set, and the exec path
+holds a capless client (SPEC-GIT-WSGIT 7.2). Unknown and no-subcommand
 invocations are capless after exec.
 
 ## Host binding

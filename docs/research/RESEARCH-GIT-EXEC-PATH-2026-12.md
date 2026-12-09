@@ -43,6 +43,14 @@ $ getcap /usr/bin/git
 `=ep` means the file effective bit is set. By `capabilities(7)` that makes the
 guard a **capability-dumb binary** for the kernel's safety check.
 
+**Correction 2026-12-09.** The six-capability set above is the state at the
+time of this research. `cap_sys_admin` was added afterwards, solely to
+`unshare(CLONE_NEWNS)` for the confined child's private mount view of
+`/bin/sh` (SPEC-GIT-WSGIT 7.6). The live workload set is now seven:
+`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap,cap_sys_admin=ep`.
+It is never loaned to the child, whose bounding set is emptied immediately
+after the unshare.
+
 ### 3.2 The guard is sealed and execute-restricted
 
 ```
@@ -239,7 +247,7 @@ or unlink it. That is strong.
 It lacks immutability. Nothing sets `FS_APPEND_FL` (`chattr +a`), so a process
 with root privilege can truncate or rewrite existing records. The guard's own
 file capabilities are
-`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap`
+`cap_chown,cap_dac_override,cap_fowner,cap_setgid,cap_setuid,cap_setpcap,cap_sys_admin`
 (3.1) and do **not** include `CAP_LINUX_IMMUTABLE`, so the guard cannot set the
 flag itself. Only the installer, running as root, can.
 
