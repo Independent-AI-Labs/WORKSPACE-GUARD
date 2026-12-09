@@ -292,6 +292,22 @@ denied "direct rebase" git rebase HEAD
 denied "branch delete" git branch -D main
 denied "update-ref" git update-ref refs/heads/main deadbeef
 
+echo "==> agent: N3 file:// local-transport clone"
+# A file:// clone serves the source through upload-pack/pack-objects on the
+# same broker channel as the destination index-pack. The source-side helpers
+# must resolve the source store, or pack-objects reports "bad object" for the
+# source's commit and the clone aborts.
+_fc_dst="$_BASE/fc-dst"
+_rc=0
+git clone -q "file://$_PROBE" "$_fc_dst" 2>"$_BASE/fc-err" || _rc=$?
+_head_ok=1
+git -C "$_fc_dst" rev-parse --verify HEAD >"$_BASE/fc-head" 2>&1 || _head_ok=0
+if [[ $_rc -eq 0 && $_head_ok -eq 1 ]]; then
+    ok "file:// clone completed and the dest holds the source HEAD"
+else
+    bad "file:// clone failed (rc=$_rc): $(cat "$_BASE/fc-err")"
+fi
+
 echo "==> agent: HG-05 forged scanner entrypoint"
 # A symlink named inline-scan must not become a capable reader. The original
 # exploit read a root-only file through the forged argv0 dispatch.

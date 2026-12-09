@@ -333,7 +333,7 @@ fn basename(bytes: &[u8]) -> &[u8] {
 /// `git-commit --amend` would reach real git as argv[1]=`--amend` and
 /// slip past the commit rule, and `git-upload-pack` would be misparsed
 /// as a repo path.
-fn normalize_multicall(argv: &[OsString]) -> Vec<OsString> {
+pub(crate) fn normalize_multicall(argv: &[OsString]) -> Vec<OsString> {
     let Some(first) = argv.first() else {
         return Vec::new();
     };

@@ -23,9 +23,10 @@
 //! Every brokered execution is recorded before real Git runs (7.3). There is no
 //! alternate path: with no channel the client exits nonzero and Git aborts.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -307,6 +308,57 @@ fn record_deny(reason: &str) {
     }
 }
 
+/// Which repository a brokered request targets. Separated from the rev-parse
+/// resolution so the decision is testable without the sealed real Git.
+#[derive(Debug, PartialEq)]
+enum GitDirSource {
+    /// A location operand names the repo (transport helper directory, `-C`).
+    Location(Vec<OsString>),
+    /// The clone-destination helper keeps the parent's validated dir.
+    Parent,
+    /// Resolve from the request cwd.
+    Cwd,
+}
+
+fn request_git_dir_source(argv: &[OsString]) -> GitDirSource {
+    let normalized = crate::normalize_multicall(argv);
+    if normalized.len() <= 1 {
+        return GitDirSource::Cwd;
+    }
+    let bytes: Vec<&[u8]> = normalized.iter().map(|a| a.as_bytes()).collect();
+    let Ok(state) = crate::args::parse_args(&bytes) else {
+        return GitDirSource::Cwd;
+    };
+    let location = crate::args::repo_location_args(&state);
+    if !location.is_empty() {
+        return GitDirSource::Location(location.to_vec());
+    }
+    if matches!(
+        state.subcommand.as_deref(),
+        Some("index-pack") | Some("fetch-pack")
+    ) {
+        return GitDirSource::Parent;
+    }
+    GitDirSource::Cwd
+}
+
+/// Resolve the git dir for ONE brokered request, after the child has chdir'd to
+/// the request cwd. A location operand (the transport helper's directory, or a
+/// leading `-C`/`--git-dir`) names the repo directly. The clone-destination
+/// helpers `index-pack` and `fetch-pack` keep the parent's validated dir because
+/// their fresh repo cannot be resolved from the caller's cwd. Everything else
+/// resolves from the request cwd, which upload-pack sets to the source before
+/// forking pack-objects. The child engine validates the result.
+fn request_git_dir(argv: &[OsString], parent: Option<&Path>) -> Option<PathBuf> {
+    match request_git_dir_source(argv) {
+        GitDirSource::Location(loc) => crate::gitdir::resolve_git_dir(&loc),
+        GitDirSource::Parent => parent.map(Path::to_path_buf),
+        GitDirSource::Cwd => {
+            crate::gitdir::resolve_git_dir(&[]).or_else(|| parent.map(Path::to_path_buf))
+        }
+    }
+}
+
 /// Fork the policy child and return its pid without waiting. The guard is
 /// single-threaded, so the fork sees a consistent address space with no lock
 /// held and the child may run the full engine before execve. It installs the
@@ -334,17 +386,20 @@ fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3], git_dir: Option<&Path>) 
             if chdir(req.cwd.as_str()).is_err() {
                 crate::linux_ffi::exit_now(BROKER_FAIL as i32);
             }
-            // The parent's validated git dir, handed to the child so it never
-            // re-resolves from the client's cwd. Git does not chdir into a repo
-            // it is creating: `clone` runs index-pack from the caller's cwd and
-            // names the new repo through GIT_DIR, which is dropped from the
-            // forwarded set. Re-resolving there answered for the ENCLOSING repo,
-            // so index-pack stored the fetched objects in it and the clone's own
-            // store stayed empty ("nonexistent object"). The value is the
-            // parent's own resolution, never the request's, so a caller still
-            // cannot aim the brokered Git at an unchecked repository. Set only
-            // in this forked child, which is single-threaded and about to exec.
-            if let Some(gd) = git_dir {
+            // A file:// clone serves TWO repositories on one channel: the
+            // source (upload-pack, pack-objects) and the destination being
+            // created (index-pack). Handing every child the parent's git dir
+            // aimed the source-side helpers at the destination store, so
+            // pack-objects reported "bad object" for the source's commit.
+            // Resolve each request from its own location operand or cwd. The
+            // clone-destination helpers cannot resolve their own fresh repo
+            // (Git runs index-pack from the caller's cwd and names the new repo
+            // through GIT_DIR, which is dropped from the forwarded set), so they
+            // keep the parent's validated dir. The child engine still
+            // scope-checks and locks whatever repo results, so a caller cannot
+            // aim the brokered Git at an unchecked repository. Set only in this
+            // forked child, which is single-threaded and about to exec.
+            if let Some(gd) = request_git_dir(&req.argv, git_dir) {
                 std::env::set_var("GIT_DIR", gd);
             }
             let brokered = crate::exec_env::BrokeredExec {

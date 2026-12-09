@@ -7,7 +7,10 @@ use nix::sys::socket::{
 };
 
 use super::request::{count, unpct};
-use super::{env_entries, ExecChannel, FORWARDED_VARS, GIT_CORE_PATH, MAX_ARGS};
+use super::{
+    env_entries, request_git_dir_source, ExecChannel, GitDirSource, FORWARDED_VARS, GIT_CORE_PATH,
+    MAX_ARGS,
+};
 
 fn pair() -> (OwnedFd, OwnedFd) {
     socketpair(
@@ -382,4 +385,53 @@ fn two_overlapping_children_are_both_answered() {
     assert!(ch.pending.is_empty());
     assert!(read_reply(&peer_a).contains("EXIT 7"));
     assert!(read_reply(&peer_b).contains("EXIT 9"));
+}
+
+fn os_argv(parts: &[&str]) -> Vec<OsString> {
+    parts.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn transport_helper_targets_its_directory_operand_not_the_parent() {
+    // A file:// clone serves the source through upload-pack while the parent
+    // command (clone) resolved the destination. The source-side helper must
+    // target its own operand, or pack-objects reads the destination store and
+    // reports "bad object" for the source's commit.
+    let got = request_git_dir_source(&os_argv(&["git-upload-pack", "/srv/source"]));
+    assert_eq!(
+        got,
+        GitDirSource::Location(os_argv(&["-C", "/srv/source"])),
+        "upload-pack must resolve the source operand"
+    );
+    let got = request_git_dir_source(&os_argv(&["git", "receive-pack", "/srv/source"]));
+    assert_eq!(got, GitDirSource::Location(os_argv(&["-C", "/srv/source"])));
+}
+
+#[test]
+fn clone_destination_helpers_keep_the_parent_git_dir() {
+    // index-pack and fetch-pack write into the repo being created, which Git
+    // names through a dropped GIT_DIR while running from the caller's cwd. They
+    // keep the parent's validated destination dir.
+    assert_eq!(
+        request_git_dir_source(&os_argv(&["git", "index-pack", "--stdin"])),
+        GitDirSource::Parent
+    );
+    assert_eq!(
+        request_git_dir_source(&os_argv(&["git", "fetch-pack", "/srv/source"])),
+        GitDirSource::Parent
+    );
+}
+
+#[test]
+fn pack_objects_resolves_from_the_request_cwd() {
+    // upload-pack chdirs to the source before forking pack-objects, so the
+    // request cwd is the source. pack-objects carries no location operand.
+    assert_eq!(
+        request_git_dir_source(&os_argv(&["git", "pack-objects", "--revs"])),
+        GitDirSource::Cwd
+    );
+    assert_eq!(
+        request_git_dir_source(&os_argv(&["git"])),
+        GitDirSource::Cwd
+    );
 }

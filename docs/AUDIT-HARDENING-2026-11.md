@@ -1664,3 +1664,35 @@ counted as product failures: command substitution strips NUL bytes, so the
 `ls-files -z` listing is read from a temp file; and the policy-directory
 measurement must run after the `git ls-files` lock, because the pre-lock ACL
 mask shows the group-write bit (775) that the lock removes (755).
+
+## N3: the file:// local-transport clone served the wrong store, 2026-12-09
+
+Re-measured after the args.rs transport-operand change. An out-of-scope
+`file://` clone aborts with `bad object <commit>` and
+`git-pack-objects died with error`; a plain hardlink clone of the same source
+succeeds, and the source repo is healthy (`fsck` clean, objects readable).
+
+Root cause: the exec broker handed every brokered child the parent's single
+git dir. A `file://` clone serves two repositories on one channel: the source
+(`upload-pack`, `pack-objects`) and the destination being created
+(`index-pack`). `gitdir::rev_parse_path` honors the `GIT_DIR` environment, so
+the pre-set parent dir (the destination) overrode the source-side helpers'
+own operand resolution, and `pack-objects` read the destination store, which
+does not hold the source's commit.
+
+Fix: resolve the git dir per request (`execbroker::request_git_dir`). A
+location operand names the repo (the transport helper's directory); the
+clone-destination helpers `index-pack` and `fetch-pack` keep the parent's
+validated dir because their fresh repo cannot be resolved from the caller's
+cwd; everything else resolves from the request cwd, which `upload-pack` sets
+to the source before forking `pack-objects`. The child engine still
+scope-checks and locks the result, so no unchecked repository is reachable.
+
+Verification: three unit tests pin the decision
+(`transport_helper_targets_its_directory_operand_not_the_parent`,
+`clone_destination_helpers_keep_the_parent_git_dir`,
+`pack_objects_resolves_from_the_request_cwd`), proven RED by reverting the
+decision to the old always-parent behavior. A `file://` clone claim is added
+to `scripts/podman/e2e-claims.sh`. The live clone GREEN requires the operator
+redeploy (`sudo make deploy-guard`); the installed guard still reproduces the
+RED until then.
