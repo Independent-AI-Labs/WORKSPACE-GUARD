@@ -1583,3 +1583,84 @@ The root-owned-directory heuristic remains over-broad: any root-run build or tes
 inside a worktree can make an ordinary directory root-owned and strip its subtree.
 That is recorded as a design weakness for operator decision, since narrowing it
 would change a documented control.
+
+## Root-cause corrections owed (N1), 2026-12-09
+
+Three earlier diagnoses were superseded by measurement. They are recorded here so
+the audit trail carries the correction alongside the final analysis.
+
+1. **S16 closed prematurely.** The row was marked RESOLVED because
+   `cannot exec 'maintenance': Operation not permitted` stopped appearing in the
+   guest after the scope-selects-identity correction. The closure was withdrawn
+   on 2026-12-01 when the same class reproduced on the host. The verified cause is
+   the two-barrier sequence in RESEARCH-GIT-EXEC-PATH-2026-12 F16: a missing
+   `wsgit` execute ACL gives EACCES, and once the ACL is granted the kernel
+   capability-dumb check gives EPERM because the confined child's bounding set is
+   empty. No permission change removes the second barrier.
+2. **The host/guest errno difference called unexplained.** The S16 row said the
+   EACCES-versus-EPERM difference between host and guest was unexplained. It is
+   explained by which barrier each run reached (F16, SPEC-GIT-WSGIT 13.6). The
+   host run hit the missing execute ACL first; the guest run had the ACL and hit
+   the capability check. The remaining control is the capless exec-path frontend
+   of 7.2, which is now deployed.
+3. **The local-transport EPERM attributed to exec-path placement.** The
+   `git-upload-pack` EPERM on a `file://` or local clone is not an exec-path
+   symlink or diversion problem. SPEC-GIT-WSGIT 7.6 measures the real channel:
+   `connect.c` builds `git-upload-pack '<path>'` with `use_shell`, so the child
+   execs an absolute `/bin/sh -c`. Neither PATH nor GIT_EXEC_PATH nor the `git-*`
+   helper symlinks reach an absolute path. The capability-bearing shell meets the
+   empty bounding set and execve returns EPERM. The fix is the child mount
+   namespace binding the capless client over that one path. Reinstalling the
+   exec-path symlink does not address it.
+
+**The dash-diversion assertion was wrong.** A disposable probe asserted that
+`/bin/sh` resolves through a dpkg diversion. Measured on this host: `/bin/sh` is
+a relative symlink to `dash` and carries no diversion (`dpkg-divert --list
+/bin/sh` is empty). `/usr/bin/dash` does carry a local diversion to
+`/usr/lib/workspace-guard/sealed/pkg/dash`, but that is the shell-guard artifact
+and sits outside the git exec path. `exec::mountns::prepare` resolves `/bin/sh`
+through its symlinks to the real file; it does not depend on a `/bin/sh`
+diversion. The probe script lived in `/tmp` and is gone; the assertion is
+recorded here as corrected so it stays retired.
+
+## The committed ownership verifier (T3-12 / N8), 2026-12-09
+
+The full on-disk scan that proved the ownership-split fixes lived only in
+`/tmp/opencode/hardening-audit/agent-full-scan.sh` and was lost when `/tmp` was
+cleared. This is the second loss of verification tooling (the first was the
+E2E-1 claim matrix). The durable form is now committed:
+`scripts/check-worktree-ownership`, wired into `make check-worktree-ownership`
+and `make check-push`.
+
+It measures real state: for the root repository and every top-level project
+repository it runs `git ls-files -z` (which triggers the guard ownership lock),
+then asserts every tracked worktree file is agent-writable, every directory
+holding tracked files allows agent entry creation, and every `config/` policy
+directory is `root:root 0755` and refuses agent writes. Root-owned policy YAML
+and `.gitmodules` are exempt from the writability requirement. Symlinks are
+judged by their parent directory, since a link is edited by unlink+recreate;
+dangling links are tracked content.
+
+Scope is stated explicitly: the root repository plus the 41 top-level project
+repositories (42 total). Nested foreign reference clones under `refs/`, `work/`
+and `third_party/` carry no declared policy and are outside this invariant; the
+nested-repository parent-walk defect is covered separately by the unit test
+`parent_walk_never_descends_into_a_nested_repository`. The earlier ad-hoc scan
+reported 54 repositories because its discovery walked nested checkouts as well;
+the committed scan's narrower, stated scope is reproducible.
+
+Verification of the committed verifier:
+
+- GREEN on the live workspace: `REPOS=42 CLEAN=42 DIRTY=0 DIR-HOLES=0
+  FILES-CHECKED=20633`, `RESULT: PASS`.
+- RED proven against real broken state rather than a fixture: `README.md` chmod 0444
+  and `docs/decisions` chmod 0555 in the guard checkout produced
+  `FAIL: ... not agent-writable: README.md` and
+  `FAIL: ... dir hole (agent:agent, no agent write): docs/decisions`,
+  `RESULT: FAIL`, exit 1. Both modes were restored and the scan returned PASS.
+
+Two verifier defects were found and fixed while committing it, rather than
+counted as product failures: command substitution strips NUL bytes, so the
+`ls-files -z` listing is read from a temp file; and the policy-directory
+measurement must run after the `git ls-files` lock, because the pre-lock ACL
+mask shows the group-write bit (775) that the lock removes (755).

@@ -661,7 +661,7 @@ exec-path symlink and the guard sees euid `wsgit`. That path is unreachable for
 the same kernel reason and was superseded by the broker. It is corrected here
 and the second description is removed.
 
-### 7.2 Git subcommands (implemented; deployment and proof pending)
+### 7.2 Git subcommands (implemented and deployed; live proof 2026-12-09)
 
 Git dispatches its own subcommands through its exec path. `GIT_EXEC_PATH` is
 dropped for every caller, so real Git always uses `/usr/lib/git-core`, whose
@@ -1031,7 +1031,7 @@ of 2026-11-28; each control requires a guest probe before adoption.
 |----|---------|---------|---------|
 | S14 | tmpfs `known_hosts` → post-reboot TOFU | persistent `/var/lib` trust store | 6.2 |
 | S15 | Caller-controlled `HOME` reaches Git | unconditional override after the allowlist filter | 5.1 |
-| S16 | `git maintenance` exec `EPERM`, unexplained | **DIAGNOSED 2026-12-02.** Two stacked barriers: missing `wsgit` execute ACL (EACCES), then the kernel capability-dumb check (EPERM). ACL fixed; the capless exec-path frontend of 7.2 is the remaining control | 13.6 |
+| S16 | `git maintenance` exec `EPERM` | **DIAGNOSED 2026-12-02; frontend deployed 2026-12-06.** Two stacked barriers: missing `wsgit` execute ACL (EACCES), then the kernel capability-dumb check (EPERM). The errno difference is which barrier each run reached. The capless exec-path frontend of 7.2 is deployed and fetch/push complete; a maintenance-fork re-probe is still owed to close the row | 13.6 |
 | S17 | `DISPLAY`, `WAYLAND_DISPLAY`, `SHELL`, `PWD` allowed through | probe access; strip display vars for non-interactive subcommands | 3.3 |
 | S18 | Wrapper `--origin-user` injectable via a crafted URL | argv allowlist probe; require marker as well as euid | 6.1 |
 
@@ -1067,9 +1067,11 @@ of the same failure**. They form one diagnosis.
 
 The errno difference between host and guest is therefore explained by which
 barrier each run reached, and the earlier instruction to diagnose rather than
-assume is satisfied. The remaining control is the capless exec-path frontend in
-7.2, which is required and not yet implemented. Until it lands, agent-side
-`git fetch` and `git push` cannot complete.
+assume is satisfied. The capless exec-path frontend of 7.2 is now deployed:
+`/usr/lib/git-core/git` is a root-owned regular file carrying no file capability,
+and agent-side `git fetch` and `git push` complete through it (live push
+2026-12-09). The frontend removes the capability-dumb barrier for every brokered
+subcommand exec.
 
 Evidence and the rejected alternatives:
 `docs/research/RESEARCH-GIT-EXEC-PATH-2026-12.md`.
@@ -1164,14 +1166,17 @@ A guest probe is also impossible. `wsgit` is not a fleet login uid, so the guard
 execute ACL denies it, which is exactly what G13 proves.
 
 **Correction 2026-12-02.** The paragraph above previously said the nested path
-arises when real Git forks a guarded child through the exec-path frontend. It
-does not, and cannot: that frontend is the capability-bearing guard, and the
-confined child's empty bounding set makes execve fail with EPERM (13.6). The
-nested path is unreachable until the capless frontend of 7.2 exists. Once it
-does, the brokered exec arrives at the caller-domain parent, which runs the
-engine; the `wsgit`-caller branch of `check_privileges` is then exercised by the
-exec'd child rather than by an exec of the guard. G14 must be re-proven against that
-path, and its PARTIAL status stands until then.
+arises when real Git forks a guarded child through the exec-path frontend. At
+that time the frontend was the capability-bearing guard, and the confined
+child's empty bounding set made execve fail with EPERM (13.6), so the nested path
+was unreachable.
+
+**Update 2026-12-09.** The capless frontend of 7.2 is now deployed, so the
+brokered exec arrives at the caller-domain parent, which runs the engine; the
+`wsgit`-caller branch of `check_privileges` is exercised by the exec'd child
+rather than by an exec of the guard. The nested path is reachable, and a positive
+branch probe is now possible through it. G14 must be re-proven against that path,
+and its PARTIAL status stands until the probe lands.
 
 The positive branch is therefore exercised only by the passing functional Git
 run; no dedicated assertion covers it. This is recorded as a gap.

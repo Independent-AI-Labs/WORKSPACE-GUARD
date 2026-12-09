@@ -287,6 +287,10 @@ test-shell: ## Run the bats shell test suite (gated in check-push).
 	fi
 	"$(SCRIPT_BASH)" scripts/podman/run-shell-tests.sh
 
+.PHONY: check-worktree-ownership
+check-worktree-ownership: ## Verify the live workspace ownership split (agent-writable worktrees, root-owned policy).
+	"$(SCRIPT_BASH)" scripts/check-worktree-ownership
+
 # =============================================================================
 # Pre-push Quality Gate
 # =============================================================================
@@ -297,6 +301,7 @@ check-push: ## Pre-push quality gate: fmt + clippy + check + tests + shell tests
 	$(MAKE) check
 	$(MAKE) test
 	$(MAKE) test-shell
+	$(MAKE) check-worktree-ownership
 	$(MAKE) test-podman
 
 # Native hook entries. The sealed hook generator rejects inline interpreter

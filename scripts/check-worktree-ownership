@@ -1,0 +1,161 @@
+#!/bin/bash
+# check-worktree-ownership: verify the live workspace ownership split.
+#
+# Every tracked worktree file must be writable by the calling agent, every
+# directory that holds tracked files must allow the agent to create entries,
+# and every declared policy directory (config/) must stay root-owned 0755 and
+# refuse agent writes. Root-owned policy files (.gitmodules, root-owned YAML)
+# are exempt from the writability requirement because the guard owns them.
+#
+# This is the durable form of the 2026-12-06 full-workspace scan that proved
+# the ownership-split fixes (AUDIT-HARDENING-2026-11). It measures real state
+# and fails on the first unexplained hole. Run it after any ownership repair.
+#
+# Usage: scripts/check-worktree-ownership [workspace-root]
+set -euo pipefail
+
+die() { printf 'check-worktree-ownership: %s\n' "$*" >&2; exit 1; }
+
+find_workspace_root() {
+    local dir="${1:-$PWD}"
+    local i=0
+    while [ "$i" -lt 12 ]; do
+        if [ -d "$dir/workspace" ] && [ -d "$dir/projects" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        [ "$dir" = "/" ] && break
+        dir="$(dirname "$dir")"
+        i=$((i + 1))
+    done
+    return 1
+}
+
+ROOT="${1:-}"
+if [ -z "$ROOT" ]; then
+    ROOT="$(find_workspace_root)" || die "no workspace root found from $PWD; pass it explicitly"
+fi
+[ -d "$ROOT/projects" ] || die "not a workspace root: $ROOT"
+
+PRUNE_NAMES=".git .venv node_modules target .boot-linux .boot-macos"
+
+is_pruned() {
+    local name="$1" p
+    for p in $PRUNE_NAMES; do
+        [ "$name" = "$p" ] && return 0
+    done
+    return 1
+}
+
+REPOS=0
+CLEAN=0
+DIRTY=0
+DIR_HOLES=0
+FILES_CHECKED=0
+FAILURES=0
+
+# check_repo <repo-path>
+check_repo() {
+    local repo="$1"
+    local rel failures=0 holes=0 checked=0
+    rel="${repo#"$ROOT"/}"
+    [ "$rel" = "$repo" ] && rel="."
+
+    # Read the tracked listing first: the git invocation runs the guard's
+    # ownership lock, so the measurements below see the post-lock state.
+    local listing_file
+    listing_file="$(mktemp)"
+    git -C "$repo" ls-files -z > "$listing_file" || die "git ls-files failed in $rel"
+
+    local cfg="$repo/config"
+    if [ -d "$cfg" ]; then
+        local owner mode
+        owner="$(stat -c %U:%G "$cfg")"
+        mode="$(stat -c %a "$cfg")"
+        if [ "$owner" != "root:root" ] || [ "$mode" != "755" ]; then
+            printf 'FAIL: %s config/ is %s %s (want root:root 755)\n' "$rel" "$owner" "$mode" >&2
+            failures=$((failures + 1))
+        fi
+        if [ -w "$cfg" ]; then
+            printf 'FAIL: %s config/ is agent-writable\n' "$rel" >&2
+            failures=$((failures + 1))
+        fi
+    fi
+
+    local file dir
+    while IFS= read -r -d '' file; do
+        checked=$((checked + 1))
+        case "$file" in
+            .gitmodules) continue ;;
+        esac
+        local path="$repo/$file"
+        if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+            printf 'FAIL: %s tracked file missing: %s\n' "$rel" "$file" >&2
+            failures=$((failures + 1))
+            continue
+        fi
+        # A symlink is edited by unlink+recreate in its parent directory, so
+        # the link's own mode and target carry no ownership requirement. The
+        # parent-directory walk below covers it. Dangling links are content.
+        if [ ! -L "$path" ]; then
+            local fowner
+            fowner="$(stat -c %U "$path")"
+            case "$file" in
+                *.yaml|*.yml)
+                    if [ "$fowner" = "root" ]; then
+                        continue
+                    fi
+                    ;;
+            esac
+            if [ ! -w "$path" ]; then
+                printf 'FAIL: %s not agent-writable: %s\n' "$rel" "$file" >&2
+                failures=$((failures + 1))
+            fi
+        fi
+        dir="$(dirname "$path")"
+        while [ "$dir" != "$repo" ] && [ "$dir" != "/" ]; do
+            local base
+            base="$(basename "$dir")"
+            if is_pruned "$base"; then
+                break
+            fi
+            if [ "$dir" = "$cfg" ]; then
+                break
+            fi
+            if [ ! -w "$dir" ]; then
+                local downer
+                downer="$(stat -c %U:%G "$dir")"
+                printf 'FAIL: %s dir hole (%s, no agent write): %s\n' "$rel" "$downer" "${dir#"$repo"/}" >&2
+                holes=$((holes + 1))
+                break
+            fi
+            dir="$(dirname "$dir")"
+        done
+    done < "$listing_file"
+    rm -f "$listing_file"
+
+    REPOS=$((REPOS + 1))
+    FILES_CHECKED=$((FILES_CHECKED + checked))
+    DIR_HOLES=$((DIR_HOLES + holes))
+    if [ "$failures" -eq 0 ] && [ "$holes" -eq 0 ]; then
+        CLEAN=$((CLEAN + 1))
+    else
+        DIRTY=$((DIRTY + 1))
+        FAILURES=$((FAILURES + failures))
+        printf 'DIRTY: %s (%s file failures, %s dir holes)\n' "$rel" "$failures" "$holes" >&2
+    fi
+}
+
+check_repo "$ROOT"
+for entry in "$ROOT"/projects/*/; do
+    [ -d "$entry/.git" ] || continue
+    check_repo "${entry%/}"
+done
+
+printf 'REPOS=%s CLEAN=%s DIRTY=%s DIR-HOLES=%s FILES-CHECKED=%s\n' \
+    "$REPOS" "$CLEAN" "$DIRTY" "$DIR_HOLES" "$FILES_CHECKED"
+if [ "$DIRTY" -ne 0 ] || [ "$DIR_HOLES" -ne 0 ]; then
+    printf 'RESULT: FAIL\n' >&2
+    exit 1
+fi
+printf 'RESULT: PASS\n'
