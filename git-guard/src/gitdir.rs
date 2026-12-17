@@ -270,6 +270,10 @@ fn is_pruned_dir(name: &str) -> bool {
     name == ".git" || crate::LOCK_PRUNE_DIR_NAMES.contains(&name)
 }
 
+fn is_nested_repo(path: &Path) -> bool {
+    path.join(".git").exists()
+}
+
 /// Single recursive worktree walk that evaluates BOTH glob pattern
 /// classes in one pass:
 ///   - directory names matching LOCKED_RECURSIVE_TREE_GLOB_PATTERNS
@@ -320,7 +324,7 @@ fn lock_worktree_globs(root: &Path, drift: &mut Vec<String>) {
             Some(n) => n.to_owned(),
             None => continue,
         };
-        if path.is_dir() && !is_pruned_dir(&file_name) {
+        if path.is_dir() && !is_pruned_dir(&file_name) && !is_nested_repo(&path) {
             lock_worktree_globs(&path, drift);
         } else if path.is_file() {
             for &(pattern, mode) in crate::LOCKED_GLOB_PATTERNS {
@@ -474,3 +478,7 @@ fn rev_parse_path(location: &[OsString], flag: &str) -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "gitdir_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "gitdir_nested_tests.rs"]
+mod nested_tests;
