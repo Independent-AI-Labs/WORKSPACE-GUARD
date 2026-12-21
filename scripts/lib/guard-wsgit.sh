@@ -388,7 +388,10 @@ guard_migrate_workspace_worktrees() {
         guard_migrate_worktree_acls "$repo" || return 1
         guard_seal_git_dir_policy "$gitdir" || return 1
         count=$((count + 1))
-    done < <(find "$root" -maxdepth 4 -name .git -not -path '*/node_modules/*' -print)
+    done < <(find "$root" \
+        \( -name node_modules -o -name .venv -o -name target \
+        -o -name .boot-linux -o -name .boot-macos \) -prune \
+        -o -name .git -print -prune)
     log_info "Worktree ACL migration covered $count repository/repositories"
 }
 

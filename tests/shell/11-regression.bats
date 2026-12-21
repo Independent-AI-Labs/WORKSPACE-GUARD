@@ -738,6 +738,49 @@ _guard_helper_runner() {
     assert_success
 }
 
+@test "regression: the installer seals git-dir policy at any nesting depth" {
+    local w="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
+    run rg -qF -- '-maxdepth 4' "$w"
+    assert_failure
+
+    local root="$TEST_TMPDIR/root"
+    local gitdir="$root/a/b/c/d/e/repo/.git"
+    mkdir -p "$gitdir/hooks" "$gitdir/info" "$gitdir/objects"
+    printf '[core]\n' > "$gitdir/config"
+    printf 'ref: refs/heads/main\n' > "$gitdir/HEAD"
+    printf 'x\n' > "$gitdir/objects/aa"
+    export GUARD_LSATTR_DB="$TEST_TMPDIR/deep-seal-flags.db"
+    make_stub find <<'STUB'
+#!/usr/bin/env bash
+exec /usr/bin/find "$@"
+STUB
+    make_stub setfacl <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+    local runner="$TEST_TMPDIR/run-migrate.sh"
+    {
+        printf '%s\n' 'set -euo pipefail'
+        printf '%s\n' 'log_info() { printf "INFO %s\n" "$1"; }'
+        printf '%s\n' 'log_error() { printf "ERROR %s\n" "$1" >&2; }'
+        printf 'export WORKSPACE_ROOT="%s"\n' "$root"
+        printf '%s\n' 'export GUARD_WSGIT_USER="wsgit"'
+        printf 'source "%s" || exit 90\n' "$w"
+        printf '%s\n' 'guard_migrate_workspace_worktrees'
+    } > "$runner"
+    run bash "$runner"
+    assert_success
+    local sealed
+    for sealed in "$gitdir/config" "$gitdir/hooks" "$gitdir/info"; do
+        run awk -F'|' -v p="$sealed" '$1 == p {print $2}' "$GUARD_LSATTR_DB"
+        assert_output --partial "i"
+    done
+    run rg -F "$gitdir/HEAD|" "$GUARD_LSATTR_DB"
+    assert_failure
+    run rg -F "$gitdir/objects|" "$GUARD_LSATTR_DB"
+    assert_failure
+}
+
 # --- Regression 30: root stash needs its plumbing authorized structurally ---
 
 @test "regression: an approved porcelain's plumbing child is authorized, a typed one is not" {
