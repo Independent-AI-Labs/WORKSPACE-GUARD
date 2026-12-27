@@ -12,7 +12,8 @@ use super::{
     MAX_ARGS,
 };
 
-fn pair() -> (OwnedFd, OwnedFd) {
+/// A bare SeqPacket pair: the kernel attaches no sender credentials.
+pub(super) fn bare_pair() -> (OwnedFd, OwnedFd) {
     socketpair(
         AddressFamily::Unix,
         SockType::SeqPacket,
@@ -20,6 +21,15 @@ fn pair() -> (OwnedFd, OwnedFd) {
         SockFlag::empty(),
     )
     .expect("socketpair")
+}
+
+/// The pair as `ExecChannel::new` configures it: the server end asks the
+/// kernel for the sender's credentials on every message (REQ-GGUARD-239).
+pub(super) fn pair() -> (OwnedFd, OwnedFd) {
+    let (server, client) = bare_pair();
+    nix::sys::socket::setsockopt(&server, nix::sys::socket::sockopt::PassCred, &true)
+        .expect("passcred");
+    (server, client)
 }
 
 fn send_with_fds(fd: &OwnedFd, head: &[u8], fds: &[i32]) {

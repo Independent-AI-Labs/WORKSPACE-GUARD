@@ -8,7 +8,7 @@ use std::io::IoSliceMut;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 
-use nix::sys::socket::{getsockopt, recvmsg, sockopt, ControlMessageOwned, MsgFlags};
+use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, UnixCredentials};
 
 use crate::linux_ffi::adopt_fd;
 
@@ -86,14 +86,17 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// Receive one complete request with its four descriptors: stdin, stdout,
-/// stderr, and the client's PRIVATE reply socket. The reply socket is what
-/// makes concurrent clients safe: a response written to the shared channel
-/// could be read by any of them.
-pub(super) fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3], OwnedFd), String> {
+/// Receive one SeqPacket message with its passed descriptors and the pid of the
+/// process that SENT it (REQ-GGUARD-239). The kernel attaches the sender's
+/// credentials to every message once the receiving socket has `SO_PASSCRED`,
+/// and an unprivileged sender cannot name another pid. `SO_PEERCRED` is not
+/// used: on a socketpair it names the process that created the pair, which is
+/// this guard, for every message. Never reads the socket twice.
+pub(super) fn recv_packet(server: &OwnedFd) -> Result<Packet, String> {
     let mut buf = vec![0u8; RECV_BUF];
-    let mut cmsg = nix::cmsg_space!([std::os::fd::RawFd; 4]);
+    let mut cmsg = nix::cmsg_space!([std::os::fd::RawFd; 4], UnixCredentials);
     let mut rights: Vec<i32> = Vec::new();
+    let mut senders: Vec<i32> = Vec::new();
     let nbytes = {
         let mut iov = [IoSliceMut::new(&mut buf)];
         let msg = recvmsg::<()>(
@@ -109,16 +112,56 @@ pub(super) fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3], O
         for c in msg.cmsgs().map_err(|e| format!("exec cmsg: {e}"))? {
             match c {
                 ControlMessageOwned::ScmRights(fds) => rights.extend_from_slice(&fds),
-                _ => return Err("unexpected control message on the exec channel".into()),
+                ControlMessageOwned::ScmCredentials(cred) => senders.push(cred.pid()),
+                _ => {
+                    close_all(&rights);
+                    return Err("unexpected control message on the exec channel".into());
+                }
             }
         }
         msg.bytes
     };
+    buf.truncate(nbytes);
+    // Exactly one credential record with a real pid, or no sender at all.
+    let sender = match senders.as_slice() {
+        [pid] if *pid > 0 => Some(*pid),
+        _ => None,
+    };
+    Ok(Packet {
+        buf,
+        rights,
+        sender,
+    })
+}
+
+/// One received message: payload, passed descriptors (not yet adopted), and
+/// the kernel-named sender pid when exactly one credential record arrived.
+pub(super) struct Packet {
+    pub buf: Vec<u8>,
+    pub rights: Vec<i32>,
+    pub sender: Option<i32>,
+}
+
+fn close_all(fds: &[i32]) {
+    for fd in fds {
+        let _ = nix::unistd::close(*fd);
+    }
+}
+
+/// Receive one complete request with its four descriptors: stdin, stdout,
+/// stderr, and the client's PRIVATE reply socket. The reply socket is what
+/// makes concurrent clients safe: a response written to the shared channel
+/// could be read by any of them. A request without kernel-supplied sender
+/// credentials is refused: an unidentified sender is never served.
+pub(super) fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3], OwnedFd), String> {
+    let Packet {
+        buf,
+        rights,
+        sender,
+    } = recv_packet(server)?;
     if rights.len() != 4 {
         let got = rights.len();
-        for fd in &rights {
-            let _ = nix::unistd::close(*fd);
-        }
+        close_all(&rights);
         return Err(format!("expected 4 descriptors, got {got}"));
     }
     let fds = [
@@ -127,9 +170,7 @@ pub(super) fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3], O
         adopt_fd(rights[2]),
     ];
     let reply = adopt_fd(rights[3]);
-    let peer = getsockopt(server, sockopt::PeerCredentials)
-        .map_err(|e| format!("exec peer credentials: {e}"))?;
-    buf.truncate(nbytes);
+    let client = sender.ok_or("request carries no sender credentials")?;
     let mut reader = Lines { buf: &buf, pos: 0 };
     if reader.line()? != MAGIC {
         return Err("request version mismatch".into());
@@ -160,7 +201,7 @@ pub(super) fn recv_request(server: &OwnedFd) -> Result<(Request, [OwnedFd; 3], O
             cwd,
             argv,
             env,
-            client: peer.pid(),
+            client,
         },
         fds,
         reply,

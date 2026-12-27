@@ -472,6 +472,20 @@ build-shell-guard: ## Build the shell guard binary (release) (ROOT)
 	chown root:root "$(REPO_ROOT)/target"
 	find "$(REPO_ROOT)/target" -mindepth 1 -maxdepth 1 ! -name agent -exec chown -R root:root {} +
 
+# The git-guard installers consume the release hook and exec clients
+# (scripts/lib/guard-wsgit.sh). The release pipeline builds them in
+# deploy-guard-candidate.sh; this target is the tree-under-test equivalent
+# for the Tier 3 / QEMU guest E2E. It builds only and installs nothing.
+.PHONY: build-guard-clients
+build-guard-clients: ## Build the capless hook and exec clients (release) for the tree-under-test E2E (ROOT)
+	if [ "$$(id -u)" != "0" ]; then \
+		echo "ERROR: build-guard-clients needs root (install consumes target/ artifacts): sudo make build-guard-clients" >&2; \
+		exit 1; \
+	fi
+	CARGO_TARGET_DIR="$(REPO_ROOT)/target" $(CARGO) build --release --bin workspace-hook-client --bin workspace-exec-client
+	chown root:root "$(REPO_ROOT)/target"
+	find "$(REPO_ROOT)/target" -mindepth 1 -maxdepth 1 ! -name agent -exec chown -R root:root {} +
+
 # =============================================================================
 # Cleanup & Compliance
 # =============================================================================

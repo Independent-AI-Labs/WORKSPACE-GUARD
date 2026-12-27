@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::fs;
 
 use crate::{
-    args::ArgState, GuardError, BLOCKED_BYPASS_VARS, BLOCKED_SUBCOMMANDS, PROTECTED_BRANCHES,
-    PROTECTED_BRANCH_PREFIXES, SUDO_GATED_SUBCOMMANDS,
+    args::ArgState, lineage::Issuer, GuardError, BLOCKED_BYPASS_VARS, BLOCKED_SUBCOMMANDS,
+    PROTECTED_BRANCHES, PROTECTED_BRANCH_PREFIXES, SUDO_GATED_SUBCOMMANDS,
 };
 
 #[path = "block/pathspec.rs"]
@@ -21,8 +21,8 @@ pub fn check_blocked(
     git_path: &str,
     cwd: Option<&str>,
 ) -> Result<(), GuardError> {
-    check_categories(subcommand, argv_os, cwd, None)?;
-    check_subcommand_rules(state, subcommand, argv_os, git_path, cwd, None)
+    check_categories(subcommand, argv_os, cwd, Issuer::Typed)?;
+    check_subcommand_rules(state, subcommand, argv_os, git_path, cwd, Issuer::Typed)
 }
 
 /// Engine step 1: category dispatch (blocked / sudo-gated / partial).
@@ -33,7 +33,7 @@ pub fn check_categories(
     subcommand: &str,
     argv_os: &[OsString],
     cwd: Option<&str>,
-    client: Option<i32>,
+    issuer: Issuer,
 ) -> Result<(), GuardError> {
     let operator_root = crate::is_config_privileged();
     if SUDO_GATED_SUBCOMMANDS.contains(&subcommand) {
@@ -44,7 +44,7 @@ pub fn check_categories(
             // That is a force discard for every direct caller. Only the sealed
             // submodule parent plus that exact shape is exempt.
             let pin_checkout = kind == "force discard"
-                && crate::child::submodule_pin_checkout_allowed(argv_os, client);
+                && crate::child::submodule_pin_checkout_allowed(argv_os, issuer);
             if !pin_checkout {
                 return Err(GuardError::Blocked {
                     reason: format!("git {} ({})", subcommand, kind),
@@ -60,8 +60,8 @@ pub fn check_categories(
         // porcelain, so the non-root denial below still applies.
         // REQ-GGUARD-184: the same structural parent authorizes the pin checkout
         // for a non-root child. A shell parent never matches.
-        let pin_checkout = crate::child::submodule_pin_checkout_allowed(argv_os, client);
-        if !operator_root && !internal_stash_approved(subcommand, argv_os, client) && !pin_checkout
+        let pin_checkout = crate::child::submodule_pin_checkout_allowed(argv_os, issuer);
+        if !operator_root && !internal_stash_approved(subcommand, argv_os, issuer) && !pin_checkout
         {
             return Err(GuardError::Blocked {
                 reason: format!(
@@ -78,7 +78,7 @@ pub fn check_categories(
         // REQ-GGUARD-236: the index and object plumbing an approved porcelain
         // forks is part of carrying out a command the guard already validated.
         // A caller typing the same verb has a shell parent and stays blocked.
-        if crate::child::internal_plumbing_approved(subcommand, argv_os, client) {
+        if crate::child::internal_plumbing_approved(subcommand, argv_os, issuer) {
             return Ok(());
         }
         return Err(GuardError::Blocked {
@@ -110,7 +110,7 @@ pub fn check_subcommand_rules(
     argv_os: &[OsString],
     git_path: &str,
     cwd: Option<&str>,
-    client: Option<i32>,
+    issuer: Issuer,
 ) -> Result<(), GuardError> {
     let operator_root = crate::is_config_privileged();
     let config_privileged = operator_root;
@@ -220,7 +220,7 @@ pub fn check_subcommand_rules(
     }
 
     if subcommand == "fetch" {
-        crate::fetch::check_fetch_refspecs(argv_os, client)?;
+        crate::fetch::check_fetch_refspecs(argv_os, issuer)?;
     }
 
     if subcommand == "worktree" {
@@ -289,7 +289,7 @@ pub fn check_subcommand_rules(
     // exec-path guard deadlocks `git pull --rebase` on a diverged branch.
     if subcommand == "rebase"
         && !state.has_rebase_safe_flag
-        && !rebase_approval(rebase_has_onto(argv_os), parent_is_pull_rebase(client))
+        && !rebase_approval(rebase_has_onto(argv_os), parent_is_pull_rebase(issuer))
     {
         return Err(GuardError::Blocked {
             reason: "git rebase (destructive rewrite of history)".into(),

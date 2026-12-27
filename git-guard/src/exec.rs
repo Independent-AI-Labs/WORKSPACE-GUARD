@@ -266,6 +266,15 @@ pub fn execve_real_git(
         Ok(Some(pid)) => {
             drop(status_write);
             let child_pid = Pid::from_raw(pid);
+            // REQ-GGUARD-239: this guard forked that Git and validated its
+            // subcommand, so it can vouch for the Git's direct children. Only
+            // a Git the requester cannot control is bound: confined `wsgit`,
+            // or operator root. Out of scope it runs as the caller's own uid,
+            // where a caller-written hook is a direct child, so nothing binds.
+            #[cfg(feature = "capability-mode")]
+            if privileged || wsgit_target.is_some() {
+                exec_channel.bind_launched(pid, sub);
+            }
             match read_child_status(&status_read) {
                 ChildStatus::CapFailed => {
                     let _ = waitpid(child_pid, None);

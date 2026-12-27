@@ -795,14 +795,14 @@ STUB
     run rg -n '"reset"|"clean"|"gc"|"prune"' "$c"
     assert_failure
     local b="$GUARD_ROOT/git-guard/src/block.rs"
-    rg -qF 'crate::child::internal_plumbing_approved(subcommand, argv_os, client)' "$b" 2>"$DEVNULL"
+    rg -qF 'crate::child::internal_plumbing_approved(subcommand, argv_os, issuer)' "$b" 2>"$DEVNULL"
     # REQ-GGUARD-237: a brokered policy child's own parent is the guard, so the
     # structural probe must resolve the requesting client's parentage instead.
     rg -qF 'pub(crate) fn read_ppid_of(client: Option<i32>)' "$c" 2>"$DEVNULL"
     rg -qF 'format!("/proc/{pid}/status")' "$c" 2>"$DEVNULL"
     local m="$GUARD_ROOT/git-guard/src/main.rs"
-    rg -qF 'let client = brokered.map(|b| b.client);' "$m" 2>"$DEVNULL"
-    rg -qF 'block::check_categories(sub, argv_os, None, client)?;' "$m" 2>"$DEVNULL"
+    rg -qF 'let issuer = lineage::Issuer::of(brokered);' "$m" 2>"$DEVNULL"
+    rg -qF 'block::check_categories(sub, argv_os, None, issuer)?;' "$m" 2>"$DEVNULL"
     # The config block list is unchanged: the exemption is structural, never a
     # policy exception.
     local y="$GUARD_ROOT/config/git_guard_subcommands.yaml"
@@ -811,4 +811,47 @@ STUB
     rg -qF '  - update-ref' "$y" 2>"$DEVNULL"
     rg -qF 'internal_plumbing_requires_a_sealed_porcelain_parent' "$GUARD_ROOT/git-guard/src/block/checkout_tests.rs" 2>"$DEVNULL"
     rg -qF 'read_ppid_of_selects_the_client_process' "$GUARD_ROOT/git-guard/src/block/checkout_tests.rs" 2>"$DEVNULL"
+}
+
+# --- Regression 31: a brokered child's parent is attested, not probed ---
+
+@test "regression: the guard that launched Git attests a brokered child's parent" {
+    # REQ-GGUARD-239. SO_PEERCRED on a socketpair names the process that
+    # CREATED the pair, which is the guard. Every brokered request therefore
+    # resolved the guard's own parentage, the 064/183/184/236 exemptions never
+    # fired, and a non-root `git merge --no-ff` died on its internal
+    # `git stash create`. The sender now comes from per-message credentials.
+    local r="$GUARD_ROOT/git-guard/src/execbroker/request.rs"
+    run rg -n 'PeerCredentials' "$r"
+    assert_failure
+    rg -qF 'ControlMessageOwned::ScmCredentials(cred) => senders.push(cred.pid())' "$r"
+    rg -qF 'request carries no sender credentials' "$r"
+    local e="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
+    rg -qF 'setsockopt(&server, sockopt::PassCred, &true)' "$e"
+    # The sender must be a DIRECT child of the Git this guard forked, and the
+    # attestation is bound to the repository that Git was validated for.
+    rg -qF 'crate::child::read_ppid_of(Some(sender)) == Some(*git_pid)' "$e"
+    rg -qF 'crate::lineage::SealedParent::attest(op, request_gd.as_deref(), git_dir)' "$e"
+    # Only a Git the requester cannot control is vouched for: confined or root.
+    local x="$GUARD_ROOT/git-guard/src/exec.rs"
+    rg -qF 'if privileged || wsgit_target.is_some() {' "$x"
+    rg -qF 'exec_channel.bind_launched(pid, sub);' "$x"
+    # A brokered request never falls back to the typed /proc probe, and a
+    # nested repository never carries the same-repository exemptions.
+    local l="$GUARD_ROOT/git-guard/src/lineage.rs"
+    rg -qF 'Issuer::Typed => crate::child::typed_parent_is_sealed_git_running(ops),' "$l"
+    rg -qF 'ops.contains(&p.op) && (nested_ok || p.scope == ParentScope::SameRepo)' "$l"
+    rg -qF 'if !privileged {' "$l"
+    # No destructive porcelain is ever an attested parent.
+    run rg -n '"reset"|"clean"|"gc"|"prune"|"checkout"|"commit"' "$l"
+    assert_failure
+    # Executing evidence: real second processes, and engine decisions.
+    local s="$GUARD_ROOT/git-guard/src/execbroker/sender_tests.rs"
+    rg -qF 'so_peercred_on_a_socketpair_names_the_creator_not_the_sender' "$s"
+    rg -qF 'recv_packet_names_the_process_that_sent_the_message' "$s"
+    rg -qF 'only_a_direct_child_of_the_launched_git_gets_its_parent_op' "$s"
+    local t="$GUARD_ROOT/git-guard/src/lineage/tests.rs"
+    rg -qF 'merge_parent_authorizes_the_internal_stash_snapshot' "$t"
+    rg -qF 'an_unattested_brokered_request_authorizes_nothing' "$t"
+    rg -qF 'repo_scope_binds_the_request_to_the_parent_repository' "$t"
 }

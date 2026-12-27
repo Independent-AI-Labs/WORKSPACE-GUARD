@@ -48,6 +48,9 @@ echo "==> Tier 3: guard stack from the tree under test (phase 5 equivalent)..."
 # phase-5 completion step through the same library functions. The release
 # pipeline itself (clone, gates, seal, preflight) is not covered here.
 make -C "$_GUARD_ROOT" CI_DIR="$_CI_ROOT" build-guard
+# install-host-exec consumes the release hook and exec clients. deploy-guard
+# builds them in deploy-guard-candidate.sh; build-guard does not.
+make -C "$_GUARD_ROOT" CI_DIR="$_CI_ROOT" build-guard-clients
 _inst=(env CI_DIR="$_CI_ROOT" WORKSPACE_GUARD_ROOT="$_GUARD_ROOT" GUARD_PROVISION_CONTEXT=1 GUARD_FORCE_RECONCILE=1)
 "${_inst[@]}" bash "$_GUARD_ROOT/scripts/install-git-guard" check-host
 "${_inst[@]}" bash "$_GUARD_ROOT/scripts/install-git-guard" install-host-exec
@@ -264,14 +267,15 @@ git add g.txt
 git commit -q -m "two"
 git push -q "$base/remote.git" main
 
-# REQ-GGUARD-064: pull --rebase on a diverged branch must not deadlock on
-# the rebase child Git forks through the guarded exec-path.
+# A local commit, so this clone has diverged for the direct-rebase checks below.
+# The positive REQ-GGUARD-064 check (a diverged `pull --rebase` completes) moved
+# to G36 in e2e-wsgit-surfaces.sh: this fixture is outside the workspace root,
+# where real Git runs as the calling uid and the guard attests no parent for its
+# children (REQ-GGUARD-239). The check now runs in scope, against confined Git.
 cd "$base/clone"
 echo local > local.txt
 git add local.txt
 git commit -q -m "local"
-git pull --rebase origin main
-echo "PASS: agent git pull --rebase succeeded on diverged branch"
 
 # REQ-GGUARD-061: pull --ff-only still fast-forwards.
 cd "$base/clone2"

@@ -32,12 +32,15 @@ pub(crate) fn needs_display(subcommand: Option<&str>) -> bool {
 
 /// Context for a brokered exec (SPEC-GIT-WSGIT 7.2). Carries the client's
 /// forwarded Git variables and the requesting client pid, so the allow record
-/// written before real Git runs names the process that asked for it.
+/// written before real Git runs names the process that asked for it. `parent`
+/// is the guard's own attestation of the sealed real Git that forked the
+/// client (REQ-GGUARD-239); `None` authorizes nothing.
 /// Root-only builds have no broker, so the type does not exist there.
 #[cfg(feature = "capability-mode")]
 pub(crate) struct BrokeredExec<'a> {
     pub env: &'a [(String, String)],
     pub client: i32,
+    pub parent: Option<crate::lineage::SealedParent>,
 }
 
 /// HOME for a broker-run hook. The client forwards only Git's own variables, so

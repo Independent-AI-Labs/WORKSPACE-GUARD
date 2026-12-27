@@ -1199,3 +1199,103 @@ The tracked-wipe the operator already has (`sudo git restore --source=HEAD
 ancestor deploy does not depend on this fix. The worktree was saved as
 `git diff HEAD` plus a copy of the one new file before the wipe, and re-applied
 afterwards.
+
+## 20. F36: the F35 repair identified the wrong process
+
+### 20.1 Symptom
+
+An agent ran `git merge --no-ff --no-commit v3.0.0` on a non-protected branch
+of an in-scope repository. The merge itself passed. Its internal snapshot did
+not:
+
+```
+BLOCKED: /usr/lib/git-core/git stash create
+fatal: stash failed
+```
+
+The deployed release was `cd3fdc2`, which already contained the 19.4 repair.
+
+### 20.2 Cause
+
+19.5 states that the client pid "comes from `SO_PEERCRED` on the inherited
+socketpair, so it is unforgeable and provably a descendant". That is false. On
+a `socketpair` the kernel records the credentials of the process that created
+the pair, on both ends. The guard creates the pair, so `SO_PEERCRED` answered
+with the guard's own pid for every request. `read_ppid_of(client)` then read the
+guard's parent, a shell, and every structural exemption denied.
+
+The unit test asserted `req.client == std::process::id()`. Creator and sender
+were the same process there, so the test passed while proving the bug.
+Regression 30 greps source. Nothing executed a real non-fast-forward merge.
+
+Measured: `execbroker::sender_tests::so_peercred_on_a_socketpair_names_the_creator_not_the_sender`
+forks a real sender and asserts the peer pid equals the creator and differs
+from the sender.
+
+A second defect sat behind the first and was not reached: the probe read
+`/proc/<ppid>/exe` of the sealed Git, which runs as `wsgit`. That needs
+ptrace-read access the guard does not hold for another uid. This was reasoned
+from the capability set and has never been measured.
+
+### 20.3 Fix
+
+| Change | Location |
+|--------|----------|
+| Per-message sender from `SCM_CREDENTIALS`, `SO_PASSCRED` on the server end | `execbroker/request.rs::recv_packet`, `ExecChannel::new` |
+| Record the forked sealed Git and its validated subcommand | `ExecChannel::bind_launched`, `exec.rs` |
+| Attest a parent only for that Git's direct child | `ExecChannel::sender_parent_op` |
+| Bind the attestation to the parent's repository | `lineage::SealedParent::attest` |
+| Engine decisions take an `Issuer`; an unattested brokered request is denied | `lineage.rs`, `child.rs`, `block.rs`, `fetch.rs` |
+
+REQ-GGUARD-239 records the requirement. No policy list changed.
+
+### 20.4 What was tightened on the way
+
+The original design, had it worked, would have authorized any brokered request
+whose sender's parent was a sealed Git running an approved porcelain, whatever
+repository the request named and whatever domain that Git ran in. Two limits
+are new:
+
+- Nothing is attested when Git runs as the calling uid (out of scope). There a
+  caller-written hook is a direct child of Git.
+- A request aimed at a different repository carries no parent.
+
+19.5 also says an agent cannot reach a sealed `stash` parent. With REQ-GGUARD-183
+working, an agent's merge does fork a sealed `stash create`, and that child's
+index plumbing is authorized by REQ-GGUARD-236. That is the intended chain
+(merge, stash create, update-index); the verb gate still limits it to `create`
+and `apply`.
+
+### 20.5 Evidence and what is still owed
+
+- Cargo unit suites green in both feature modes: 536 and 359 passed.
+- `fmt` and `clippy -D warnings` green in both feature modes.
+- Guest, 2026-12-27, QEMU, git 2.43.0, guard built from the tree under test: the
+  G36 block of `scripts/podman/e2e-wsgit-surfaces.sh` passed as a non-root agent.
+  Clean and dirty `merge --no-ff` completed, a diverged `pull --rebase` replayed
+  the local commit, and typed `stash`, plumbing and `rebase --onto` stayed
+  blocked. The audit log shows `stash create`, `update-index` and
+  `rebase --no-autostash --onto` allowed as brokered children.
+- That run executed the script header and the G36 block only. The gates before
+  it were skipped, because the full run does not reach G36 (20.6).
+- The probe repositories need the installer's ACL and immutable policy paths.
+  Without the immutable flag the merge is authorized but the post-exec reconcile
+  fails it with exit 74.
+- Owed: G36 inside a complete `make test-vm-guard` run.
+- The REQ-GGUARD-064 `pull --rebase` vector moved from `e2e-host-exec.sh` to G36.
+  The old fixture is out of scope, where nothing is attested any more.
+
+### 20.6 Why `make test-vm-guard` does not pass
+
+None of these comes from the 20.3 change.
+
+| # | Break | State |
+|---|-------|-------|
+| 1 | The default ACL on `.vms` makes the guest's private SSH key 0644, so ssh ignores it | Open (WORKSPACE-VM). Avoided with `WS_VM_DIR` on a directory without that ACL |
+| 2 | The guest script runs `install-shell-guard` from the checkout; its provenance gate accepts only the published release | Open, operator decision (WORKSPACE-VM `a04a58d`) |
+| 3 | `e2e-host-exec.sh` never built the release hook and exec clients the installer needs | Fixed: `make build-guard-clients` |
+| 4 | `git pull` that must transfer objects from a local-path remote fails: remote-side `pack-objects` reports `bad object` | Open. Reproduced on a host running release `cd3fdc2`. Cause not established |
+| 5 | G9: in-scope `git init` gets `Permission denied` when the parent directory has no `wsgit` ACL | Open |
+
+Break 4 stops `e2e-host-exec.sh` at `pull --ff-only`. A top-level `git fetch` from
+the same kind of remote works, so G36 fetches first and then pulls.

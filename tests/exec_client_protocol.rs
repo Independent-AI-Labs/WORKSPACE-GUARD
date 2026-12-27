@@ -184,15 +184,12 @@ fn two_concurrent_clients_get_their_own_responses() {
 
     // Both clients share one channel and race to send, so arrival order is not
     // identity. Match each request by its own argv before answering.
-    let https_rights;
-    let pack_rights;
-    if req1.contains("ARG remote-https\n") {
+    let (https_rights, pack_rights) = if req1.contains("ARG remote-https\n") {
         assert!(
             req2.contains("ARG index-pack\n"),
             "second request is not index-pack: {req2}"
         );
-        https_rights = rights1;
-        pack_rights = rights2;
+        (rights1, rights2)
     } else {
         assert!(
             req1.contains("ARG index-pack\n"),
@@ -202,9 +199,8 @@ fn two_concurrent_clients_get_their_own_responses() {
             req2.contains("ARG remote-https\n"),
             "second request is not remote-https: {req2}"
         );
-        https_rights = rights2;
-        pack_rights = rights1;
-    }
+        (rights2, rights1)
+    };
 
     // Answer the index-pack request first: ordering must not matter.
     respond_fd(pack_rights[3], 9, b"second");

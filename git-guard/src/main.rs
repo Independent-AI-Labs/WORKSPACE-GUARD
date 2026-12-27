@@ -38,6 +38,7 @@ mod gitdir;
 mod gitown;
 #[cfg(feature = "capability-mode")]
 mod hookbroker;
+mod lineage;
 #[cfg(feature = "capability-mode")]
 mod reconcile;
 mod remote;
@@ -359,13 +360,8 @@ pub(crate) type Brokered<'a> = Option<&'a exec_env::BrokeredExec<'a>>;
 pub(crate) type Brokered<'a> = Option<&'a ()>;
 
 pub(crate) fn run(argv_os: &[OsString], brokered: Brokered<'_>) -> Result<(), GuardError> {
-    // REQ-GGUARD-237: a brokered exec runs the engine in a policy child whose
-    // own parent is the guard, so structural parentage is resolved from the
-    // requesting client instead of from self.
-    #[cfg(feature = "capability-mode")]
-    let client = brokered.map(|b| b.client);
-    #[cfg(not(feature = "capability-mode"))]
-    let client: Option<i32> = None;
+    // REQ-GGUARD-239: structural parentage comes from the brokered context.
+    let issuer = lineage::Issuer::of(brokered);
     let t = trace_start("check_privileges");
     check_privileges()?;
     trace_end(t, "check_privileges");
@@ -392,7 +388,7 @@ pub(crate) fn run(argv_os: &[OsString], brokered: Brokered<'_>) -> Result<(), Gu
     // subcommand-specific rules on the possibly-rewritten argv.
     if let Some(ref sub) = state.subcommand {
         let t = trace_start("check_categories");
-        block::check_categories(sub, argv_os, None, client)?;
+        block::check_categories(sub, argv_os, None, issuer)?;
         trace_end(t, "check_categories");
     }
 
@@ -412,7 +408,7 @@ pub(crate) fn run(argv_os: &[OsString], brokered: Brokered<'_>) -> Result<(), Gu
             &argv_effective,
             crate::GIT_ORIGINAL_PATH,
             None,
-            client,
+            issuer,
         )?;
         trace_end(t, "check_blocked");
 

@@ -29,7 +29,11 @@ The structural authorization of nested Git children (section 2 and the
 `parent_is_sealed_git_running` probe) is unchanged in mechanism: the parent's
 executable is still the sealed real Git, which only the guard can launch. The
 reason it is unforgeable changes from "root-only `0700`" to "execute-only for the
-Git identity, which only the guard can switch to".
+Git identity, which only the guard can switch to". Under the exec broker the
+parent is not probed through `/proc/<ppid>/exe` at all: the guard that forked
+the sealed Git attests it for that Git's direct children, bound to the parent's
+repository (REQ-GGUARD-239, SPEC-GIT-WSGIT 7.5). The `/proc` probe described in
+this document applies to typed invocations.
 
 The command gate, argv policy, config-key policy, audit sink and CI-contract
 checks are unchanged.

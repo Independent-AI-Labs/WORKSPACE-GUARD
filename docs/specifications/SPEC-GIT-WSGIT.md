@@ -759,8 +759,10 @@ outside one. The frontend adds a channel and grants no privilege.
   `init` uses the cwd). The value stays guard-owned and is never read from the
   request. A target that does not exist yet is not locked or sealed-checked at
   startup; the post-exec relock claims it once Git has created it.
-- **Peer identity.** `SO_PEERCRED` names the requesting process; its pid is
-  recorded with every decision.
+- **Sender identity.** The server end sets `SO_PASSCRED`, so the kernel attaches
+  the sender's credentials to every request (`SCM_CREDENTIALS`). That pid is
+  recorded with every decision. `SO_PEERCRED` is not used: on a socketpair it
+  names the process that created the pair, which is the guard (REQ-GGUARD-239).
 - **No alternate path.** With no channel, or on any refusal, the client exits 126
   and Git aborts.
 
@@ -849,6 +851,42 @@ the same verb has a shell parent and is still denied. `reset`, `clean`, `gc` and
 `prune` are excluded from the exemption.
 
 REQ-GGUARD-236/237 record the requirements; regression 30 pins the code sites.
+
+**Correction (REQ-GGUARD-239).** The paragraph above says the client pid came
+from `SO_PEERCRED` and was a descendant. It was neither. On a socketpair
+`SO_PEERCRED` names the process that created the pair, which is the guard, so
+`read_ppid_of(client)` resolved the guard's own parent and all four exemptions
+stayed dead through the broker. The unit test asserted `client == own pid`,
+where creator and sender are the same process, so it could not see this. A
+non-root `git merge --no-ff` failed on `BLOCKED: git stash create`.
+
+The mechanism is now:
+
+1. **Sender.** `SO_PASSCRED` on the server end; the pid comes from each
+   message's `SCM_CREDENTIALS` record. No record, no service.
+2. **Parent.** `exec.rs` records the pid of the sealed Git it forked and the
+   subcommand the engine validated (`ExecChannel::bind_launched`). A parent is
+   attested only when the sender's `PPid` equals that pid. The guard reads the
+   sender's world-readable `/proc/<pid>/status` and nothing of the sealed Git's,
+   so no ptrace-class access and no new capability are involved.
+3. **Domain.** The record is made only when that Git is confined as `wsgit` or
+   the caller is operator root. Out of scope, Git runs as the calling uid and a
+   caller-written hook is its direct child, so nothing is attested.
+4. **Repository.** `lineage::SealedParent::attest` compares the request's
+   canonical git dir with the parent's. A different repository carries no
+   parent. A nested repository counts only for root and only for the submodule
+   pin.
+5. **Fail closed.** A brokered request without an attested parent authorizes
+   nothing. Typed invocations keep the `/proc` parent probe.
+
+Residual, unchanged from the original design: the exemptions trust every direct
+child of the sealed Git. In scope those children are the capless exec client,
+the capless hook client, and whatever Git execs as `wsgit` with an empty
+bounding set. The policy lists are unchanged.
+
+Regression 31 pins the code sites. `lineage/tests.rs` and
+`execbroker/sender_tests.rs` are the executing unit evidence; G36 is the guest
+probe.
 
 ### 7.6 The local transport shell (implemented)
 
@@ -1116,7 +1154,8 @@ attack surface register:
 | G30 | mutable git-dir state is root-owned with a named `wsgit` grant, `.git` carries no sticky bit, and policy paths are sealed immutable (4.8, REQ-GGUARD-224/234) | IMPLEMENTED: `gitown` owns and ACLs every mutable subtree; `check` verifies owner, mode, grant and the policy seal. Regression 26 proves the kernel rename rule live; regression 28 proves the installer seal |
 | G31 | a privileged invocation brokers its hooks, so a hook's `git` is the guard and a hook subprocess that closes inherited descriptors still works (7.4, REQ-GGUARD-233) | IMPLEMENTED: `exec.rs` creates the hook channel for a privileged in-scope caller; `exec_env` injects the hook client PATH for it. Regression 27 pins both |
 | G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged |
-| G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | IMPLEMENTED: `read_ppid_of(client)` reads `/proc/<client>/status`; `run()` passes the SO_PEERCRED client pid. Repairs the 064/183/184 exemptions through the frontend |
+| G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | SUPERSEDED by G36: the client pid came from `SO_PEERCRED`, which names the guard on a socketpair, so the 064/183/184 exemptions stayed dead through the frontend |
+| G36 | the guard that launched Git attests a brokered child's parent; a non-root non-fast-forward merge completes in scope and typed `stash`/plumbing verbs stay blocked (7.5, REQ-GGUARD-239) | IMPLEMENTED: `SCM_CREDENTIALS` sender, `bind_launched` direct-child check, `SealedParent::attest` repository binding. Unit evidence green in both feature modes. The G36 block of `e2e-wsgit-surfaces.sh` PASSED on 2026-12-27 in a QEMU guest (git 2.43.0), run on its own: clean and dirty merges, diverged `pull --rebase` with the objects already fetched, typed verbs blocked. It has NOT passed inside `make test-vm-guard`, which stops at earlier gates (RESEARCH-GIT-EXEC-PATH-2026-12 section 20.6) |
 | G35 | a policy directory is claimed at the directory, so a root-owned policy file cannot be unlinked and recreated by the agent (4.4.2, REQ-GGUARD-238, S21) | IMPLEMENTED: `POLICY_DIR_PATHS` compiled from `policy_dir_paths` drives `gitdir::lock_at`, `gitacl::own_worktree_acls` and reconcile; deployed `0fd6e19`. Live agent probe over 33 repositories: 33 directories `root:root 0755`, 0 directory holes, 0 file holes, 33 create probes refused, 27 non-policy entries still editable, fresh clone protected. Executing unlink probe: `rm` of a root-owned `0644` policy file carrying **no immutable flag** returned `Permission denied` and the file survived, so the refusal is the directory permission alone; a control unlink in an agent-writable directory succeeded. `bb44d19` moves the ownership split and ACL walk after every ownership claim, so a fresh clone is also editable in one pass: template, subdirectory, source tree and Makefile verified editable with no second invocation, and 35 existing repositories healed |
 
 Evidence: `make test-vm-guard`, disposable QEMU guest, 12 vCPU / 12g, exit 0,

@@ -6,8 +6,8 @@ use crate::child::{
 #[test]
 fn internal_plumbing_requires_a_sealed_porcelain_parent() {
     // REQ-GGUARD-236: a caller typing plumbing has a shell parent, so the
-    // unconditional block stands. Under the harness the parent is cargo, and an
-    // unreadable client pid denies too.
+    // unconditional block stands. Under the harness the parent is cargo. The
+    // brokered cases (attested and unattested) live in `lineage/tests.rs`.
     for sub in [
         "update-index",
         "update-ref",
@@ -19,18 +19,14 @@ fn internal_plumbing_requires_a_sealed_porcelain_parent() {
         "merge-file",
     ] {
         assert!(
-            !internal_plumbing_approved(sub, &argv(&["git", sub]), None),
+            !internal_plumbing_approved(sub, &argv(&["git", sub]), Issuer::Typed),
             "{sub} must stay blocked for a direct caller"
-        );
-        assert!(
-            !internal_plumbing_approved(sub, &argv(&["git", sub]), Some(i32::MAX)),
-            "{sub} must deny an unreadable client"
         );
     }
     // Porcelain-equivalent verbs are never plumbing-exempt.
     for sub in ["reset", "clean", "gc", "prune", "reflog", "symbolic-ref"] {
         assert!(
-            !internal_plumbing_approved(sub, &argv(&["git", sub]), None),
+            !internal_plumbing_approved(sub, &argv(&["git", sub]), Issuer::Typed),
             "{sub} must never be plumbing-exempt"
         );
     }
@@ -358,24 +354,24 @@ fn internal_stash_approved_requires_snapshot_verb_and_sealed_parent() {
     // harness (the parent is cargo, not sealed Git).
     for verb in ["push", "pop", "save", "drop", "clear", "list", "show"] {
         assert!(
-            !internal_stash_approved("stash", &argv(&["git", "stash", verb]), None),
+            !internal_stash_approved("stash", &argv(&["git", "stash", verb]), Issuer::Typed),
             "git stash {verb} must not be authorized as an internal snapshot"
         );
     }
     assert!(!internal_stash_approved(
         "stash",
         &argv(&["git", "stash"]),
-        None
+        Issuer::Typed
     ));
     assert!(!internal_stash_approved(
         "stash",
         &argv(&["git", "stash", "create"]),
-        None
+        Issuer::Typed
     ));
     assert!(!internal_stash_approved(
         "commit",
         &argv(&["git", "commit", "create"]),
-        None
+        Issuer::Typed
     ));
 }
 

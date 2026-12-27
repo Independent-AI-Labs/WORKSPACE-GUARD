@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-use nix::sys::socket::{socketpair, AddressFamily, SockFlag, SockType};
+use nix::sys::socket::{setsockopt, socketpair, sockopt, AddressFamily, SockFlag, SockType};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{chdir, dup2, write, Pid};
 
@@ -96,6 +96,9 @@ pub struct ExecChannel {
     /// whole transfer while `index-pack` runs), so the parent must not block on
     /// one child while another client waits.
     pending: Vec<(Pid, OwnedFd)>,
+    /// The sealed real Git this guard forked, and the subcommand the engine
+    /// validated for it (REQ-GGUARD-239). Unset authorizes nothing.
+    launched: Option<(i32, String)>,
 }
 
 impl ExecChannel {
@@ -115,6 +118,10 @@ impl ExecChannel {
             fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
                 .map_err(|e| format!("exec channel cloexec: {e}"))?;
         }
+        // REQ-GGUARD-239: have the kernel name the sender of every request.
+        // Set before the client end is inherited, so no request precedes it.
+        setsockopt(&server, sockopt::PassCred, &true)
+            .map_err(|e| format!("exec channel passcred: {e}"))?;
         let client_fd_num = client.as_raw_fd();
         // The client uses this descriptor directly. A socket inode has no
         // filesystem path, so reopening it through /proc/self/fd returns ENXIO
@@ -126,7 +133,26 @@ impl ExecChannel {
             client_fd_num,
             served: 0,
             pending: Vec::new(),
+            launched: None,
         })
+    }
+
+    /// Record the sealed real Git this guard just forked and the subcommand
+    /// the engine validated for it. The caller binds only a Git that runs in a
+    /// domain the requester cannot control (confined `wsgit`, or operator
+    /// root): a Git running as the caller's own uid proves nothing about its
+    /// children.
+    pub fn bind_launched(&mut self, git_pid: i32, op: Option<&str>) {
+        self.launched = op.map(|o| (git_pid, o.to_owned()));
+    }
+
+    /// The validated subcommand of the launched Git, only when `sender` is its
+    /// DIRECT child. `PPid` comes from the world-readable `/proc/<pid>/status`
+    /// of the kernel-named sender; an unreadable or reparented sender gets
+    /// nothing.
+    fn sender_parent_op(&self, sender: i32) -> Option<&str> {
+        let (git_pid, op) = self.launched.as_ref()?;
+        (crate::child::read_ppid_of(Some(sender)) == Some(*git_pid)).then_some(op.as_str())
     }
 
     /// Guard-owned environment entry naming the inherited descriptor.
@@ -176,7 +202,8 @@ impl ExecChannel {
             }
         };
         self.served += 1;
-        match spawn_policy_child(&req, fds, git_dir) {
+        let parent_op = self.sender_parent_op(req.client);
+        match spawn_policy_child(&req, fds, git_dir, parent_op) {
             Some(pid) => {
                 self.pending.push((pid, reply));
                 true
@@ -364,7 +391,12 @@ fn request_git_dir(argv: &[OsString], parent: Option<&Path>) -> Option<PathBuf> 
 /// held and the child may run the full engine before execve. It installs the
 /// received descriptors as 0, 1 and 2, so real Git writes its pack straight to
 /// the transport Git opened. The parent reaps it later (`reap_pending`).
-fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3], git_dir: Option<&Path>) -> Option<Pid> {
+fn spawn_policy_child(
+    req: &Request,
+    fds: [OwnedFd; 3],
+    git_dir: Option<&Path>,
+    parent_op: Option<&str>,
+) -> Option<Pid> {
     match crate::linux_ffi::fork() {
         Err(_) => None,
         Ok(Some(pid)) => {
@@ -399,12 +431,20 @@ fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3], git_dir: Option<&Path>) 
             // scope-checks and locks whatever repo results, so a caller cannot
             // aim the brokered Git at an unchecked repository. Set only in this
             // forked child, which is single-threaded and about to exec.
-            if let Some(gd) = request_git_dir(&req.argv, git_dir) {
+            let request_gd = request_git_dir(&req.argv, git_dir);
+            // REQ-GGUARD-239: the parent's authorization is bound to the
+            // repository its command was validated for. A request aimed at
+            // any other repository carries no parent.
+            let parent = parent_op.and_then(|op| {
+                crate::lineage::SealedParent::attest(op, request_gd.as_deref(), git_dir)
+            });
+            if let Some(gd) = request_gd {
                 std::env::set_var("GIT_DIR", gd);
             }
             let brokered = crate::exec_env::BrokeredExec {
                 env: &req.env,
                 client: req.client,
+                parent,
             };
             let result = crate::run(&req.argv, Some(&brokered));
             if let Err(crate::GuardError::Blocked { .. }) = &result {
@@ -421,3 +461,7 @@ fn spawn_policy_child(req: &Request, fds: [OwnedFd; 3], git_dir: Option<&Path>) 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sender_tests.rs"]
+mod sender_tests;

@@ -25,6 +25,10 @@ chown "$AGENT:$AGENT" "$_OUTSIDE"
 echo "==> guest CPUs: $(nproc)"
 
 cleanup() {
+    # G36 seals its probe repositories; rm cannot remove immutable paths.
+    if [[ -d "$_PROBE_ROOT/g36" ]]; then
+        chattr -R -i "$_PROBE_ROOT/g36"
+    fi
     rm -rf "$_PROBE_ROOT" "$_OUTSIDE" "$_CANARY"
 }
 trap cleanup EXIT
@@ -325,5 +329,150 @@ do
     fi
 done
 echo "PASS: G16 all ten S11 config keys blocked"
+
+echo "==> G36: an agent non-fast-forward merge completes in scope (REQ-GGUARD-183/236/239)"
+# History is built outside the workspace, where commits are outside the CI
+# contract (REQ-GGUARD-213), then cloned and fetched into an in-scope
+# repository. `merge` is not a contract-checked subcommand, so the merge runs
+# in scope with real Git confined as wsgit. Branch switching is sudo-gated, so
+# the two diverging lines come from two source repositories.
+#
+# The parent directory gets the ACL guard_migrate_worktree_acls gives a
+# repository root, so confined Git can create the clones. Root then seals their
+# policy paths as an operator install does: without the immutable flag the
+# post-exec reconcile fails every merge with exit 74.
+_g36_root="$_PROBE_ROOT/g36"
+install -d -m 0755 -o "$AGENT" -g "$AGENT" "$_g36_root"
+setfacl -m "u:wsgit:rwX,m::rwX" "$_g36_root"
+setfacl -d -m "u:wsgit:rwX,m::rwX" "$_g36_root"
+_g36_setup="$(mktemp)"
+cat > "$_g36_setup" <<'EOS'
+set -euo pipefail
+out="$1"
+dst="$2"
+git init -q -b work "$out/g36-a"
+cd "$out/g36-a"
+echo base > base.txt
+git add base.txt
+git commit -q -m base
+git clone -q "$out/g36-a" "$out/g36-b"
+echo ours > ours.txt
+git add ours.txt
+git commit -q -m ours
+cd "$out/g36-b"
+echo theirs > theirs.txt
+git add theirs.txt
+git commit -q -m theirs
+
+git clone -q "$out/g36-a" "$dst"
+git clone -q "$out/g36-a" "$dst-rebase"
+EOS
+chmod 0755 "$_g36_setup"
+runuser -u "$AGENT" -- bash "$_g36_setup" "$_OUTSIDE" "$_g36_root/repo"
+rm -f "$_g36_setup"
+for _g36_repo in "$_g36_root/repo" "$_g36_root/repo-rebase"; do
+    chattr +i "$_g36_repo/.git/hooks" "$_g36_repo/.git/config" "$_g36_repo/.git/info"
+done
+
+_g36_script="$(mktemp)"
+cat > "$_g36_script" <<'EOS'
+set -euo pipefail
+out="$1"
+dst="$2"
+cd "$dst"
+git fetch -q "$out/g36-b" work:refs/heads/theirs
+
+# Real Git runs `git stash create` for every true merge (save_state in
+# builtin/merge.c). The guard must authorize that child of the merge it allowed.
+rc=0
+merge_out="$(git merge --no-ff --no-edit theirs 2>&1)" || rc=$?
+printf '%s\n' "$merge_out"
+if [[ $rc -ne 0 || "$merge_out" == *BLOCKED* ]]; then
+    echo "ERROR: G36 clean non-fast-forward merge failed (rc=$rc)" >&2
+    exit 1
+fi
+if [[ "$(git rev-list --merges --count HEAD)" != "1" ]]; then
+    echo "ERROR: G36 no merge commit was created" >&2
+    exit 1
+fi
+echo "PASS: G36 clean non-fast-forward merge created a merge commit"
+
+# A dirty tracked file makes `stash create` fork index plumbing, so this also
+# proves the nested chain merge -> stash create -> update-index.
+cd "$out/g36-b"
+echo more > theirs2.txt
+git add theirs2.txt
+git commit -q -m theirs2
+cd "$dst"
+git fetch -q "$out/g36-b" work:refs/heads/theirs2
+echo dirty >> base.txt
+rc=0
+merge_out="$(git merge --no-ff --no-edit theirs2 2>&1)" || rc=$?
+printf '%s\n' "$merge_out"
+if [[ $rc -ne 0 || "$merge_out" == *BLOCKED* ]]; then
+    echo "ERROR: G36 non-fast-forward merge with a dirty tree failed (rc=$rc)" >&2
+    exit 1
+fi
+if [[ "$(git rev-list --merges --count HEAD)" != "2" ]]; then
+    echo "ERROR: G36 the dirty-tree merge created no merge commit" >&2
+    exit 1
+fi
+if [[ "$(tail -n 1 base.txt)" != "dirty" ]]; then
+    echo "ERROR: G36 the local change did not survive the merge" >&2
+    exit 1
+fi
+echo "PASS: G36 dirty-tree merge completed and kept the local change"
+
+# The same verbs typed by the caller stay denied: the authorization follows
+# the parent the guard launched, never the verb.
+for typed in "stash create" "stash apply" "update-index --refresh" "update-ref refs/heads/x HEAD"; do
+    rc=0
+    # shellcheck disable=SC2086
+    typed_out="$(git $typed 2>&1)" || rc=$?
+    if [[ $rc -eq 0 || "$typed_out" != *BLOCKED* ]]; then
+        echo "ERROR: G36 typed 'git $typed' was not blocked (rc=$rc): $typed_out" >&2
+        exit 1
+    fi
+done
+echo "PASS: G36 typed stash and plumbing verbs stay blocked"
+
+# REQ-GGUARD-064 through the broker: a diverged `pull --rebase` in scope. The
+# clone holds base+ours; the other source holds base+theirs+theirs2. Git forks
+# `rebase --onto`, which only the attested pull parent authorizes.
+#
+# The objects are fetched first by a top-level `git fetch`. A `git pull` that
+# must transfer objects from a local-path remote fails in the remote-side
+# pack-objects ("bad object"), a separate defect that also exists in release
+# cd3fdc2. This step covers the rebase authorization, NOT that transfer.
+cd "$dst-rebase"
+git fetch -q "$out/g36-b" work:refs/heads/prefetched
+rc=0
+pull_out="$(git pull --rebase "$out/g36-b" work 2>&1)" || rc=$?
+printf '%s\n' "$pull_out"
+if [[ $rc -ne 0 || "$pull_out" == *BLOCKED* ]]; then
+    echo "ERROR: G36 diverged pull --rebase failed in scope (rc=$rc)" >&2
+    exit 1
+fi
+if [[ "$(git rev-list --count HEAD)" != "4" || "$(git rev-list --merges --count HEAD)" != "0" ]]; then
+    echo "ERROR: G36 pull --rebase did not replay the local commit linearly" >&2
+    exit 1
+fi
+echo "PASS: G36 diverged pull --rebase replayed the local commit"
+rc=0
+typed_out="$(git rebase --onto HEAD~1 HEAD~2 2>&1)" || rc=$?
+if [[ $rc -eq 0 || "$typed_out" != *BLOCKED* ]]; then
+    echo "ERROR: G36 typed 'git rebase --onto' was not blocked (rc=$rc): $typed_out" >&2
+    exit 1
+fi
+echo "PASS: G36 typed rebase --onto stays blocked"
+EOS
+chmod 0755 "$_g36_script"
+_g36_rc=0
+runuser -u "$AGENT" -- bash "$_g36_script" "$_OUTSIDE" "$_g36_root/repo" || _g36_rc=$?
+rm -f "$_g36_script"
+if [[ "$_g36_rc" -ne 0 ]]; then
+    echo "ERROR: G36 agent merge probe failed (rc=$_g36_rc)" >&2
+    exit 1
+fi
 
 echo "==> attack-surface gates complete"

@@ -1694,15 +1694,52 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   the process that actually issued the command. A typed invocation runs the
   engine in the guard process, so the subject is `self`. A brokered exec runs the
   engine in a policy child the guard parent forked, whose own parent is the
-  guard; the subject shall then be the requesting client, whose pid came from
-  `SO_PEERCRED` on the inherited socketpair and is therefore unforgeable and
-  provably a descendant. The client was exec'd by the sealed real Git through
-  the exec-path frontend, so its parent is that Git. Without this, the
-  REQ-GGUARD-064 pull-rebase, REQ-GGUARD-183 internal-stash and REQ-GGUARD-184
-  submodule-pin exemptions can never fire through the broker. An unreadable
-  client pid shall deny, and shall never fall back to `self`. An executing unit
-  test shall assert that an explicit pid reads that process's status and that an
-  unreadable pid returns nothing.
+  guard; the subject shall then be the requesting client. The client was exec'd
+  by the sealed real Git through the exec-path frontend, so its parent is that
+  Git. Without this, the REQ-GGUARD-064 pull-rebase, REQ-GGUARD-183
+  internal-stash and REQ-GGUARD-184 submodule-pin exemptions can never fire
+  through the broker. An unreadable client pid shall deny, and shall never fall
+  back to `self`. An executing unit test shall assert that an explicit pid reads
+  that process's status and that an unreadable pid returns nothing. The original
+  text identified the client by `SO_PEERCRED`; that was wrong and is corrected
+  by REQ-GGUARD-239.
+- **REQ-GGUARD-239**: A brokered child's sealed-Git parent shall be attested by
+  the guard that launched that Git, from evidence the requester cannot forge.
+  `SO_PEERCRED` shall not identify a requester: on a `socketpair` it names the
+  process that created the pair, which is the guard, for every message, so the
+  REQ-GGUARD-237 probe resolved the guard's own parentage and the
+  REQ-GGUARD-064/183/184/236 exemptions never fired. A non-root
+  `git merge --no-ff` therefore died on its internal `git stash create`.
+  - The server end shall set `SO_PASSCRED` before the client end is inherited,
+    and the sender pid shall come from the per-message `SCM_CREDENTIALS`
+    record. A request without exactly one such record shall be refused.
+  - The guard shall record the pid of the sealed real Git it forked and the
+    subcommand the engine validated for it. A parent shall be attested only
+    when the sender's `PPid` (world-readable `/proc/<pid>/status`) equals that
+    pid. The guard shall not read the sealed Git's `/proc/<pid>/exe` or
+    `cmdline`, and shall gain no capability for this.
+  - The record shall be made only when that Git runs in a domain the requester
+    cannot control: the confined Git identity, or operator root. Out of scope,
+    Git runs as the calling uid and its hooks are its direct children, so
+    nothing shall be attested there.
+  - The attestation shall be bound to the repository the parent command was
+    validated for. A request whose resolved git dir is a different repository
+    shall carry no parent. A repository nested inside the parent's shall count
+    only for operator root and only for the REQ-GGUARD-184 submodule pin.
+  - A brokered request without an attested parent shall authorize nothing and
+    shall never fall back to the typed `/proc` probe. Typed invocations keep
+    that probe unchanged.
+  - No policy list changes: `stash` stays sudo-gated, the plumbing verbs stay
+    blocked, and a caller-typed verb is still denied.
+  - Executing unit tests shall use a real second process to prove that
+    `SO_PEERCRED` names the creator, that the per-message record names the
+    sender, and that only a direct child of the recorded Git is attested. An
+    executing guest test shall run a non-root non-fast-forward merge in scope,
+    with a clean and a dirty tree, and shall show the typed verbs still blocked.
+    It shall also run a diverged `pull --rebase` in scope.
+  - Known limit: a `git pull` that must transfer objects from a local-path
+    remote fails in the remote-side `pack-objects` before any rebase starts.
+    Release `cd3fdc2` fails the same way. This requirement does not cover it.
 - **REQ-GGUARD-238**: A policy directory shall be protected at the directory as
   well as at its files. POSIX unlink permission derives from the parent
   directory, so an agent-writable `config/` lets the agent remove a root-owned

@@ -17,6 +17,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::lineage::Issuer;
+
 /// Default ceiling for one child process. Generous for cold-cache
 /// `hash-object` over a large deployment tree; far below any human
 /// noticing threshold.
@@ -213,13 +215,14 @@ pub(crate) fn rebase_has_onto(argv_os: &[OsString]) -> bool {
 /// explicit `--rebase`, or repo config `pull.rebase=true`), so the subcommand
 /// alone is the gate; the `--onto` signature the caller separately requires
 /// confines it to Git's own pull-generated rebase.
-pub(crate) fn parent_is_pull_rebase(client: Option<i32>) -> bool {
-    parent_is_sealed_git_running(&["pull"], client)
+pub(crate) fn parent_is_pull_rebase(issuer: Issuer) -> bool {
+    issuer.parent_runs(&["pull"], false)
 }
 
 /// REQ-GGUARD-184: parent of a submodule pin child. Immediate parent only.
-pub(crate) fn parent_is_submodule_update(client: Option<i32>) -> bool {
-    parent_is_sealed_git_running(&["submodule", "submodule--helper"], client)
+/// The pin runs inside the submodule, so a nested repository is accepted.
+pub(crate) fn parent_is_submodule_update(issuer: Issuer) -> bool {
+    issuer.parent_runs(&["submodule", "submodule--helper"], true)
 }
 
 fn is_full_hex_oid(s: &str) -> bool {
@@ -317,12 +320,12 @@ pub(crate) fn submodule_pin_fetch_approved(argv_os: &[OsString], parent_ok: bool
 
 /// Production gate. Shape is checked first so ordinary fetches and checkouts
 /// do not probe `/proc`.
-pub(crate) fn submodule_pin_checkout_allowed(argv_os: &[OsString], client: Option<i32>) -> bool {
-    submodule_pin_checkout_shape(argv_os) && parent_is_submodule_update(client)
+pub(crate) fn submodule_pin_checkout_allowed(argv_os: &[OsString], issuer: Issuer) -> bool {
+    submodule_pin_checkout_shape(argv_os) && parent_is_submodule_update(issuer)
 }
 
-pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString], client: Option<i32>) -> bool {
-    submodule_pin_fetch_shape(argv_os) && parent_is_submodule_update(client)
+pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString], issuer: Issuer) -> bool {
+    submodule_pin_fetch_shape(argv_os) && parent_is_submodule_update(issuer)
 }
 
 /// REQ-GGUARD-183: true only for the `stash create`/`stash apply` child that an
@@ -346,14 +349,14 @@ pub(crate) fn submodule_pin_fetch_allowed(argv_os: &[OsString], client: Option<i
 pub(crate) fn internal_stash_approved(
     subcommand: &str,
     argv_os: &[OsString],
-    client: Option<i32>,
+    issuer: Issuer,
 ) -> bool {
     subcommand == "stash"
         && matches!(
             stash_verb(argv_os).as_deref(),
             Some("create") | Some("apply")
         )
-        && parent_is_sealed_git_running(&["merge", "rebase", "am", "pull"], client)
+        && issuer.parent_runs(&["merge", "rebase", "am", "pull"], false)
 }
 
 /// REQ-GGUARD-236: the plumbing an approved porcelain forks internally.
@@ -377,10 +380,10 @@ pub(crate) fn internal_stash_approved(
 pub(crate) fn internal_plumbing_approved(
     subcommand: &str,
     _argv_os: &[OsString],
-    client: Option<i32>,
+    issuer: Issuer,
 ) -> bool {
     INTERNAL_PLUMBING.contains(&subcommand)
-        && parent_is_sealed_git_running(&["stash", "merge", "rebase", "am", "pull"], client)
+        && issuer.parent_runs(&["stash", "merge", "rebase", "am", "pull"], false)
 }
 
 /// Index and object plumbing an approved porcelain forks. Deliberately excludes
@@ -415,16 +418,16 @@ pub(crate) fn stash_verb(argv_os: &[OsString]) -> Option<String> {
     None
 }
 
-/// True only when this process's parent is the sealed real Git running one of
-/// `ops`. `sealed/git` is `root:root` and execute-only for the Git identity,
-/// so only the guard (which drops to that identity for the exec) can launch
-/// it; the argv it is
-/// launched with is the caller's already-validated command. Together those are
-/// unforgeable by an agent: environment variables and argv are
-/// caller-controlled, but the parent's executable is not. The check is a
-/// read-only `/proc` probe; any missing or malformed file simply denies.
-pub(crate) fn parent_is_sealed_git_running(ops: &[&str], client: Option<i32>) -> bool {
-    let Some(ppid) = read_ppid_of(client) else {
+/// Typed invocations only (the engine runs in the guard process itself): true
+/// when this process's parent is the sealed real Git running one of `ops`.
+/// `sealed/git` is `root:root` and execute-only for the Git identity, so only
+/// the guard can launch it, and its argv is the caller's already-validated
+/// command. Environment variables and argv are caller-controlled, but the
+/// parent's executable is not. The check is a read-only `/proc` probe; any
+/// missing or malformed file denies. A brokered exec never comes here: its
+/// parent is attested by the guard that forked it (REQ-GGUARD-239, `lineage`).
+pub(crate) fn typed_parent_is_sealed_git_running(ops: &[&str]) -> bool {
+    let Some(ppid) = read_ppid_of(None) else {
         return false;
     };
     let Ok(exe) = fs::read_link(format!("/proc/{ppid}/exe")) else {
@@ -453,15 +456,15 @@ pub(crate) fn parent_argv_subcommand_in(args: &[&[u8]], ops: &[&str]) -> bool {
 }
 
 /// Read the `PPid` of the process whose parentage proves a structural
-/// authorization (REQ-GGUARD-237).
+/// authorization (REQ-GGUARD-237, corrected by REQ-GGUARD-239).
 ///
 /// A typed invocation runs the engine in the guard process itself, so the
 /// subject is `self`. A brokered exec runs the engine in a policy child the
 /// guard parent forked, whose own parent is the guard and not the Git that
-/// asked. The subject is then the requesting client, whose pid came from
-/// `SO_PEERCRED` on the inherited socketpair: unforgeable, and provably a
-/// descendant of this invocation. The client was exec'd by the sealed real Git
-/// through the exec-path frontend, so its parent is that Git.
+/// asked. The subject is then the request's sender, named per message by the
+/// kernel (`SCM_CREDENTIALS`); the broker compares its `PPid` with the pid of
+/// the sealed real Git it forked. `/proc/<pid>/status` is world-readable, so
+/// no ptrace-class access is involved. An unreadable pid yields nothing.
 pub(crate) fn read_ppid_of(client: Option<i32>) -> Option<i32> {
     let path = match client {
         Some(pid) => format!("/proc/{pid}/status"),
