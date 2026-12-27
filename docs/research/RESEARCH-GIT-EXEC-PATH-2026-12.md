@@ -1294,8 +1294,39 @@ None of these comes from the 20.3 change.
 | 1 | The default ACL on `.vms` makes the guest's private SSH key 0644, so ssh ignores it | Open (WORKSPACE-VM). Avoided with `WS_VM_DIR` on a directory without that ACL |
 | 2 | The guest script runs `install-shell-guard` from the checkout; its provenance gate accepts only the published release | Open, operator decision (WORKSPACE-VM `a04a58d`) |
 | 3 | `e2e-host-exec.sh` never built the release hook and exec clients the installer needs | Fixed: `make build-guard-clients` |
-| 4 | `git pull` that must transfer objects from a local-path remote fails: remote-side `pack-objects` reports `bad object` | Open. Reproduced on a host running release `cd3fdc2`. Cause not established |
+| 4 | `git pull` that must transfer objects from a local-path remote fails: remote-side `pack-objects` reports `bad object` | Fixed: section 20.7 |
 | 5 | G9: in-scope `git init` gets `Permission denied` when the parent directory has no `wsgit` ACL | Open |
 
-Break 4 stops `e2e-host-exec.sh` at `pull --ff-only`. A top-level `git fetch` from
-the same kind of remote works, so G36 fetches first and then pulls.
+With break 4 fixed, `e2e-host-exec.sh` passes `pull --ff-only` and the policy
+matrix, then stops at break 5.
+
+### 20.7 Break 4: the leaked `GIT_DIR`
+
+The broker names a request's repository to the policy child by setting `GIT_DIR`
+in that child's own environment. The child then runs the engine, launches real
+Git and serves that Git's requests from the same process, with the value still
+set. `rev-parse` honors an ambient `GIT_DIR` over `-C <dir>` and over the cwd.
+
+Under `git pull` the chain is pull, fetch, upload-pack, pack-objects. The fetch
+guard held the clone's `GIT_DIR`, so it resolved upload-pack's source operand to
+the clone. pack-objects then looked for the source's commit in the clone:
+`bad object`. A top-level `git fetch` has no broker above it and no leaked value,
+which is why it worked.
+
+Fix: `execbroker::prepare` removes `GIT_DIR` from a brokered guard's own
+environment once the value is resolved and copied into real Git's environment.
+A typed invocation keeps the value its caller set.
+
+Evidence, 2026-12-27:
+
+- `a_brokered_guard_does_not_leak_its_git_dir_into_its_own_requests` failed
+  before the fix and passes after it.
+- QEMU guest, git 2.43.0: `e2e-host-exec.sh` `pull --ff-only` passed out of
+  scope. The G36 block, run on its own, passed a diverged `pull --rebase` in
+  scope with no earlier fetch, so the pull transferred the objects.
+
+Known limit, from reading the code: a nested request without a location operand
+resolves from its cwd. If a caller sets `GIT_DIR` to one repository and runs
+`git pull` inside another, the nested helpers of its fetch resolve to the cwd
+repository. `--git-dir` already behaved this way. The engine still checks
+whatever repository results.

@@ -283,6 +283,12 @@ pub fn prepare(
 ) -> Result<ExecChannel, crate::GuardError> {
     if let Some(b) = brokered {
         envp.extend(env_entries(b.env, git_dir));
+        // The broker that forked this guard named its repository through
+        // GIT_DIR. That value is now resolved and copied into `envp`. Left in
+        // place it would beat `-C <dir>` and the cwd when this guard resolves
+        // its OWN requests: under `pull`, the fetch guard aimed the source-side
+        // upload-pack at the clone, and pack-objects died with "bad object".
+        std::env::remove_var("GIT_DIR");
     }
     let ch = ExecChannel::new().map_err(crate::GuardError::GuardUnavailable)?;
     envp.extend(ch.env_entries());

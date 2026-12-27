@@ -440,12 +440,14 @@ echo "PASS: G36 typed stash and plumbing verbs stay blocked"
 # clone holds base+ours; the other source holds base+theirs+theirs2. Git forks
 # `rebase --onto`, which only the attested pull parent authorizes.
 #
-# The objects are fetched first by a top-level `git fetch`. A `git pull` that
-# must transfer objects from a local-path remote fails in the remote-side
-# pack-objects ("bad object"), a separate defect that also exists in release
-# cd3fdc2. This step covers the rebase authorization, NOT that transfer.
+# Nothing is fetched beforehand, so the pull itself must transfer the objects.
+# That covers the chain pull -> fetch -> upload-pack -> pack-objects, where the
+# fetch guard once leaked its own GIT_DIR into the source-side helpers.
 cd "$dst-rebase"
-git fetch -q "$out/g36-b" work:refs/heads/prefetched
+if git cat-file -e "$(git -C "$out/g36-b" rev-parse work)"; then
+    echo "ERROR: G36 the objects are already present; the pull would prove nothing" >&2
+    exit 1
+fi
 rc=0
 pull_out="$(git pull --rebase "$out/g36-b" work 2>&1)" || rc=$?
 printf '%s\n' "$pull_out"

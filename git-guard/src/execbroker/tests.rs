@@ -433,6 +433,44 @@ fn clone_destination_helpers_keep_the_parent_git_dir() {
 }
 
 #[test]
+fn a_brokered_guard_does_not_leak_its_git_dir_into_its_own_requests() {
+    // pull -> fetch -> upload-pack: the broker names the clone to the fetch
+    // guard through GIT_DIR. That guard then brokers upload-pack itself. An
+    // ambient GIT_DIR beats `-C <source>` in rev-parse, so a leftover value
+    // aims the source-side helpers at the clone: "bad object".
+    let _guard = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let own = std::path::Path::new("/srv/clone/.git");
+    let pairs: Vec<(String, String)> = Vec::new();
+    let brokered = crate::exec_env::BrokeredExec {
+        env: &pairs,
+        client: 0,
+        parent: None,
+    };
+
+    std::env::set_var("GIT_DIR", own);
+    let mut envp = Vec::new();
+    let made = super::prepare(&mut envp, Some(&brokered), Some(own));
+    let after_brokered = std::env::var_os("GIT_DIR");
+
+    // A typed invocation keeps the value its caller chose.
+    std::env::set_var("GIT_DIR", own);
+    let typed = super::prepare(&mut Vec::new(), None, Some(own));
+    let after_typed = std::env::var_os("GIT_DIR");
+    std::env::remove_var("GIT_DIR");
+
+    assert!(made.is_ok() && typed.is_ok());
+    assert_eq!(after_brokered, None, "nested requests must resolve afresh");
+    assert_eq!(after_typed.as_deref(), Some(own.as_os_str()));
+    assert!(
+        envp.iter()
+            .any(|e| e.as_bytes() == b"GIT_DIR=/srv/clone/.git"),
+        "the launched Git still gets its validated git dir"
+    );
+}
+
+#[test]
 fn pack_objects_resolves_from_the_request_cwd() {
     // upload-pack chdirs to the source before forking pack-objects, so the
     // request cwd is the source. pack-objects carries no location operand.

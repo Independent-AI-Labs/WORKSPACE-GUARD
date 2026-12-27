@@ -1737,9 +1737,14 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
     executing guest test shall run a non-root non-fast-forward merge in scope,
     with a clean and a dirty tree, and shall show the typed verbs still blocked.
     It shall also run a diverged `pull --rebase` in scope.
-  - Known limit: a `git pull` that must transfer objects from a local-path
-    remote fails in the remote-side `pack-objects` before any rebase starts.
-    Release `cd3fdc2` fails the same way. This requirement does not cover it.
+- **REQ-GGUARD-240**: A brokered guard shall resolve each request it serves from
+  that request's own location operand or cwd. The `GIT_DIR` its broker set to
+  name its repository shall be removed from its own environment once the value
+  is resolved and copied into real Git's environment, because an ambient
+  `GIT_DIR` overrides both `-C` and the cwd. A typed invocation shall keep the
+  value its caller set. A unit test shall assert both. An executing guest test
+  shall run `pull --ff-only`, and an in-scope diverged `pull --rebase`, from
+  local-path remotes whose objects the pull itself must transfer.
 - **REQ-GGUARD-238**: A policy directory shall be protected at the directory as
   well as at its files. POSIX unlink permission derives from the parent
   directory, so an agent-writable `config/` lets the agent remove a root-owned
