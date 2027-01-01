@@ -16,113 +16,113 @@ patterns:
   # contains the bare word 'poweroff') ---
   - id: power-verb
     regex: '\b(systemctl|loginctl)\s+[^;|&]*\b(poweroff|reboot|halt|kexec|soft-reboot|suspend|hibernate|hybrid-sleep|kill)\b'
-    hint: "power actions are an operator operation"
+    hint: 'this changes the power state or signals a whole unit. Instead: stop and ask the operator; to end one process you started, use kill <pid>. Operator: run the same command with sudo from your own shell'
   # --- destructive commands (REQ-SHG-300) ---
   - id: process-by-name
     regex: '\b(pkill|killall|skill|snice)\b'
-    hint: "use kill <pid> on the specific process"
+    hint: 'matching by name can end processes that belong to other agents. Instead: find the process with pgrep -af <name>, check it is yours, then use kill <pid>.'
   - id: power-command
     regex: '\b(shutdown|reboot|poweroff|halt|kexec|telinit)\b'
-    hint: "power actions are an operator operation"
+    hint: 'this stops or restarts the whole host. Instead: stop and ask the operator. Operator: run it from your own shell'
   - id: fs-destroy
     regex: '\b(wipefs|fdisk|sfdisk|cfdisk|parted|mkfs(\.[a-z0-9]+)?)\b'
-    hint: "filesystem/partition destruction is blocked"
+    hint: 'this can destroy a disk or partition. Instead: inspect disks with lsblk -f; if a change is needed, ask the operator.'
   # --- shell escape (REQ-SHG-307) ---
   - id: busybox-shell
     regex: '\bbusybox\s+(sh|ash)\b'
-    hint: "only bash/sh are permitted on this host"
+    hint: 'only bash and sh are scanned on this host. Instead: save the commands to a file and run bash <file>.'
   # --- kill mass-target forms (REQ-SHG-301) ---
   - id: kill-mass
     regex: '\bkill\b[^;|&]*(\s-1(\s|$)|%|\s-[0-9]{2,}(\s|$))'
-    hint: "use kill <pid> on the specific process"
+    hint: 'this signals many processes at once. Instead: find the process with pgrep -af <name>, then use kill <pid> for each one you started.'
   # --- flag-gated (REQ-SHG-300) ---
   - id: chattr-strip
     regex: '\bchattr\b[^;|&]*\s-[a-zA-Z]*i\b'
-    hint: "immutability strip is blocked"
+    hint: 'the immutable flag protects policy files. Instead: leave the file as it is; for a YAML policy change, prepare a make yaml-* command for the operator. Operator: run the prepared command with sudo'
   - id: rm-rootfs
     regex: '\brm\b[^;|&]*--no-preserve-root'
-    hint: "root-fs deletion is blocked"
+    hint: 'this can delete the root filesystem. Instead: delete only the files you created, by full path.'
   - id: dd-device
     regex: '\bdd\b[^;|&]*\bof=/dev/(sd|nvme|mmcblk|vd|mapper/|disk/)'
-    hint: "writing block devices is blocked"
+    hint: 'this overwrites a block device. Instead: write to a regular file, for example dd of=/tmp/disk.img.'
   - id: mount-protected
     regex: '\b(u?mount)\b[^;|&]*/usr/lib/workspace-guard'
-    hint: "guard mountpoints are protected"
+    hint: 'the guard''s own files are mounted here. Instead: leave the mount alone and report the problem to the operator.'
   - id: swap-teardown
     regex: '\bswapoff\b[^;|&]*\s-a\b'
-    hint: "swap teardown is blocked"
+    hint: 'turning off all swap can exhaust memory for every process. Instead: check usage with free -h and ask the operator.'
   # --- output suppression (REQ-SHG-308/309/310) ---
   - id: suppress-pipe
     regex: '\|&?\s*(tail|head)\b'
-    hint: "run without truncation; write long output to a file and read it with offset/limit"
+    hint: 'cutting output off can hide errors. Instead: run the command without the pipe; for long output, redirect to a file such as /tmp/out.log and read that file in parts.'
   - id: suppress-null
     regex: '(&?>|[0-9]+>>?)\s*"?/dev/null"?'
-    hint: "capture output and print it on failure instead of discarding it"
+    hint: 'discarding output hides errors. Instead: remove the redirection, or redirect to a file such as /tmp/out.log and read it if the command fails.'
   - id: suppress-swallow
     regex: '(\|\||\|&?)\s*(true\b|:)'
-    hint: "handle the exit code explicitly instead of masking it"
+    hint: 'this hides a failed exit code. Instead: let the command fail, or test it with if <command>; then ... else ... fi and report the error.'
   - id: podman-command
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(sudo|doas|env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?(real-)?podman\b
-    hint: run the approved Podman harness script - container shells are not an agent command channel
+    hint: 'container commands are not run directly by agents. Instead: use the make target that wraps the container; run make help to list targets.'
     scope: command
   - id: inline-shell
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(env|exec|sudo|doas)\b[[:space:]]+)(/[^[:space:]|&\x60]+/)?(bash|sh)\b[[:space:]]+-c\b
-    hint: use an approved extension-qualified isolated script
+    hint: 'an inline shell string hides commands from review. Instead: run the commands directly, or save them to a .sh file and run bash <file>.'
     scope: both
   - id: uv-inline-interp
     regex: \buv[[:space:]]+run[[:space:]]+python[0-9.]*[[:space:]]+(-c|-([[:space:]]|$)|--eval|--execute|--expr|--code)\b
-    hint: use an approved extension-qualified isolated script
+    hint: 'inline code is not reviewable. Instead: save the code to a .py file and run uv run python <file>.'
     scope: both
   - id: inline-code-channel
     regex: (<<[-]?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*|\b(eval)\b|\b(source|\.)[[:space:]]*(<\(|\(|/dev/fd/)|\b(python[0-9.]*|perl[0-9.]*|ruby|node|nodejs|lua|php|awk)\b[[:space:]]*<|\b(python[0-9.]*|perl[0-9.]*|ruby|node|nodejs|lua|php|awk)\b[[:space:]]+(-c|-e|-[[:space:]]|--eval|--execute|--expr|--code)\b)
-    hint: use an approved extension-qualified isolated script
+    hint: 'this script feeds inline code to an interpreter. Instead: save that code to its own file with the right extension and have the script run the file.'
     scope: untrusted-script
   - id: system-admin-command
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?((useradd|adduser|usermod|userdel|deluser|groupadd|addgroup|groupmod|groupdel|delgroup|passwd|chpasswd|gpasswd|chsh|chfn|visudo|modprobe|insmod|rmmod|depmod|cryptsetup|dmsetup|mdadm|losetup|swapon|swapoff|umount|auditctl|apparmor_parser|semanage|setenforce|crontab|systemd-tmpfiles|at|batch|udevadm|setfacl|setfattr|iptables|ip6tables|nft|ufw|firewall-cmd|ifconfig|route|nmcli|busctl|dbus-send|hostnamectl|timedatectl|localectl)\b|mount\b|ip[[:space:]]+[^|&[:space:]]+[[:space:]]+(add|del|delete|set|up|down|flush|replace|change|append|prepend)\b|sysctl[[:space:]]+(-w\b|[^|&[:space:]]+=))
-    hint: direct system administration is an operator operation - use sudo or a trusted maintenance script
+    hint: 'this changes accounts, devices, mounts, network or kernel settings. Instead: write down the exact command and ask the operator to run it. Operator: run it with sudo'
     scope: command
   - id: system-manager-command
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?((systemctl[[:space:]]+(-[^|&[:space:]]*[[:space:]]+)*(start|stop|restart|reload|reload-or-restart|try-restart|try-reload-or-restart|isolate|kill|clean|freeze|thaw|daemon-reload|daemon-reexec|mask|unmask|link|revert|enable|disable|preset|preset-all|edit|reset-failed|switch-root|set-property|set-environment|unset-environment|import-environment))|(loginctl[[:space:]]+(-[^|&[:space:]]*[[:space:]]+)*(terminate-session|kill-session|terminate-user|kill-user|(un)?lock-sessions?|flush-devices|attach|terminate-seat|set-user-linger|enable-linger|disable-linger))|(systemd-run)|(service[[:space:]]+(-[^|&[:space:]]*[[:space:]]+)*[^|&[:space:]]+[[:space:]]+(-[^|&[:space:]]*[[:space:]]+)*(start|stop|restart|reload|force-reload|try-restart|reload-or-restart)))\b
-    hint: service and unit state changes are an operator operation - use sudo or a trusted maintenance script
+    hint: 'this changes the state of a service or unit. Instead: read its state with systemctl status <unit>, then ask the operator for the change. Operator: run it with sudo'
     scope: command
   - id: port-kill
     regex: (^|([\n\x3b|&\x60]|&&|\|\||\x24\()[[:space:]]*|\b(env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b([[:space:]]+(-[^|&[:space:]]*|[A-Za-z_][A-Za-z0-9_]*=\S*))*[[:space:]]+)(/[^[:space:]|&\x60]+/)?((fuser\b[^\x3b|&]*\s-[^\x3b|&\s]*k)|((lsof|ss|netstat)\b([^\x3b|&]*[|])+[^\x3b|&]*\bkill\b))
-    hint: use kill <pid> on the specific process - port and file-use kills are an operator operation
+    hint: 'the process on a port or file may belong to another agent. Instead: list it with ss -ltnp, check it is yours, then use kill <pid>.'
     scope: command
   - id: alt-shell
     regex: (?m)(^|#!|[\x3b&|(`]|\b(env|exec|command|sudo|nohup|xargs|nice|timeout)\s+(-\S+\s+)*)\s*(\S*/)?(zsh|dash|fish|nu|ksh93?|mksh|csh|tcsh|ash|yash|rc|elvish|xonsh|pwsh|powershell)(\s|[\x3b&|)`]|\z)
-    hint: only bash/sh are permitted on this host
+    hint: 'only bash and sh are scanned on this host. Instead: rewrite the commands for bash and run bash <file>.'
   - id: alt-interp
     regex: (^|([\n;|&`]|&&|\|\||\$\()\s*|\b(sudo|doas|env|exec|nice|nohup|setsid|stdbuf|timeout|xargs)\b(\s+(-[^;|&\s]*|[A-Za-z_]+=\S*))*\s+)(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|irb|node|nodejs|deno|bun|php[0-9.]*|lua[0-9.]*|luajit|tclsh|wish|expect|Rscript|raku|julia|awk|gawk|mawk|nawk)([^[:word:]-]|$)
-    hint: interpreters are an unscanned command channel, run them from a script or the operator shell
+    hint: 'interpreter code on the command line is not scanned. Instead: use the file tools to read or edit files; for real code, save it to a file and run it from a .sh script with bash <file>.'
     scope: command
   - id: report-port-kill
     regex: \bfuser\b[^\x3b|&]*\s-k\b
-    hint: port-based kill - verify the listener belongs to the target unit before killing
+    hint: 'the listener may belong to another unit. Instead: check the owner with ss -ltnp, then use kill <pid>.'
     scope: both
     mode: report
   - id: report-orphan-remove
     regex: \bdown\b[^\x3b|&]*--remove-orphans|--remove-orphans
-    hint: orphan removal must be project-scoped - confirm the compose project before running
+    hint: 'orphan removal can delete containers from another project. Instead: confirm the compose project name first, and omit the orphan option if unsure.'
     scope: both
     mode: report
   - id: report-network-remove
     regex: \bnetwork\s+(rm|remove)\b[^\x3b|&]*\s-f\b
-    hint: removing a shared network affects every project attached to it
+    hint: 'removing a shared network disconnects every project on it. Instead: inspect the network for attached containers first.'
     scope: both
     mode: report
   - id: report-mass-container-rm
     regex: \bps\b[^\x3b|&]*\s-a[^\x3b|&]*\|[^\x3b|&]*\bxargs\b[^\x3b|&]*\b(rm|pod\s+rm)\b
-    hint: host-wide container removal - filter by compose project label
+    hint: 'this removes containers across the whole host. Instead: filter by your compose project label.'
     scope: both
     mode: report
   - id: report-cross-unit-control
     regex: \bsystemctl\s+--user\s+(stop|restart|kill)\b
-    hint: stopping or restarting a unit you do not own can kill a running service
+    hint: 'stopping or restarting a unit you do not own can end a running service. Instead: check it with systemctl --user status <unit> and confirm it is yours.'
     scope: both
     mode: report
   - id: report-compose-run
     regex: \bcompose\b[^\x3b|&]*\brun\b
-    hint: compose run reconciles dependencies unless --no-deps is passed
+    hint: 'compose run also starts or recreates dependencies. Instead: add --no-deps if you only need the one service.'
     scope: both
     mode: report

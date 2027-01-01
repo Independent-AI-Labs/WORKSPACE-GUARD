@@ -18,6 +18,10 @@ fn labelled_hints_become_separate_report_lines() {
         "  -> Reason: why.\n  -> Instead: do x.\n  -> Operator only: sudo y"
     );
     assert_eq!(report::guidance("plain"), "  -> Hint: plain");
+    for (id, _, hint, scope, _) in shell_config::SHELL_PATTERNS {
+        let ok = *scope == "file" || report::guidance(hint).contains("\n  -> Instead: ");
+        assert!(ok, "rule {id} has no Instead label: {hint}");
+    }
 }
 
 #[test]

@@ -64,10 +64,23 @@ EOS
 chmod 0755 "$_setup"
 runuser -u "$AGENT" -- bash "$_setup" "$_OUTSIDE" "$_REPO"
 rm -f "$_setup"
+# Sealed hooks, as install-hooks leaves them. A linked worktree has no hooks
+# folder of its own, so a commit there must run these.
+for _hook in pre-commit commit-msg; do
+    cat > "$_REPO/.git/hooks/$_hook" <<EOS
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s %s\n' "$_hook" "\$PWD" >> "$_WT-hooks.log"
+if [[ -e reject-commit ]]; then exit 1; fi
+EOS
+    chown root:root "$_REPO/.git/hooks/$_hook"
+    chmod 0755 "$_REPO/.git/hooks/$_hook"
+    chattr +i "$_REPO/.git/hooks/$_hook"
+done
 chattr +i "$_REPO/.git/hooks" "$_REPO/.git/config" "$_REPO/.git/info"
 
-# The guest has no CI hooks for this fixture. Exempt the worktree that commits,
-# through the operator registry, so the commit itself is what is tested.
+# These are not generated CI hooks. Exempt the worktree that commits, through
+# the operator registry, so the commit itself is what is tested.
 _entry="$(mktemp)"
 printf 'version: 1\nexemptions:\n  - path: %s\n    reason: disposable guest worktree commit probe\n    added_by: e2e\n' \
     "$_WT-branch" > "$_entry"
@@ -124,7 +137,15 @@ if rm -f config/policy.yaml; then fail "config/policy.yaml can be removed"; fi
 [[ "$(stat -c '%U:%G' config config/policy.yaml)" == $'root:root\nroot:root' ]] || fail "policy is not root-owned"
 echo "PASS: G37 policy files are locked in the worktree"
 git add -A
+topic_before="$(git rev-parse topic)"
+touch reject-commit
+if git commit -q -m "must not land"; then fail "a failing hook did not stop the commit"; fi
+[[ "$(git rev-parse topic)" == "$topic_before" ]] || fail "a rejected commit landed"
+rm reject-commit "$wt-hooks.log"
 git commit -q -m "topic work"
+[[ "$(cat "$wt-hooks.log")" == "pre-commit $wt-branch"$'\n'"commit-msg $wt-branch" ]] \
+    || fail "the repository hooks did not run in the worktree: $(cat "$wt-hooks.log")"
+echo "PASS: G37 the repository hooks run in the worktree and can stop a commit"
 [[ "$(git log -1 --format=%s topic)" == "topic work" ]] || fail "the commit did not land on topic"
 [[ -z "$(git status --porcelain)" ]] || fail "the worktree is dirty after the commit"
 echo "PASS: G37 the agent can commit in the worktree"

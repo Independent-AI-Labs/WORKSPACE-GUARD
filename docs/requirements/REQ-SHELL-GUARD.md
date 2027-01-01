@@ -744,7 +744,10 @@ handled by `make deploy-guard`.
   `git-guard/src/config_consistency_tests.rs` shall verify
   `config/shell_guard_policy.yaml` parses, every pattern compiles as
   a valid bytes-regex, every entry carries a non-empty hint, and
-  every matrix case references a known rule id.
+  every matrix case references a known rule id. Unit tests in
+  `src/shell_guard/tests.rs` shall verify that every command and script
+  rule hint carries the `Instead:` label, so each block report names a next
+  step. `scope: file` rules appear only in scanner findings and are exempt.
 
 - **REQ-SHG-805**: An authoritative end-to-end suite shall run inside a
   bare real-Linux guest as real root and cover: the full runtime block matrix

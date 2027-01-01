@@ -112,6 +112,18 @@ pub(crate) fn is_linked_git_dir(git_dir: &Path) -> bool {
         && git_dir.join("commondir").is_file()
 }
 
+/// The hooks directory Git uses for `git_dir`. A linked worktree has none of
+/// its own: Git runs the hooks of `<common>`. The location decides, never the
+/// `commondir` record, so a changed record cannot select other hooks.
+pub(crate) fn hooks_dir(git_dir: &Path) -> PathBuf {
+    let common = if is_linked_git_dir(git_dir) {
+        git_dir.parent().and_then(Path::parent)
+    } else {
+        None
+    };
+    common.unwrap_or(git_dir).join("hooks")
+}
+
 /// The gitfile path recorded in a linked git dir. The record is root-owned
 /// policy, so an agent cannot redirect it.
 fn linked_gitfile(git_dir: &Path) -> Option<PathBuf> {

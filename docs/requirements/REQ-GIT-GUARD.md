@@ -1796,7 +1796,10 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   record, never from the parent directory `.git/worktrees`. An unreadable record
   shall fail closed. Git creates `commondir` and `gitdir` after the installer
   has sealed the repository, so for a linked git dir these two files shall be
-  root-owned but need not be immutable.
+  root-owned but need not be immutable. A linked worktree has no hooks folder of
+  its own, so the hook broker shall verify and run the hooks in
+  `<common git dir>/hooks`. It shall find that folder from the location of the
+  linked git dir, never from the `commondir` record.
 - **REQ-GGUARD-243**: A failed install shall leave the host as protected as it
   was before. Accounts, permissions, the worktree ACL scan and the audit sinks
   shall run before any live guard file changes. Every release file shall then be

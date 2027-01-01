@@ -299,12 +299,12 @@ fn resolved_hook_path(req: &Request) -> PathBuf {
 }
 
 /// The hook must be exactly the verified root-owned immutable policy file in
-/// this repository's git dir. Nothing else is ever executed.
+/// this repository's hooks directory. Nothing else is ever executed.
 fn verify_hook(req: &Request, git_dir: &Path) -> Result<PathBuf, String> {
     if !ALLOWED_HOOKS.contains(&req.name.as_str()) {
         return Err(format!("hook not dispatchable: {}", req.name));
     }
-    let expected = git_dir.join("hooks").join(&req.name);
+    let expected = crate::worktree_add::hooks_dir(git_dir).join(&req.name);
     if resolved_hook_path(req) != expected {
         return Err("hook path is not the verified policy file".into());
     }

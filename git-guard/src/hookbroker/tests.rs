@@ -74,6 +74,29 @@ fn a_worktree_relative_hook_path_resolves_to_the_verified_file() {
 }
 
 #[test]
+fn a_linked_worktree_uses_the_hooks_of_its_main_repository() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let common = tmp.path().join("repo/.git");
+    let linked = common.join("worktrees/wt");
+    for dir in [common.join("hooks"), linked.join("hooks")] {
+        std::fs::create_dir_all(&dir).expect("hooks dir");
+        std::fs::write(dir.join("pre-commit"), "#!/bin/bash\n").expect("hook");
+    }
+    // A changed record must not select another repository's hooks.
+    std::fs::write(linked.join("commondir"), "/elsewhere/.git\n").expect("commondir");
+    let refusal = |path: std::path::PathBuf| {
+        verify_hook(&req("pre-commit", path.to_str().expect("utf8")), &linked)
+            .expect_err("an unsealed hook never verifies")
+    };
+    let wrong_path = "hook path is not the verified policy file";
+    // The shared hook passes the path check and fails only on its seal.
+    assert_ne!(refusal(common.join("hooks/pre-commit")), wrong_path);
+    assert_eq!(refusal(linked.join("hooks/pre-commit")), wrong_path);
+    let foreign = std::path::PathBuf::from("/elsewhere/.git/hooks/pre-commit");
+    assert_eq!(refusal(foreign), wrong_path);
+}
+
+#[test]
 fn arg_count_is_bounded() {
     assert!(super::count("ARGC 3", "ARGC ", MAX_ARGS).expect("count") == 3);
     assert!(super::count("ARGC 999", "ARGC ", MAX_ARGS).is_err());
