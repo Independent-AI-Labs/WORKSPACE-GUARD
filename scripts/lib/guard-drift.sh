@@ -81,7 +81,7 @@ guard_login_uids() {
 guard_git_file_cap_actual() {
     [[ -x /usr/sbin/getcap ]] || return 1
     local line caps
-    line="$(_guard_capture_line /usr/sbin/getcap /usr/bin/git)"
+    line="$(_guard_capture_line /usr/sbin/getcap "${1:-/usr/bin/git}")"
     [[ -n "$line" ]] || return 1
     # getcap(8) formats vary:
     #   /usr/bin/git cap_foo,cap_bar=ep
@@ -128,7 +128,7 @@ guard_git_has_required_file_caps() {
     if [[ ! -x /usr/sbin/getcap ]]; then
         return 1
     fi
-    actual="$(guard_git_file_cap_actual)"
+    actual="$(guard_git_file_cap_actual "${1:-/usr/bin/git}")"
     expected="$(guard_workload_file_cap_string)"
     [[ -n "$actual" ]] || return 1
     norm_actual="$(guard_file_cap_normalize "$actual")" || return 1

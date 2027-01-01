@@ -225,6 +225,53 @@ _resolve_identity() {
     grep -qF 'host is not ready for the guard install (see above); nothing was changed' "$DEPLOY"
 }
 
+# Run the orchestrator's cleanup against fixture release directories.
+# $1 = published, $2 = verified, $3 = remove_tree body.
+_cleanup_release() {
+    mkdir -p "$TEST_TMPDIR/current" "$TEST_TMPDIR/old"
+    printf 'new\n' > "$TEST_TMPDIR/current/rev"
+    printf 'old\n' > "$TEST_TMPDIR/old/rev"
+    run bash -c '
+        set -euo pipefail
+        CURRENT="$1/current"; OLD="$1/old"; CAND_PARENT="$1/candidate"
+        source <(sed -n "/^cleanup_failed=0/,/^}/p;/^cleanup() {/,/^}/p" "$2")
+        immutable() { return 0; }
+        eval "remove_tree() { $5; }"
+        published=$3; verified=$4
+        trap cleanup EXIT
+        exit 7
+    ' _ "$TEST_TMPDIR" "$DEPLOY" "$1" "$2" "$3"
+    [ "$status" -eq 7 ]
+}
+
+@test "deploy-guard: a failed install puts the old release back" {
+    _cleanup_release 1 0 'rm -rf -- "$1"'
+    [ "$(cat "$TEST_TMPDIR/current/rev")" = old ]
+    [ ! -e "$TEST_TMPDIR/old" ]
+}
+
+@test "deploy-guard: a failure after both installers verified keeps the new release" {
+    _cleanup_release 1 1 'rm -rf -- "$1"'
+    [ "$(cat "$TEST_TMPDIR/current/rev")" = new ]
+    [ ! -e "$TEST_TMPDIR/old" ]
+}
+
+@test "deploy-guard: the old release survives when the failed one cannot be removed" {
+    _cleanup_release 1 0 'return 1'
+    assert_output --partial "cleanup failed: remove the failed release"
+    [ "$(cat "$TEST_TMPDIR/old/rev")" = old ]
+}
+
+@test "deploy-guard: the shell installer runs inside the git swap" {
+    grep -qF 'git_inst+=(GUARD_NEXT_INSTALLER="$CURRENT/scripts/install-shell-guard")' "$DEPLOY"
+    local install verified drop
+    install="$(_line '"${git_inst[@]}" /bin/bash')"
+    verified="$(_line 'verified=1')"
+    drop="$(grep -n -F 'remove_tree "$OLD"' "$DEPLOY" | sed -n '$p' | cut -d: -f1)"
+    [ "$install" -lt "$verified" ]
+    [ "$verified" -lt "$drop" ]
+}
+
 # Run the orchestrator's ssh-socket resolver against a fixture /proc tree.
 # $1 = SUDO_USER, $2 = SSH_AUTH_SOCK, $3 = HOME, $4 = ancestor socket (empty = none).
 _resolve_ssh_sock() {

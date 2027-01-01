@@ -77,6 +77,29 @@ runs it before it builds or installs anything.
    an existing registry is preserved byte-for-byte and only re-verified
 8. Verify `runuser -u <agent> -- git --version`
 
+### Order and failure (REQ-GGUARD-243)
+
+The list above says what an install does. This is the order that keeps the host
+protected:
+
+| Phase | Work | A failure leaves |
+|-------|------|------------------|
+| Prepare | accounts, state dirs, sealed Git, ACL scan, audit sinks | the live guard untouched |
+| Stage | `.<name>.guard-new` beside each live file, final caps and ACL | the live guard untouched; staged files removed |
+| Test | staged files bind-mounted over the live paths in a private mount namespace; blocks and agent access checked | the live guard untouched |
+| Swap | old file kept as the hard link `.<name>.guard-old`, one rename per file | the old files put back |
+| Live check | same checks on the live files, then the shell guard installer (`GUARD_NEXT_INSTALLER`) | both old guards put back |
+| Finish | `.guard-old` copies deleted | the new guard live |
+
+Diversions are added with `--no-rename` after the package copy exists, so
+`/usr/bin/git` and the exec path never go missing. An install never restores
+stock Git; `uninstall` does. Code: `scripts/lib/guard-swap.sh`,
+`guard-stage.sh`, `guard-install-modes.sh`. Gate:
+`scripts/podman/e2e-install-faults.sh`.
+
+Limit: each rename is atomic, the set of them is not. SIGKILL or a power loss
+mid-swap can leave old and new files mixed; rerun `sudo make deploy-guard`.
+
 ## Drift / check
 
 `make check-guard-host-exec` reads `deployment-class` only. Verifies file caps

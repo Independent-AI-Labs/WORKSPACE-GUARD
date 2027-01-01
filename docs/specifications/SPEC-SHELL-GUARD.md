@@ -726,29 +726,32 @@ sanctioned caller; `make install-shell-guard` hard-fails. All paths target the R
    immutable flag
    itself proves ownership and mode; the chown/chmod step is
    skipped (it would fail EPERM).
-4. Sanity probes via `runuser` as a non-root probe user
-   (`SHG_PROBE_USER`/`workspace`/`agent`/`nobody`): benign `-c`
-   exits 0, `--version` exits 0, a concat-built destructive `pkill`
-   probe exits 1. Root probes use the same guard and expected policy outcomes
-   (REQ-SHG-606).
-5. `dpkg-divert` the resolved bash path to `<bash>.distrib`
-   (and `/bin/sh` when it resolves to bash).
-6. Install the guard at the resolved bash path (root:root 0755,
-   `setcap cap_dac_override=ep`).
+   Lock it with `chattr +i`. Seal and lock dash the same way, and secure the
+   audit sinks. A failure up to here changes no live file.
+4. Record the `dpkg-divert` for bash, dash and a covered `/bin/sh` with
+   `--no-rename`. The package copy in `sealed/pkg/` is made first, so the live
+   path never goes missing.
+5. Stage the guard beside each live path as `.<name>.guard-new` (root:root
+   0755, `setcap cap_dac_override=ep`; the inline scanner gets no capability).
+6. Probe the staged files at their live paths inside a private mount namespace
+   (REQ-SHG-606), then swap them in, one rename per file. Each old file is kept
+   as a hard link, `.<name>.guard-old`.
 7. Install a root-owned executable checker at
    `/usr/lib/workspace-guard/apt-shell-check`, then register the apt
    post-invoke hook (`/etc/apt/apt.conf.d/99workspace-guard-shell`) to
    invoke that checker. The checker warns when the diverted shell changes;
    the hook never auto-reinstalls. Keeping shell logic out of the apt
    configuration avoids nested quoting failures during apt parsing.
-8. Lock the sealed original: `chattr +i /usr/lib/workspace-guard/sealed/bash`.
-9. Post-install verification (REQ-SHG-605): modes/owners/caps,
-   divert registered, hook present, guard hash matches the release
-   build, root `-c` exits 3, non-root benign `-c` exits 0.
+8. Post-install verification (REQ-SHG-605): modes/owners/caps, sealed
+   originals immutable, guard hash matches the release build, and the same
+   probes as in step 6 against the live files. Then delete the `.guard-old`
+   copies.
 
-Any failure rolls back: the sealed shell is copied back over the guard path
-(mode 0755), the divert is removed, and a clear error is printed. A
-host is never left without a working `/bin/bash`.
+Any failure or signal from step 4 on puts the old files back from their hard
+links and removes the diversions this run added (REQ-SHG-604). Stock bash comes
+back only through the uninstaller. `deploy-guard` runs this script from inside
+the git guard swap, so its failure also restores the git guard
+(REQ-GGUARD-243). `scripts/lib/guard-swap.sh` holds the shared swap code.
 
 Install is idempotent and reconciling (REQ-SHG-603): stale guard
 hash, wrong caps, missing divert/hook, missing `+i`, or relaxed

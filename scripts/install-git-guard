@@ -186,7 +186,7 @@ _cleanup_git_guard_sidecars() {
         rm -rf /var/log/workspace-guard
     fi
     # The audit sink is evidence, not an install artifact. A failed install or a
-    # rollback must never delete the record of what was attempted.
+    # failed deploy must never delete the record of what was attempted.
     rm -rf /var/log/ami-git-guard
 }
 
@@ -220,64 +220,6 @@ uninstall_guard() {
     git --version
 }
 
-rollback_guard() {
-    log_warn "Installation failed: rolling back..."
-    if _has_func guard_restore_exec_helper_links; then
-        guard_restore_exec_helper_links || log_error "exec helper restore failed during rollback"
-    fi
-    # Restore the exec path first, while the sealed tree still holds the restore
-    # source. This used to run last, after the artifact cleanup below had already
-    # deleted /usr/lib/workspace-guard, so the sealed original was gone and the
-    # capless client was left in the exec path.
-    _restore_git_core || log_error "exec path restore failed during rollback"
-    if _has_chattr; then
-        if [[ -f /usr/bin/git ]]; then
-            status=0; chattr -i /usr/bin/git || status=$?
-            if [ $status -ne 0 ]; then
-                echo "chattr -i /usr/bin/git: no-op or failed (status=$status)" >&2
-            fi
-        fi
-        if [[ -f /usr/lib/workspace-guard/sealed/git ]]; then
-            status=0; chattr -i /usr/lib/workspace-guard/sealed/git || status=$?
-            if [ $status -ne 0 ]; then
-                echo "chattr -i /usr/lib/workspace-guard/sealed/git: no-op or failed (status=$status)" >&2
-            fi
-        fi
-    fi
-    rm -f /usr/bin/git
-    if divert_is_active; then
-        status=0; dpkg-divert --rename --remove /usr/bin/git || status=$?
-        if [ $status -ne 0 ]; then
-            echo "dpkg-divert --remove /usr/bin/git: no-op or failed (status=$status)" >&2
-        fi
-    fi
-    if [[ -f /usr/lib/workspace-guard/sealed/git ]]; then
-        if _has_chattr; then
-            status=0; chattr -i /usr/lib/workspace-guard/sealed/git || status=$?
-            if [ $status -ne 0 ]; then
-                echo "chattr -i /usr/lib/workspace-guard/sealed/git: no-op or failed (status=$status)" >&2
-            fi
-        fi
-        mv /usr/lib/workspace-guard/sealed/git /usr/bin/git
-        chown root:root /usr/bin/git
-        chmod 0755 /usr/bin/git
-        _guard_attempt setcap -r /usr/bin/git
-        log_info "Restored /usr/bin/git from git.original"
-    elif [[ -f /usr/lib/workspace-guard/sealed/pkg/git ]]; then
-        mv /usr/lib/workspace-guard/sealed/pkg/git /usr/bin/git
-        chown root:root /usr/bin/git
-        chmod 0755 /usr/bin/git
-        _guard_attempt setcap -r /usr/bin/git
-        log_info "Restored /usr/bin/git from git.distrib"
-    fi
-    rm -f /etc/apt/apt.conf.d/99workspace-guard
-    if _has_func guard_remove_git_install_artifacts; then
-        guard_remove_git_install_artifacts
-    else
-        rm -rf /usr/lib/workspace-guard
-    fi
-}
-
 _run_guard_install_with_drift_check() {
     local guard_bin="${1:-}"
     if [[ -z "$guard_bin" ]]; then
@@ -305,7 +247,7 @@ _run_guard_install_with_drift_check() {
 
 # Source the build and install helpers from scripts/lib/. These depend
 # on globals defined above (WORKSPACE_ROOT, _CI_ROOT, _guard_dir, CYAN,
-# BOLD, RED, NC, log_*, divert_is_active, rollback_guard) and inherit
+# BOLD, RED, NC, log_*, divert_is_active) and inherit
 # `set -euo pipefail`.
 # Use `source ... || exit 1` per AGENTS.md Rule 14 (no bare source).
 # shellcheck source=lib/guard-build.sh
@@ -332,6 +274,8 @@ source "$_SCRIPT_DIR/lib/guard-install.sh" || exit 1
 source "$_SCRIPT_DIR/lib/guard-wsgit.sh" || exit 1
 # shellcheck source=lib/guard-exec-helpers.sh
 source "$_SCRIPT_DIR/lib/guard-exec-helpers.sh" || exit 1
+# shellcheck source=lib/guard-stage.sh
+source "$_SCRIPT_DIR/lib/guard-stage.sh" || exit 1
 
 install_guard() {
     build_guard_binary || return 1
@@ -392,6 +336,11 @@ case "$MODE" in
         ;;
     install-only|install|reinstall)
         _guard_removed_target_error install-guard deploy-guard
+        ;;
+    # Internal: guard_test_staged runs this inside its private namespace.
+    verify-staged)
+        shift
+        guard_verify_staged_inside "$@"
         ;;
     *) log_error "Unknown mode: $MODE"; exit 1 ;;
 esac

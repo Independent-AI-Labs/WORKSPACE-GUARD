@@ -85,6 +85,8 @@ resolve_identity_src() {
 # so remove_tree's die cannot skip the rest). Any failed step is reported and
 # forces a non-zero exit, so a clean run never hides a broken recovery.
 cleanup_failed=0
+published=0
+verified=0
 cleanup_step() {
     local what=$1
     shift
@@ -97,13 +99,20 @@ cleanup_step() {
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
+    # The installers put the old guard back when they fail, so the published
+    # release must go back with it.
+    if [[ $published -eq 1 && $verified -eq 0 && -d $OLD ]]; then
+        cleanup_step "remove the failed release" remove_tree "$CURRENT"
+    fi
     if [[ -d $OLD && ! -e $CURRENT ]]; then
         cleanup_step "restore $CURRENT" mv -T -- "$OLD" "$CURRENT"
     fi
     if [[ -d $CURRENT && ! -L $CURRENT ]] && ! immutable "$CURRENT"; then
         cleanup_step "reseal $CURRENT" /usr/bin/chattr +i -- "$CURRENT"
     fi
-    if [[ -d $OLD && -d $CURRENT ]]; then
+    # An unverified release that could not be removed leaves the old one in place
+    # for the operator.
+    if [[ -d $OLD && -d $CURRENT && $published -eq $verified ]]; then
         cleanup_step "remove $OLD" remove_tree "$OLD"
     fi
     cleanup_step "remove $CAND_PARENT" remove_tree "$CAND_PARENT"
@@ -336,8 +345,8 @@ if [[ -e $CURRENT ]]; then
     mv -T -- "$CURRENT" "$OLD"
 fi
 mv -T -- "$CANDIDATE" "$CURRENT"
+published=1
 /usr/bin/chattr +i -- "$CURRENT"
-remove_tree "$OLD"
 
 ws_root=$(cd "$SOURCE_ROOT/../.." && pwd)
 inst=(env CI_DIR="$CI_ROOT" WORKSPACE_GUARD_ROOT="$CURRENT" WORKSPACE_ROOT="$ws_root")
@@ -346,8 +355,29 @@ inst=(env CI_DIR="$CI_ROOT" WORKSPACE_GUARD_ROOT="$CURRENT" WORKSPACE_ROOT="$ws_
 # shellcheck source=lib/guard-install-audit.sh
 source "$CURRENT/scripts/lib/guard-install-audit.sh" || exit 1
 guard_install_audit_sinks
-"${inst[@]}" /bin/bash "$CURRENT/scripts/install-shell-guard"
-"${inst[@]}" GUARD_FORCE_RECONCILE=1 /bin/bash "$CURRENT/scripts/install-git-guard" install-host-exec
+# The git installer runs the shell installer before it drops the old files, so a
+# failure in either one restores both guards.
+git_inst=("${inst[@]}" GUARD_FORCE_RECONCILE=1)
+if grep -q 'GUARD_NEXT_INSTALLER' "$CURRENT/scripts/lib/guard-install-modes.sh"; then
+    git_inst+=(GUARD_NEXT_INSTALLER="$CURRENT/scripts/install-shell-guard")
+else
+    printf 'deploy-guard: NOTICE: %s predates the joint swap; its installers run one after the other\n' "$rev"
+    "${inst[@]}" /bin/bash "$CURRENT/scripts/install-shell-guard"
+fi
+"${git_inst[@]}" /bin/bash "$CURRENT/scripts/install-git-guard" install-host-exec
+verified=1
+
+# Recorded as soon as the release is live, so a failure in a later step cannot
+# leave the record naming the previous release.
+shell_sha=$(sha256sum "$CURRENT/target/release/workspace-shell-guard" | awk '{print $1}')
+record_tmp=$(mktemp /usr/lib/workspace-guard/.deployed-release.XXXXXX)
+printf 'rev=%s\ntree=%s\nshell_guard_sha256=%s\ndeployed_at=%s\n' \
+    "$rev" "$tree" "$shell_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$record_tmp"
+chown root:root "$record_tmp"
+chmod 0644 "$record_tmp"
+mv -f -- "$record_tmp" "$RECORD"
+remove_tree "$OLD"
+
 "${inst[@]}" /bin/bash "$CURRENT/scripts/install-exempt-registry"
 install -o root -g root -m 0755 "$CURRENT/target/release/workspace-yaml-edit" /usr/bin/workspace-yaml-edit
 lock_present=0
@@ -366,13 +396,6 @@ else
     printf 'deploy-guard: binary lock not installed on this host (INSTALL_LOCK=true adds it)\n'
 fi
 
-shell_sha=$(sha256sum "$CURRENT/target/release/workspace-shell-guard" | awk '{print $1}')
-record_tmp=$(mktemp /usr/lib/workspace-guard/.deployed-release.XXXXXX)
-printf 'rev=%s\ntree=%s\nshell_guard_sha256=%s\ndeployed_at=%s\n' \
-    "$rev" "$tree" "$shell_sha" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$record_tmp"
-chown root:root "$record_tmp"
-chmod 0644 "$record_tmp"
-mv -f -- "$record_tmp" "$RECORD"
 printf '%s deploy-guard deploy user=%s rev=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "${SUDO_USER:-root}" "$rev" >> "$AUDIT_LOG" || die "audit sink append failed: $AUDIT_LOG"
 

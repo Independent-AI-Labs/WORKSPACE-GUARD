@@ -163,6 +163,72 @@ assert_diverted() {
     assert_diverted "$FAKE/bin/sh"
 }
 
+@test "shell-guard-install: an upgrade replaces a covered /bin/sh" {
+    ln -s bash "$FAKE/bin/sh"
+    run bash "$INSTALL"
+    assert_success
+    printf 'v2' >> "$GUARD_FIX"
+    run bash "$INSTALL"
+    assert_success
+    [ "$(hash_of "$FAKE/bin/sh")" = "$(hash_of "$GUARD_FIX")" ]
+}
+
+# No staged or saved copy may outlive a run: each one is a guard or a shell.
+assert_no_leftovers() {
+    run find "$FAKE" -name '.*.guard-new' -o -name '.*.guard-old'
+    assert_output ""
+}
+
+@test "regression: a failed stage keeps the previous shell guard live" {
+    run bash "$INSTALL"
+    assert_success
+    local before
+    before="$(hash_of "$FAKE/bin/bash")"
+    printf 'v2' >> "$GUARD_FIX"
+    run env SHG_SETCAP=/bin/false bash "$INSTALL"
+    assert_failure
+    assert_output --partial "the previous shell files are in place"
+    refute_output --partial "STILL UNGUARDED"
+    [ "$(hash_of "$FAKE/bin/bash")" = "$before" ]
+    assert_no_leftovers
+}
+
+@test "regression: a failed live check puts the previous shell guard back" {
+    run bash "$INSTALL"
+    assert_success
+    local before new
+    before="$(hash_of "$FAKE/bin/bash")"
+    printf 'v2' >> "$GUARD_FIX"
+    new="$(hash_of "$GUARD_FIX")"
+    # Reports no capability once the new guard is live, so the post-check fails
+    # after the swap.
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf '[ "$(sha256sum "%s" | cut -d" " -f1)" != "%s" ] || exit 0\n' "$FAKE/bin/bash" "$new"
+        printf '%s\n' 'exec getcap "$@"'
+    } > "$TEST_TMPDIR/getcap-wrapper"
+    chmod +x "$TEST_TMPDIR/getcap-wrapper"
+    run env SHG_GETCAP="$TEST_TMPDIR/getcap-wrapper" bash "$INSTALL"
+    assert_failure
+    assert_output --partial "guard capability missing"
+    [ "$(hash_of "$FAKE/bin/bash")" = "$before" ]
+    [ "$(hash_of "$FAKE/usr/lib/workspace-guard/inline-scan")" = "$before" ]
+    run getcap "$FAKE/bin/bash"
+    assert_output --partial "cap_dac_override=ep"
+    assert_no_leftovers
+}
+
+@test "regression: a failed first install leaves the original shell and says so" {
+    local before
+    before="$(hash_of "$FAKE/bin/bash")"
+    run env SHG_SETCAP=/bin/false bash "$INSTALL"
+    assert_failure
+    assert_output --partial "THE SHELL IS STILL UNGUARDED"
+    [ "$(hash_of "$FAKE/bin/bash")" = "$before" ]
+    [ ! -s "$GUARD_DIVERT_DB" ]
+    assert_no_leftovers
+}
+
 @test "shell-guard-check: reports NOT INSTALLED on an empty fixture" {
     run bash "$CHECK"
     [ "$status" -eq 2 ]

@@ -60,13 +60,10 @@ guard_exec_helper_links_ok() {
     return 0
 }
 
-guard_install_exec_helper_links() {
-    local name link distrib client
+# Stage each helper link for the swap. The live links stay as they are.
+guard_stage_exec_helper_links() {
+    local name link distrib client staged
     client="$(_guard_exec_helper_client)"
-    if [[ ! -f "$client" || -L "$client" ]]; then
-        log_error "capless exec client missing; cannot repoint helpers: $client"
-        return 1
-    fi
     for name in "${GUARD_EXEC_HELPER_NAMES[@]}"; do
         link="$(_guard_exec_helper_bin_dir)/$name"
         distrib="$(_guard_exec_helper_pkg_dir)/$name"
@@ -74,22 +71,17 @@ guard_install_exec_helper_links() {
             log_info "Exec helper absent, nothing to divert: $link"
             continue
         fi
-        if ! _guard_exec_helper_divert_active "$link" "$distrib"; then
-            dpkg-divert --add --rename --divert "$distrib" "$link" || {
-                log_error "cannot divert $link"
-                return 1
-            }
-        fi
-        rm -f "$link"
-        ln -s "$client" "$link" || {
-            log_error "cannot repoint $link at $client"
+        guard_divert_add "$link" "$distrib" || {
+            log_error "cannot divert $link"
             return 1
         }
-        if [[ "$(readlink "$link")" != "$client" ]]; then
-            log_error "$link does not resolve to the capless exec client"
+        staged="$(guard_swap_staged "$link")"
+        rm -f -- "$staged" || return 1
+        ln -s "$client" "$staged" || {
+            log_error "cannot stage $link"
             return 1
-        fi
-        log_info "Exec helper repointed at the capless client: $link"
+        }
+        guard_swap_add "$link" || return 1
     done
 }
 

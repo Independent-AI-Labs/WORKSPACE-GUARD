@@ -77,7 +77,7 @@ guard_fleet_login_accounts() {
 # fleet login users plus the Git identity itself; read and write stay root-only
 # (REQ-GGUARD-211, S9).
 guard_restrict_guard_exec() {
-    local target=/usr/bin/git spec="" name entry
+    local target="${1:-/usr/bin/git}" spec="" name entry
     if [[ ! -f "$target" ]]; then
         log_error "guard binary missing: $target"
         return 1
@@ -116,7 +116,7 @@ guard_install_hook_client() {
     local src dir dst caps
     src="${WORKSPACE_GUARD_ROOT:?}/target/release/workspace-hook-client"
     dir=/usr/lib/workspace-guard/hookbin
-    dst="$dir/bash"
+    dst="${1:-$dir/bash}"
     if [[ ! -f "$src" ]]; then
         log_error "hook client not built: $src"
         return 1
@@ -139,7 +139,7 @@ guard_install_hook_client() {
 guard_install_exec_client() {
     local src dst caps
     src="${WORKSPACE_GUARD_ROOT:?}/target/release/workspace-exec-client"
-    dst="$GUARD_GIT_CORE_PATH"
+    dst="${1:-$GUARD_GIT_CORE_PATH}"
     if [[ ! -f "$src" ]]; then
         log_error "exec client not built: $src"
         return 1
@@ -283,6 +283,42 @@ guard_grant_ancestor_traverse() {
     done
 }
 
+# Run a command on a batch of paths in a live tree. Another process may delete
+# a file between the walk and the command, which fails the whole batch. Then
+# each path runs alone: a path that no longer exists is skipped, and a path
+# that still exists and fails is a real error.
+# Usage: _guard_batch_live <command> [arg...] -- <path>...
+_guard_batch_live() {
+    local -a cmd=()
+    while [[ "$1" != "--" ]]; do
+        cmd+=("$1")
+        shift
+    done
+    shift
+    local out path rc=0
+    out="$("${cmd[@]}" "$@")" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+        fi
+        return 0
+    fi
+    for path in "$@"; do
+        [[ -e "$path" ]] || continue
+        rc=0
+        out="$("${cmd[@]}" "$path")" || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            [[ -e "$path" ]] || continue
+            printf 'worktree ACL: %s failed on %s (rc=%s)\n' "${cmd[0]}" "$path" "$rc" >&2
+            return "$rc"
+        fi
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+        fi
+    done
+    return 0
+}
+
 guard_migrate_worktree_acls() {
     local repo="$1"
     if [[ ! -d "$repo" ]]; then
@@ -311,7 +347,7 @@ guard_migrate_worktree_acls() {
         batch=("${paths[@]:i:400}")
         mutable=()
         rc=0
-        attrs="$(lsattr -d "${batch[@]}")" || rc=$?
+        attrs="$(_guard_batch_live lsattr -d -- "${batch[@]}")" || rc=$?
         if [[ $rc -ne 0 ]]; then
             log_error "worktree ACL: cannot read file attributes in $repo (rc=$rc)"
             return 1
@@ -330,7 +366,7 @@ guard_migrate_worktree_acls() {
         if [[ ${#mutable[@]} -eq 0 ]]; then
             continue
         fi
-        if ! setfacl -m "$spec" "${mutable[@]}"; then
+        if ! _guard_batch_live setfacl -m "$spec" -- "${mutable[@]}"; then
             log_error "worktree access ACL failed: $repo"
             return 1
         fi

@@ -86,10 +86,12 @@ guard_write_deployment_class() {
     base="$(guard_state_dir)"
     mkdir -p "$base"
     mkdir -p "$(dirname "$GUARD_DEPLOYMENT_CLASS_FILE")"
-    printf '%s\n' "$class" > "$GUARD_DEPLOYMENT_CLASS_FILE"
-    chmod 0644 "$GUARD_DEPLOYMENT_CLASS_FILE"
-    printf '%s\n' "$class" > "$base/deployment-class"
-    chmod 0644 "$base/deployment-class"
+    local record
+    for record in "$GUARD_DEPLOYMENT_CLASS_FILE" "$base/deployment-class"; do
+        printf '%s\n' "$class" > "$record.new" || return 1
+        chmod 0644 "$record.new" || return 1
+        mv -fT -- "$record.new" "$record" || return 1
+    done
     rm -f "$base/delivery.mode"
 }
 
@@ -101,12 +103,15 @@ guard_write_workspace_root() {
     # The guard binary reads the canonical path, not the state-dir override.
     # Writing only the override left is_workspace_path() false everywhere, so
     # the ownership split never applied (REQ-GGUARD-213).
-    printf '%s\n' "$root" > "$GUARD_WORKSPACE_ROOT_FILE"
-    chmod 0644 "$GUARD_WORKSPACE_ROOT_FILE"
-    chown root:root "$GUARD_WORKSPACE_ROOT_FILE"
-    printf '%s\n' "$root" > "$base/workspace-root"
-    chmod 0644 "$base/workspace-root"
-    chown root:root "$base/workspace-root"
+    # Each record is renamed into place: a live guard that reads a truncated
+    # record would treat every repository as outside the workspace.
+    local record
+    for record in "$GUARD_WORKSPACE_ROOT_FILE" "$base/workspace-root"; do
+        printf '%s\n' "$root" > "$record.new" || return 1
+        chmod 0644 "$record.new" || return 1
+        chown root:root "$record.new" || return 1
+        mv -fT -- "$record.new" "$record" || return 1
+    done
 }
 
 guard_remove_git_install_artifacts() {
@@ -138,7 +143,7 @@ guard_strip_file_caps() {
 
 guard_install_git_ssh_wrapper() {
     local src="" candidate dest
-    dest="$(guard_state_dir)/git-ssh-wrapper"
+    dest="${1:-$(guard_state_dir)/git-ssh-wrapper}"
     for candidate in \
         "$_guard_dir/target/x86_64-unknown-linux-musl/release/workspace-git-ssh" \
         "$_guard_dir/target/release/workspace-git-ssh"; do
@@ -267,137 +272,65 @@ guard_verify_user_run_runuser() {
     return $rc
 }
 
-# Git prepends its exec path (/usr/lib/git-core) to PATH when running
-# hooks and child processes, and every git-* helper there is a symlink to
-# `git`. The confined Git identity has an empty capability bounding set, so
-# the kernel refuses execve of the capability-bearing guard from that domain
-# (capabilities(7), capability-dumb safety check). The exec path therefore
-# holds the CAPLESS exec client, which forwards argv and its actual 0/1/2 over
-# an inherited socket to the caller-domain guard parent; the parent runs the
-# full engine, including multi-call normalisation, and execs real Git. Every
-# reachable git frontend is still guarded, and no helper can bypass the
-# subcommand rules by being named directly (REQ-GGUARD-220, SPEC-GIT-WSGIT 7.2).
-install_guard_git_core_frontend() {
-    local core="$GUARD_GIT_CORE_PATH" distrib="$GUARD_GIT_CORE_PKG"
-    local setcap_path="/usr/sbin/setcap"
-    if [[ ! -e "$core" && ! -e "$distrib" ]]; then
-        log_warn "Git exec path $core not present; skipping exec-path guard"
-        return 0
-    fi
-    if [[ -n "$(command -v chattr)" && -e "$core" ]]; then
-        _guard_attempt chattr -i "$core"
-    fi
-    if ! guard_git_core_divert_is_active; then
-        dpkg-divert --local --divert "$distrib" --rename --add "$core"
-    fi
-    chown root:root "$distrib"
-    chmod 0700 "$distrib"
-    guard_strip_file_caps "$distrib" || return 1
-    guard_install_exec_client || return 1
-    log_info "Guarded git exec path: $core is the capless exec client"
-    # dpkg's /usr/bin/git-* helper symlinks resolve to the guarded binary, and
-    # Git's local transport reaches them through the default search path with no
-    # PATH in the child environment. Repoint them at the capless client too.
-    guard_install_exec_helper_links || return 1
-}
-
+# Prepare the host for the guard: accounts, state, agents, repository access.
+# None of this replaces a guard binary, so a failure here leaves the live guard
+# running. The exec path, the helper links and the guard itself are staged
+# afterwards (lib/guard-stage.sh). Git runs subcommands through its exec path,
+# which must hold the capless client: the confined identity has an empty
+# bounding set, so the kernel refuses it the capability-bearing guard
+# (REQ-GGUARD-220, SPEC-GIT-WSGIT 7.2).
 install_guard_host_exec() {
-    _setcap_path=/usr/sbin/setcap
-    _getcap_path=/usr/sbin/getcap
-    if [[ ! -x "$_setcap_path" || ! -x "$_getcap_path" ]]; then
+    if [[ ! -x /usr/sbin/setcap || ! -x /usr/sbin/getcap ]]; then
         log_error "host-exec requires setcap and getcap (libcap2-bin)"
         return 1
     fi
-
-    guard_scrub_pam_artifacts
-    guard_clear_prior_delivery_mode
+    if [[ -z "$(command -v chattr)" || -z "$(command -v unshare)" ]]; then
+        log_error "host-exec requires chattr (e2fsprogs) and unshare (util-linux)"
+        return 1
+    fi
     guard_assert_host_provision_complete || return 1
     guard_assert_installed_class_host_exec || return 1
-
-    local cap_str
-    cap_str="$(guard_workload_file_cap_string)"
-
-    if [[ -n "$(command -v chattr)" && -f /usr/bin/git ]]; then
-        _guard_attempt chattr -i /usr/bin/git
-    fi
-    guard_strip_file_caps /usr/bin/git || return 1
-
-    local _setcap_err
-    _setcap_err="$(mktemp)"
-    if ! "$_setcap_path" "$cap_str" /usr/bin/git 2>"$_setcap_err"; then
-        log_error "Failed to set file capabilities on /usr/bin/git: $cap_str"
-        [[ -s "$_setcap_err" ]] && log_error "$(cat "$_setcap_err")"
-        rm -f "$_setcap_err"
-        return 1
-    fi
-    rm -f "$_setcap_err"
-    if ! guard_git_has_required_file_caps; then
-        local _gc_full
-        _gc_full="$(_guard_capture getcap /usr/bin/git)"
-        log_error "File capabilities on /usr/bin/git do not match expected: $cap_str"
-        log_error "getcap output: ${_gc_full:-<empty>}"
-        return 1
-    fi
-
-    local _sealed_git=/usr/lib/workspace-guard/sealed/git
-    if [[ -f "$_sealed_git" ]]; then
-        if [[ -n "$(command -v chattr)" ]]; then
-            _guard_attempt chattr -i "$_sealed_git"
-        fi
-        guard_strip_file_caps "$_sealed_git" || return 1
-        local _sg_caps
-        _sg_caps="$(_guard_capture "$_getcap_path" "$_sealed_git")"
-        if [[ -n "$_sg_caps" ]]; then
-            log_error "$_sealed_git must carry no file capability (got: $_sg_caps)"
-            return 1
-        fi
-    fi
-
-    install_guard_git_core_frontend || return 1
-
-    guard_write_deployment_class "$GUARD_HOST_EXEC_CLASS"
-    guard_write_workspace_root "${WORKSPACE_ROOT:?WORKSPACE_ROOT must name the workspace root}"
     guard_wsgit_require_acl_tools || return 1
+
+    guard_scrub_pam_artifacts || return 1
     guard_provision_wsgit_identity || return 1
     guard_provision_wsgit_runtime || return 1
     guard_provision_wsgit_state || return 1
-    guard_install_git_ssh_wrapper || return 1
+    guard_prepare_sealed_git || return 1
+    guard_write_deployment_class "$GUARD_HOST_EXEC_CLASS" || return 1
+    guard_write_workspace_root "${WORKSPACE_ROOT:?WORKSPACE_ROOT must name the workspace root}" || return 1
     guard_install_agent_git_identity || return 1
-    guard_grant_wsgit_sealed_exec || return 1
-    guard_install_hook_client || return 1
     guard_provision_wsgit_agents || return 1
     guard_migrate_workspace_worktrees || return 1
-    guard_restrict_guard_exec || return 1
-    log_info "Deployment class: host-exec (file capabilities on /usr/bin/git; Git runs as $GUARD_WSGIT_USER)"
+    log_info "Host prepared: Git runs as $GUARD_WSGIT_USER"
+}
 
-    local verify_user
-    verify_user="$(_guard_capture_line guard_verify_login_user)"
-    if [[ -z "$verify_user" ]]; then
-        log_error "No login user for host-exec functional verification"
-        return 1
+# The sealed real Git: no file capability, execute-only for the Git identity,
+# immutable. The flag is cleared only for the change and set again at once.
+guard_prepare_sealed_git() {
+    local rc=0
+    _guard_attempt chattr -i "$GUARD_GIT_SEALED"
+    guard_strip_file_caps "$GUARD_GIT_SEALED" || rc=1
+    guard_grant_wsgit_sealed_exec || rc=1
+    chattr +i "$GUARD_GIT_SEALED" || rc=1
+    if [[ $rc -ne 0 ]]; then
+        log_error "cannot prepare the sealed Git: $GUARD_GIT_SEALED"
     fi
-    if agent_no_new_privs_enabled "$verify_user"; then
-        log_error "Agent $verify_user has NoNewPrivs=1; file-cap delivery unavailable"
-        return 1
-    fi
-    if ! agent_git_works_runuser "$verify_user"; then
-        log_error "runuser git-version check failed for $verify_user (host-exec delivery)"
-        return 1
-    fi
-    log_info "host-exec verified: runuser git-version check for $verify_user"
+    return "$rc"
+}
 
-    local verify_repo="${WORKSPACE_GUARD_VERIFY_REPO:-$WORKSPACE_ROOT}"
-    if [[ -e "$verify_repo/.git" ]]; then
-        local ownership_user
-        ownership_user="$(guard_repo_owner_user "$verify_repo" "$verify_user")"
-        if ! agent_git_ownership_works_runuser "$ownership_user" "$verify_repo"; then
-            log_error "runuser 'git -C $verify_repo rev-parse --show-toplevel' failed for $ownership_user"
-            log_error "the guard's safe.directory injection is not reaching callers in a root-locked repo"
-            return 1
-        fi
-        log_info "host-exec verified: safe.directory injection works in $verify_repo"
-    else
+# The workspace repository is root-locked. Git works there only when the
+# guard's safe.directory injection reaches the caller.
+guard_verify_repo_access() {
+    local verify_user="$1" verify_repo="${WORKSPACE_GUARD_VERIFY_REPO:-$WORKSPACE_ROOT}" owner
+    if [[ ! -e "$verify_repo/.git" ]]; then
         log_warn "no git repo at $verify_repo; skipping safe.directory injection check"
+        return 0
     fi
-    return 0
+    owner="$(guard_repo_owner_user "$verify_repo" "$verify_user")"
+    if ! agent_git_ownership_works_runuser "$owner" "$verify_repo"; then
+        log_error "the guard's safe.directory injection is not reaching callers in a root-locked repo"
+        return 1
+    fi
+    log_info "host-exec verified: safe.directory injection works in $verify_repo"
 }

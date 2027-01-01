@@ -5,21 +5,8 @@
 # not add a shebang or `set` here.
 #
 # Depends on parent globals: log_info / log_warn / log_error, divert_is_active,
-# rollback_guard, guard_install_agent_git_identity, install_guard_host_exec,
+# guard_install_agent_git_identity, install_guard_host_exec,
 # _guard_attempt, and the GUARD_SEALED_* paths from lib/guard-host-exec.sh.
-
-# Root-only: a plain copy. No dpkg-divert, no setcap, no immutable attributes.
-guard_install_root_only() {
-    local guard_bin="$1"
-    guard_install_unseal_immutable /usr/bin/git
-    mkdir -p /usr/lib/workspace-guard
-    guard_install_agent_git_identity || return 1
-    cp "$guard_bin" /usr/bin/git
-    chown root:root /usr/bin/git
-    chmod 0755 /usr/bin/git
-    log_info "Installed guard in root-only mode (no caps, no chattr, no dpkg-divert)"
-    return 0
-}
 
 # The apt post-invoke hook warns when dpkg replaces git behind the guard, and
 # re-secures the diverted package slots after any package operation.
@@ -58,59 +45,82 @@ EOF
     return 0
 }
 
-# Capability mode: full delivery with dpkg-divert, setcap and immutable flags.
-#
-# The guard is staged next to the target and swapped in with a single atomic
-# rename. `dpkg-divert --rename` moves the real git out of /usr/bin/git, so
-# without a staged file there is a window (and a non-atomic cp) where
-# /usr/bin/git is missing or partial. In that window callers in a root-locked
-# repo lose the guard's safe.directory injection and fail with "dubious
-# ownership".
+# Undo an install that did not finish. Runs from a trap, so it also covers an
+# interrupt. It puts back exactly what was live before; on a first install that
+# is the unguarded Git that was already there, and the message says so.
+guard_install_abort() {
+    local status=$? had_guard="${GUARD_HAD_LIVE_GUARD:-no}"
+    trap - EXIT INT TERM
+    log_error "Install failed."
+    if ! guard_swap_restore; then
+        log_error "CRITICAL: the previous files could not all be restored (see above)."
+    elif [[ "$had_guard" == yes ]]; then
+        guard_divert_undo || log_error "could not undo the diversions this run added"
+        log_warn "The previous guard files are in place and active."
+    else
+        guard_divert_undo || log_error "could not undo the diversions this run added"
+        log_error "No guard was active before this install, so GIT IS STILL UNGUARDED on this host."
+    fi
+    [[ $status -ne 0 ]] || status=1
+    exit "$status"
+}
+
+# Any file capability counts: an older guard may carry a different set.
+guard_live_git_is_guard() {
+    local caps
+    divert_is_active || return 1
+    caps="$(/usr/sbin/getcap /usr/bin/git)" || return 1
+    [[ -n "$caps" ]]
+}
+
+# Root-only: no dpkg-divert, no setcap, no immutable attributes.
+guard_install_root_only() {
+    local guard_bin="$1" staged
+    mkdir -p /usr/lib/workspace-guard || return 1
+    guard_install_agent_git_identity || return 1
+    guard_install_audit_sinks || return 1
+    staged="$(guard_swap_staged /usr/bin/git)"
+    rm -f -- "$staged" || return 1
+    install -m 0755 -o root -g root -- "$guard_bin" "$staged" || return 1
+    guard_swap_add /usr/bin/git || return 1
+    guard_swap_commit || return 1
+    guard_install_check root-only || return 1
+    log_info "Installed guard in root-only mode (no caps, no chattr, no dpkg-divert)"
+}
+
+# Capability mode. The order is the safety property: everything slow or likely
+# to fail runs first, then the release is staged and tested, and only then do
+# renames make it live.
 guard_install_capability() {
     local guard_bin="$1"
-    if [[ ! -x /usr/sbin/setcap ]]; then
-        log_error "setcap not found: run 'make init' to install system dependencies"
+    install_guard_host_exec || return 1
+    guard_install_audit_sinks || return 1
+    guard_stage_host_exec "$guard_bin" || return 1
+    if ! guard_test_staged; then
+        log_error "The staged guard failed its tests; it was not installed."
         return 1
     fi
 
-    local guard_stage=/usr/bin/git.guard
-    cp "$guard_bin" "$guard_stage"
-    chown root:root "$guard_stage"
-    chmod 0755 "$guard_stage"
-
-    if divert_is_active; then
-        log_warn "dpkg-divert already in place: continuing"
-    else
-        dpkg-divert --local --divert "$GUARD_GIT_PKG" --rename --add /usr/bin/git
-    fi
-    chmod 0700 "$GUARD_GIT_PKG"
-    chown root:root "$GUARD_GIT_PKG"
-
-    guard_install_unseal_immutable /usr/bin/git
-    # Atomic swap: fills the dpkg-divert gap (or replaces a prior guard) in one
-    # rename, so no caller ever observes a missing/partial binary.
-    mv -f "$guard_stage" /usr/bin/git
-    chown root:root /usr/bin/git
-    chmod 0755 /usr/bin/git
-    _guard_attempt /usr/sbin/setcap -r /usr/bin/git
-    if ! install_guard_host_exec; then
-        log_error "host-exec capability delivery failed: rolling back"
-        rollback_guard
-        return 1
-    fi
-
-    if [[ -n "$(command -v chattr)" ]]; then
-        chattr +i /usr/bin/git || log_warn "Could not set immutable on /usr/bin/git"
-        chattr +i "$GUARD_GIT_SEALED" || log_warn "Could not set immutable on $GUARD_GIT_SEALED"
-    else
-        log_warn "chattr not available: skipping immutable attributes"
-    fi
-
-    guard_install_write_apt_hook
-    guard_install_agent_git_identity || {
-        log_error "Failed to install agent git identity"
-        rollback_guard
+    guard_swap_commit || return 1
+    chattr +i /usr/bin/git || {
+        log_error "cannot make /usr/bin/git immutable"
         return 1
     }
-    return 0
+    guard_install_write_apt_hook || return 1
+    if ! guard_install_check capability; then
+        log_error "The installed guard failed its live check."
+        return 1
+    fi
+    if ! guard_exec_helper_links_ok; then
+        log_error "A git helper link does not resolve to the exec client."
+        return 1
+    fi
+    # deploy-guard names the shell guard installer here. It restores its own
+    # files on failure, and this failure then restores the git guard too.
+    if [[ -n "${GUARD_NEXT_INSTALLER:-}" ]]; then
+        /bin/bash "$GUARD_NEXT_INSTALLER" || {
+            log_error "$GUARD_NEXT_INSTALLER failed"
+            return 1
+        }
+    fi
 }

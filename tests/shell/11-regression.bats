@@ -281,7 +281,9 @@ teardown() { guard_teardown; }
         echo "exec path still symlinked to the capability-bearing guard" >&2
         return 1
     fi
-    rg -qF 'guard_install_exec_client || return 1' "$f" 2>"$DEVNULL"
+    # The client is staged and swapped in, never written over the live path.
+    rg -qF 'guard_install_exec_client "$staged" || return 1' \
+        "$GUARD_ROOT/scripts/lib/guard-stage.sh" 2>"$DEVNULL"
     local w="$GUARD_ROOT/scripts/lib/guard-wsgit.sh"
     rg -qF 'target/release/workspace-exec-client' "$w" 2>"$DEVNULL"
     rg -qF 'exec client must carry no file capability' "$w" 2>"$DEVNULL"
@@ -596,7 +598,7 @@ _guard_helper_runner() {
 
 @test "regression: the dpkg git helper symlinks are repointed at the capless exec client" {
     _guard_helper_fixture
-    run bash "$(_guard_helper_runner 'guard_install_exec_helper_links')"
+    run bash "$(_guard_helper_runner 'guard_swap_begin; guard_stage_exec_helper_links; guard_swap_commit; guard_swap_finish')"
     assert_success
     local n
     for n in git-upload-pack git-receive-pack git-upload-archive; do
@@ -613,7 +615,7 @@ _guard_helper_runner() {
 
 @test "regression: restoring the helper symlinks returns the dpkg originals" {
     _guard_helper_fixture
-    run bash "$(_guard_helper_runner 'guard_install_exec_helper_links')"
+    run bash "$(_guard_helper_runner 'guard_swap_begin; guard_stage_exec_helper_links; guard_swap_commit; guard_swap_finish')"
     assert_success
     run bash "$(_guard_helper_runner 'guard_restore_exec_helper_links')"
     assert_success

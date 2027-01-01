@@ -317,6 +317,9 @@ rm -f "$_upstream_check"
 rm -rf "$_upstream_base"
 cd "$_GUARD_ROOT"
 
+echo "==> Tier 3: install fault gate (a failed install keeps the old guard)..."
+bash scripts/podman/e2e-install-faults.sh
+
 echo "==> Tier 3: policy-matrix E2E..."
 bash scripts/podman/e2e-policy-matrix.sh
 

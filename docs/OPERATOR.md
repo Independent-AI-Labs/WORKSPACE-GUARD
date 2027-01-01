@@ -69,7 +69,11 @@ Pipeline:
    installers run from there. The run writes `deployed-release` and an audit
    line, then runs `shell-guard-check` and `check-guard-host-exec-readonly`.
 
-On failure, the previous published tree is restored. Podman/QEMU e2e suites
+The new guards are staged and tested before they replace the live ones. On
+failure, both old guards and the previous published tree are put back, and the
+output says so. A deploy never falls back to stock Git or stock bash. If the
+output says `UNGUARDED`, no guard was active before the run either. After a
+power loss or `kill -9` during the swap, rerun the deploy. Podman/QEMU e2e suites
 stay separate gates. A fresh host needs `sudo make deploy-ci` first (the
 build uses the sealed CI toolchain).
 

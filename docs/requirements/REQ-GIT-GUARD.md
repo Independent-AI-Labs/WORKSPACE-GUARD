@@ -1586,14 +1586,15 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   An executing regression shall spawn a child with a known nonzero exit code and
   assert the loop hands that exact code back, and shall assert the no-channel
   path leaves the child reapable by the caller.
-- **REQ-GGUARD-229**: Rollback shall restore the Git exec path to stock helper
-  dispatch. The exec path holds the capless exec client, a regular file, so
+- **REQ-GGUARD-229**: Uninstall shall restore the Git exec path to stock helper
+  dispatch. A failed install restores the previous guard instead
+  (REQ-GGUARD-243). The exec path holds the capless exec client, a regular file, so
   `_restore_git_core` shall remove a regular file as well as a symlink before
   removing the dpkg-divert, and only when a restore source exists. A divert
   removal that cannot rename shall fail the restore explicitly. Leaving the
   client in place keeps the diversion active and makes every `git-*` helper
   demand a broker descriptor that no stock Git run supplies, which strands the
-  host after a rolled-back deploy. The `dpkg-divert` test fixture shall model the
+  host after an uninstall. The `dpkg-divert` test fixture shall model the
   real refusal to rename onto an occupied path. An executing regression shall
   restore a fixture whose exec path holds a regular-file client.
 - **REQ-GGUARD-230**: Post-install structural verification shall accept the shape
@@ -1796,6 +1797,23 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   shall fail closed. Git creates `commondir` and `gitdir` after the installer
   has sealed the repository, so for a linked git dir these two files shall be
   root-owned but need not be immutable.
+- **REQ-GGUARD-243**: A failed install shall leave the host as protected as it
+  was before. Accounts, permissions, the worktree ACL scan and the audit sinks
+  shall run before any live guard file changes. Every release file shall then be
+  staged beside its live path with its final mode, owner, capabilities and ACL,
+  and tested at the live paths inside a private mount namespace. Only a release
+  that passes shall go live, by one rename per file. The old files shall be kept
+  until the live check and the shell guard install both pass, and any failure or
+  signal before that shall put them back with the same inode, capabilities, ACL
+  and flags. An install shall never restore stock Git over a guard; only
+  `uninstall` may do that. A failed first install shall leave the original Git
+  and shall say that the host is unguarded. The ACL scan shall skip a path that
+  another process deleted during the scan and shall fail on every other error.
+  The guest gate `scripts/podman/e2e-install-faults.sh` shall break the scan, a
+  release file, the guard itself, the next installer and the install process, and
+  shall prove after each that the live files are unchanged and still block.
+  Limit: the renames are atomic one by one. SIGKILL or a power loss between two
+  of them is not covered; rerunning the deploy repairs it.
 
 ---
 

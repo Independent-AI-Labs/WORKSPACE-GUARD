@@ -3,7 +3,7 @@
 # Sourced by scripts/install-git-guard. NOT a standalone script.
 # Depends on the parent script's globals: _CI_ROOT, CYAN, BOLD, RED, NC,
 # and the log_info / log_warn / log_error helpers. Also calls
-# divert_is_active and rollback_guard (defined in the parent script).
+# divert_is_active (defined in the parent script).
 #
 # The install phases live in sibling libs, sourced before this file:
 #   guard-install-preflight.sh  binary/mode validation, banners, confirmation
@@ -11,7 +11,8 @@
 #   guard-install-modes.sh      root-only and capability delivery
 #   guard-install-lockdown.sh   close guard bypass vectors
 #   guard-install-audit.sh      authoritative audit sink provisioning
-#   guard-install-verify.sh     post-installation verification
+#   guard-install-verify.sh     checks shared by the staged and the live test
+#   guard-stage.sh, guard-swap.sh  stage, test in a namespace, swap or restore
 # Drift/host-exec helpers live in lib/guard-drift.sh and lib/guard-host-exec.sh.
 #
 # Inherits `set -euo pipefail` from the sourcing shell; do not add a
@@ -45,33 +46,31 @@ install_guard_binary() {
 
     local guard_hash
     guard_hash=$(sha256sum "$guard_bin" | awk '{print $1}')
-    guard_install_sealed_dirs
-    guard_install_select_real_git "$guard_hash" || return 1
+    guard_install_sealed_dirs || return 1
 
+    # From here until guard_swap_finish, every exit restores what was live.
+    GUARD_HAD_LIVE_GUARD=no
+    if guard_live_git_is_guard; then
+        GUARD_HAD_LIVE_GUARD=yes
+    fi
+    guard_swap_begin
+    trap guard_install_abort EXIT INT TERM
+
+    guard_install_select_real_git "$guard_hash" || return 1
     if [[ "$install_mode" == "root-only" ]]; then
         guard_install_root_only "$guard_bin" || return 1
     else
         guard_install_capability "$guard_bin" || return 1
     fi
+    trap - EXIT INT TERM
+    guard_swap_finish || {
+        log_error "The new guard is active, but saved copies of the old files remain (.*.guard-old)."
+        return 1
+    }
 
     guard_install_remove_boot_wrapper
     guard_install_lockdown_alt_git
-    guard_install_audit_sinks
-
-    local structural_errors=0 functional_errors=0
-    guard_install_verify "$install_mode" structural_errors functional_errors
-
-    if [[ $structural_errors -ne 0 ]]; then
-        log_error "Structural verification failed: rolling back"
-        rollback_guard
-        return 1
-    fi
-
-    if [[ $functional_errors -ne 0 ]]; then
-        log_error "Guard installed but agent cannot run git"
-        log_error "Fix host-exec delivery, then: sudo make deploy-guard"
-        return 1
-    fi
+    guard_install_verify_alt_git
 
     echo ""
     if [[ "$install_mode" == "root-only" ]]; then

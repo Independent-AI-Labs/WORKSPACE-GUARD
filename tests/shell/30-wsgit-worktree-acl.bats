@@ -131,3 +131,63 @@ _wsgit_acl() {
     assert_failure
     assert_output --partial "ancestor is a symlink"
 }
+
+# A live tree changes during the walk. The tool named by $1 deletes
+# victim.txt on its first call and then behaves like the real one: it handles
+# the paths that exist and exits 1 if any is missing.
+_vanishing_tool() {
+    local tool="$1" victim="$2" realbin="$TEST_TMPDIR/realbin" next
+    next="$(command -v "$tool")"
+    mkdir -p "$realbin"
+    {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf 'victim="%s"\nnext="%s"\n' "$victim" "$next"
+        printf '%s\n' 'rm -f "$victim"'
+        printf '%s\n' 'for arg in "$@"; do'
+        printf '%s\n' '    if [[ "$arg" == "$victim" ]]; then'
+        printf '%s\n' '        echo "No such file or directory: $arg" >&2'
+        printf '%s\n' '        exit 1'
+        printf '%s\n' '    fi'
+        printf '%s\n' 'done'
+        printf '%s\n' 'exec "$next" "$@"'
+    } > "$realbin/$tool"
+    chmod 0755 "$realbin/$tool"
+}
+
+@test "regression: a file deleted before the attribute read does not fail the migration" {
+    local repo="$TEST_TMPDIR/repo"
+    mkdir -p "$repo"
+    echo tracked > "$repo/file.txt"
+    echo temp > "$repo/victim.txt"
+    _vanishing_tool lsattr "$repo/victim.txt"
+    _wsgit_acl "$repo"
+    assert_success
+    [ ! -e "$repo/victim.txt" ]
+    run getfacl -p "$repo/file.txt"
+    assert_output --partial "user:${_ACL_USER}:rw"
+}
+
+@test "regression: a file deleted before the grant does not fail the migration" {
+    local repo="$TEST_TMPDIR/repo"
+    mkdir -p "$repo"
+    echo tracked > "$repo/file.txt"
+    echo temp > "$repo/victim.txt"
+    _vanishing_tool setfacl "$repo/victim.txt"
+    _wsgit_acl "$repo"
+    assert_success
+    [ ! -e "$repo/victim.txt" ]
+    run getfacl -p "$repo/file.txt"
+    assert_output --partial "user:${_ACL_USER}:rw"
+}
+
+@test "wsgit ACL: a vanished file does not hide a real error on another file" {
+    local repo="$TEST_TMPDIR/repo"
+    mkdir -p "$repo"
+    echo tracked > "$repo/file.txt"
+    echo temp > "$repo/victim.txt"
+    export GUARD_LSATTR_FAIL="*/file.txt"
+    _vanishing_tool lsattr "$repo/victim.txt"
+    _wsgit_acl "$repo"
+    assert_failure
+    assert_output --partial "cannot read file attributes"
+}

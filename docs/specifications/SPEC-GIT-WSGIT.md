@@ -1037,6 +1037,9 @@ The default ACL is applied to the repository root only and never recursively, pe
 
 ## 12. Rollback
 
+This section covers leaving the `wsgit` delivery for good. A failed install puts
+the previous guard back instead (REQ-GGUARD-243).
+
 Restore the file capability on `sealed/git`, remove the `wsgit` ACL entries from
 the git dir and from mutable Git state, restore the guard execute mode, and
 restore the previous delivery mode. Mutable state is already root-owned (4.2,

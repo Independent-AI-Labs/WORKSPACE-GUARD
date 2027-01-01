@@ -609,7 +609,9 @@ handled by `make deploy-guard`.
     installers run from there, `/usr/lib/workspace-guard/deployed-release`
     records `rev`, `tree` and `shell_guard_sha256`, and a deploy line is
     appended to `/var/lib/workspace-guard/audit/shell-0.log`;
-  - on failure the previous published tree is restored and the candidate
+  - the shell guard installer runs inside the git guard swap, so a failure in
+    either one restores both guards (REQ-GGUARD-243). The previous published
+    tree is kept until both verify. On failure it is put back and the candidate
     removed.
   `shell-guard-check` shall compare `/usr/bin/bash` against
   `shell_guard_sha256` when the record exists.
@@ -631,10 +633,14 @@ handled by `make deploy-guard`.
   re-running fixes stale guard hash, wrong caps, missing divert,
   missing immutable flag, or relaxed `.real` mode.
 
-- **REQ-SHG-604**: On any failure, install shall roll back to the
-  original state (restore `.real` over the guard path, mode 0755)
-  and print a clear error. A host shall never be left without a
-  working `/bin/bash`.
+- **REQ-SHG-604**: On any failure or signal, install shall put back
+  exactly the files that were live before, with the same inode and
+  capabilities, and print a clear error. It shall never replace a guard
+  with stock bash; only the uninstaller restores stock bash. A failed
+  first install shall keep the original shell and say that the shell is
+  unguarded. The sealed originals shall be locked before any live file
+  changes, so exit 3 leaves the host untouched. A host shall never be
+  left without a working `/bin/bash`.
 
 - **REQ-SHG-605**: Post-install verification is split between the
   installer and the real-Linux guest e2e. The installer shall confirm:
@@ -651,12 +657,14 @@ handled by `make deploy-guard`.
   works; interactive/login `bash -l` works.
 
 - **REQ-SHG-606**: Because `/bin/sh` and `/bin/bash` are on the
-  critical path of every boot script and cron job, install shall
-  sanity-probe the guard as a non-root probe user (benign `-c` exit
-  0, `--version` exit 0, concat-built destructive probe exit 1) and
-  shall confirm root probes exit 3, before and after committing the
-  divert, and shall refuse to proceed (roll back) otherwise. The
-  The guest e2e shall additionally prove a dpkg-style root-owned
+  critical path of every boot script and cron job, install shall probe
+  the guard as root before and after the swap: a benign `-c` exits 0,
+  `--version` exits 0, and a destructive `-c` exits 1 with the guard's
+  own `BLOCKED` message. The exit code alone is no proof, because the
+  probed command also exits 1 by itself. The probed command shall be
+  harmless if it runs. Before the swap the staged files shall be probed
+  at their live paths inside a private mount namespace. A failed probe
+  shall stop the install (REQ-SHG-604). The guest e2e shall additionally prove a dpkg-style root-owned
   script exercising `2>/dev/null` keeps working via the trusted
   tier, so package operations keep functioning.
 

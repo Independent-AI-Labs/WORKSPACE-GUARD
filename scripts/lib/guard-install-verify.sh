@@ -54,8 +54,14 @@ guard_install_verify_structural() {
     local guard_mode guard_owner
     guard_mode=$(stat -c '%a' /usr/bin/git)
     guard_owner=$(stat -c '%U:%G' /usr/bin/git)
-    if [[ "$guard_mode" != "710" || "$guard_owner" != "root:root" ]]; then
-        log_error "Guard binary has wrong permissions: $guard_mode $guard_owner (expected 710 root:root with the execute ACL)"
+    # Root-only mode sets no ACL, so its modes are the plain ones.
+    local want_guard=710 want_real=710
+    if [[ "$install_mode" == "root-only" ]]; then
+        want_guard=755
+        want_real=700
+    fi
+    if [[ "$guard_mode" != "$want_guard" || "$guard_owner" != "root:root" ]]; then
+        log_error "Guard binary has wrong permissions: $guard_mode $guard_owner (expected $want_guard root:root)"
         errors=1
     fi
 
@@ -95,8 +101,8 @@ guard_install_verify_structural() {
     local real_mode real_owner
     real_mode=$(stat -c '%a' "$GUARD_GIT_SEALED")
     real_owner=$(stat -c '%U:%G' "$GUARD_GIT_SEALED")
-    if [[ "$real_mode" != "710" || "$real_owner" != "root:root" ]]; then
-        log_error "git.original has wrong permissions: $real_mode $real_owner (expected 710 root:root with a wsgit execute-only ACL)"
+    if [[ "$real_mode" != "$want_real" || "$real_owner" != "root:root" ]]; then
+        log_error "Sealed Git has wrong permissions: $real_mode $real_owner (expected $want_real root:root)"
         errors=1
     fi
 
@@ -215,21 +221,22 @@ guard_install_verify_alt_git() {
     return 0
 }
 
-guard_install_verify() {
-    local install_mode="$1" structural_out="$2" functional_out="$3"
-    echo ""
-    log_info "Running post-installation verification..."
-
+# One verdict over every check. The staged test and the live check both use it,
+# so a release cannot pass one and be judged by different rules in the other.
+guard_install_check() {
+    local install_mode="$1" login_user
     # Internal names must never match a caller's output-variable name: bash
     # dynamic scoping would make `printf -v` write to this local instead of the
     # caller's variable, quietly dropping the result.
-    local struct_count=0 func_count=0 login_user=""
+    local struct_count=0 func_count=0
+    log_info "Checking the guard..."
     guard_install_verify_structural "$install_mode" struct_count
     guard_install_verify_functional "$install_mode" struct_count func_count login_user
     guard_install_verify_blocks "$install_mode" "$func_count" "$login_user" func_count
-    guard_install_verify_alt_git
-
-    printf -v "$structural_out" '%s' "$struct_count"
-    printf -v "$functional_out" '%s' "$func_count"
-    return 0
+    if [[ "$struct_count" -ne 0 || "$func_count" -ne 0 ]]; then
+        return 1
+    fi
+    if [[ "$install_mode" == "capability" ]]; then
+        guard_verify_repo_access "$login_user" || return 1
+    fi
 }

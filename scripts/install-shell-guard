@@ -10,9 +10,7 @@
 # divert targets the RESOLVED path while the guard resolves the sealed copy
 # by basename.
 #
-# /bin/sh is only covered when it resolves to the bash being replaced
-# (Debian/Ubuntu normally point it at another POSIX shell, which stays
-# untouched).
+# /bin/sh is only covered when it resolves to the bash being replaced.
 #
 # Idempotent and reconciling (REQ-SHG-603): stale guard hash, wrong
 # caps, missing divert/hook, missing +i, or relaxed sealed mode are
@@ -32,7 +30,7 @@
 #
 # Exit codes:
 #   0  install healthy (or successfully applied)
-#   1  failure (rolled back where possible)
+#   1  failure (the previous shell files are put back)
 #   2  not root, missing guard binary, bad arguments
 #   3  immutable flag could not be applied to the sealed original
 #
@@ -57,9 +55,12 @@ SHG_ROOT="${SHG_ROOT:-}"
 GUARD_BIN="${SHG_GUARD_BIN:-$REPO_ROOT/target/release/workspace-shell-guard}"
 
 DRY_RUN=0
+VERIFY_STAGED=0
+STAGED_PATHS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=1; shift ;;
+        --verify-staged) VERIFY_STAGED=1; shift; STAGED_PATHS=("$@"); break ;;
         -h|--help)
             sed -n '2,40p' "$0"
             exit 0
@@ -102,6 +103,8 @@ is_immutable() {
 source "$SCRIPT_DIR/lib/guard-release-provenance.sh" || exit 1
 # shellcheck source=lib/guard-install-audit.sh
 source "$SCRIPT_DIR/lib/guard-install-audit.sh" || exit 1
+# shellcheck source=lib/guard-swap.sh
+source "$SCRIPT_DIR/lib/guard-swap.sh" || exit 1
 
 BASH_LINK="$SHG_ROOT/bin/bash"
 [ -e "$BASH_LINK" ] || die "no bash at $BASH_LINK"
@@ -128,7 +131,9 @@ APT_CHECK="$SHG_ROOT/usr/lib/workspace-guard/apt-shell-check"
 sh_covered() {
     local shlink="$SHG_ROOT/bin/sh"
     [ -e "$shlink" ] || return 1
-    [ "$(readlink -f "$shlink")" = "$BASH_PATH" ]
+    # Once covered, sh is a guard file of its own: the diversion identifies it.
+    [ "$(readlink -f "$shlink")" = "$BASH_PATH" ] \
+        || guard_divert_active "$shlink" "$SEALED_PKG_DIR/sh"
 }
 
 # --- root gate ---------------------------------------------------------------
@@ -156,45 +161,121 @@ guard_installed() {
     guard_binary_at "$BASH_PATH"
 }
 
-# --- rollback ----------------------------------------------------------------
-REPLACED=0
-DONE=0
-rollback() {
-    local status_code=$?
-    if [ "$DONE" -ne 1 ] && [ "$REPLACED" -eq 1 ] && [ -f "$REAL_PATH" ]; then
-        warn "rolling back: restoring $BASH_PATH from $REAL_PATH"
-        local rb="$BASH_PATH.rollback.$$"
-        cp "$REAL_PATH" "$rb"
-        chown root:root "$rb"
-        chmod 0755 "$rb"
-        mv -T "$rb" "$BASH_PATH"
-    fi
-    return $status_code
+# --- runtime probes (REQ-SHG-606) ----------------------------------------------
+# Benign commands pass and destructive ones are refused, through the shell at $1.
+# Real root only: the guard's compiled-in sealed path is absent from a fixture.
+# The refused command is harmless if it runs, and it exits 1 by itself, so only
+# the guard's own message proves the refusal.
+probe_shell() {
+    local shell="$1" status_code=0 out
+    "$shell" -c 'echo shg-ok' >"$DEVNULL" 2>&1 || status_code=$?
+    [ "$status_code" -eq 0 ] || { warn "probe: $shell benign -c status=$status_code (want 0)"; return 1; }
+    status_code=0
+    out="$("$shell" -c 'chattr -i /nonexistent/shg-probe' 2>&1)" || status_code=$?
+    [[ "$status_code" -eq 1 && "$out" == *BLOCKED* ]] \
+        || { warn "probe: $shell did not refuse a destructive -c (status=$status_code): $out"; return 1; }
 }
-trap rollback EXIT
 
-# --- sanity probes on a scratch copy (REQ-SHG-606) ---------------------------
-# Runs only against the real root: with SHG_ROOT set the guard's
-# compiled-in sealed path does not exist inside the fixture.
-sanity_probes() {
-    [ -z "$SHG_ROOT" ] || { log "SHG_ROOT set: skipping runtime sanity probes"; return 0; }
-    local scratch status_code
-    scratch="$(mktemp /tmp/shg-sanity.XXXXXX)"
-    cp "$GUARD_BIN" "$scratch"
-    chmod 0755 "$scratch"
-    "$SETCAP" cap_dac_override=ep "$scratch"
-    local probe='chattr -i /tmp/x'
-    status_code=0
-    "$scratch" -c 'echo shg-sanity' >"$DEVNULL" 2>&1 || status_code=$?
-    [ "$status_code" -eq 0 ] || { rm -f "$scratch"; die "sanity: benign -c status=$status_code (want 0)"; }
-    status_code=0
-    "$scratch" --version >"$DEVNULL" 2>&1 || status_code=$?
-    [ "$status_code" -eq 0 ] || { rm -f "$scratch"; die "sanity: --version pass-through status=$status_code (want 0)"; }
-    status_code=0
-    "$scratch" -c "$probe" >"$DEVNULL" 2>&1 || status_code=$?
-    [ "$status_code" -eq 1 ] || { rm -f "$scratch"; die "sanity: destructive probe status=$status_code (want 1)"; }
-    rm -f "$scratch"
-    log "sanity probes passed (benign -c, --version, destructive probe blocked)"
+# Internal: test_staged runs this in a private mount namespace, where the staged
+# files appear at their live paths to this process tree alone.
+if [ "$VERIFY_STAGED" -eq 1 ]; then
+    [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] \
+        || die "--verify-staged must run in a private mount namespace"
+    for live in "${STAGED_PATHS[@]}"; do
+        mount --bind -- "$(guard_swap_staged "$live")" "$live" \
+            || die "cannot mount the staged file over $live"
+    done
+    for live in "${STAGED_PATHS[@]}"; do
+        [ "$live" != "$SCANNER_PATH" ] || continue
+        probe_shell "$live" || die "the staged guard failed its probes at $live"
+    done
+    "$BASH_PATH" --version >"$DEVNULL" || die "the staged guard failed --version"
+    log "staged shell guard passed its probes"
+    exit 0
+fi
+
+test_staged() {
+    [ -z "$SHG_ROOT" ] || { log "SHG_ROOT set: skipping runtime probes"; return 0; }
+    local live
+    local -a files=()
+    for live in "${GUARD_SWAP_LIVE[@]}"; do
+        # A bind mount cannot replace a symlink or a missing file. Those paths
+        # are probed after the swap.
+        if [ -f "$live" ] && [ ! -L "$live" ]; then
+            files+=("$live")
+        fi
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    unshare --mount --propagation private -- \
+        /bin/bash "$SCRIPT_DIR/install-shell-guard" --verify-staged "${files[@]}"
+}
+
+# --- restore on failure --------------------------------------------------------
+# Puts back exactly what was live before. Only uninstall-shell-guard restores
+# stock bash.
+restore_previous() {
+    local status_code=$?
+    trap - EXIT INT TERM
+    [ "$status_code" -ne 0 ] || status_code=1
+    if guard_swap_restore; then
+        guard_divert_undo || warn "could not undo the diversions this run added"
+        warn "install failed; the previous shell files are in place"
+        if [ "$HAD_GUARD" -eq 0 ]; then
+            warn "no shell guard was active before this install, so THE SHELL IS STILL UNGUARDED"
+        fi
+    else
+        warn "CRITICAL: the previous shell files could not all be restored (see above)"
+    fi
+    exit "$status_code"
+}
+
+# Stage a guard copy for a live shell path, with its final mode and capability.
+stage_guard() {
+    local live="$1" staged
+    staged="$(guard_swap_staged "$live")"
+    rm -f -- "$staged" || return 1
+    cp -- "$GUARD_BIN" "$staged" || return 1
+    # Registered before it gains a capability, so any failure removes it.
+    guard_swap_add "$live" || return 1
+    chown root:root "$staged" || return 1
+    chmod 0755 "$staged" || return 1
+    [ "${2:-cap}" = nocap ] || "$SETCAP" cap_dac_override=ep "$staged"
+}
+
+# Lock a sealed original. It runs before any live file changes, so a filesystem
+# without the flag stops the install with the host untouched.
+lock_sealed() {
+    is_immutable "$1" && return 0
+    chattr +i "$1" || { echo "ERROR: chattr +i failed on $1" >&2; exit 3; }
+}
+
+divert_target_for() {
+    dpkg-divert --list "$1" 2>"$DEVNULL" \
+        | sed -n 's/.*diversion of .* to \([^ ]*\).*/\1/p'
+}
+
+# Divert a live shell to its package slot without moving the live file. The slot
+# is filled from the sealed original, never from the live path, which may
+# already hold a guard.
+# Usage: divert_shell <live> <package-slot> <sealed-original>
+divert_shell() {
+    local live="$1" slot="$2" sealed="$3" current
+    current="$(divert_target_for "$live")"
+    if [ -n "$current" ] && [ "$current" != "$slot" ]; then
+        log "repointing dpkg-divert: $current -> $slot"
+        if [ -f "$current" ] && [ ! -e "$slot" ]; then
+            cp -a -- "$current" "$slot" || return 1
+        fi
+        dpkg-divert --local --no-rename --divert "$current" --remove "$live" || return 1
+    fi
+    if [ ! -e "$slot" ]; then
+        cp -- "$sealed" "$slot" || return 1
+    fi
+    guard_divert_add "$live" "$slot" || return 1
+    # The package copy is recovery state, never a user-facing shell. Keep it
+    # root-only so it cannot bypass the guard for agents.
+    chown root:root "$slot" || return 1
+    chmod 0700 "$slot"
 }
 
 # --- apt hook ------------------------------------------------------------------
@@ -281,107 +362,16 @@ if ! is_immutable "$REAL_PATH"; then
     elf_magic "$REAL_PATH" || die "sealed original $REAL_PATH is not a valid ELF"
 fi
 
-# 2. Sanity probes now that the sealed original exists (first install) or
-#    against the existing one (reconcile).
-sanity_probes
+lock_sealed "$REAL_PATH"
 
-# 3. Repoint the package diversion at the sealed package slot (idempotent).
-divert_target_for() {
-    dpkg-divert --list "$1" 2>"$DEVNULL" \
-        | sed -n 's/.*diversion of .* to \([^ ]*\).*/\1/p'
-}
-divert_target() {
-    divert_target_for "$BASH_PATH"
-}
-current="$(divert_target)"
-if [ -z "$current" ]; then
-    if guard_installed; then
-        log "recording dpkg-divert $BASH_PATH -> $DISTRIB_PATH"
-        dpkg-divert --add --divert "$DISTRIB_PATH" "$BASH_PATH"
-    else
-        log "dpkg-divert $BASH_PATH -> $DISTRIB_PATH"
-        dpkg-divert --add --rename --divert "$DISTRIB_PATH" "$BASH_PATH"
-    fi
-elif [ "$current" != "$DISTRIB_PATH" ]; then
-    log "repointing dpkg-divert: $current -> $DISTRIB_PATH"
-    dpkg-divert --remove "$BASH_PATH"
-    if [ -f "$current" ] && [ ! -e "$DISTRIB_PATH" ]; then
-        mv -T "$current" "$DISTRIB_PATH"
-    fi
-    dpkg-divert --add --divert "$DISTRIB_PATH" "$BASH_PATH"
-fi
-# The diverted package copy is recovery state, never a user-facing shell.
-# Keep it root-executable only so it cannot bypass the guard for agents.
-if [ -e "$DISTRIB_PATH" ]; then
-    chown root:root "$DISTRIB_PATH"
-    chmod 0700 "$DISTRIB_PATH"
-fi
-
-# 3b. Drop the older sealed copy and divert slot once the sealed copy exists.
-if [ -f "$LEGACY_REAL" ] && [ -f "$REAL_PATH" ]; then
-    log "removing older $LEGACY_REAL"
-    chattr -i "$LEGACY_REAL" 2>"$DEVNULL" || warn "could not clear immutable on $LEGACY_REAL"
-    rm -f "$LEGACY_REAL"
-fi
-if [ -f "$LEGACY_DISTRIB" ] && [ "$LEGACY_DISTRIB" != "$DISTRIB_PATH" ] && [ -f "$REAL_PATH" ]; then
-    log "removing older $LEGACY_DISTRIB"
-    rm -f "$LEGACY_DISTRIB"
-fi
-
-# 4. Install the guard atomically when absent or stale.
-if ! guard_installed || ! has_guard_cap "$BASH_PATH"; then
-    log "installing guard at $BASH_PATH"
-    stage="$BASH_PATH.guard.$$"
-    cp "$GUARD_BIN" "$stage"
-    chown root:root "$stage"
-    chmod 0755 "$stage"
-    "$SETCAP" cap_dac_override=ep "$stage"
-    REPLACED=1
-    mv -T "$stage" "$BASH_PATH"
-else
-    log "guard binary already current at $BASH_PATH"
-fi
-
-# 5. Lock the sealed original.
-if ! is_immutable "$REAL_PATH"; then
-    chattr +i "$REAL_PATH" || { echo "ERROR: chattr +i failed on $REAL_PATH" >&2; exit 3; }
-fi
-
-# 5b. Inline scanner entrypoint (HG-13). A hardlink would share the guard
-# inode and its cap_dac_override file capability, so the scanner is a
-# separate copy with no file capabilities. It reads request paths with the
-# caller's own DAC only.
-rm -f "$OLD_SCANNER_PATH"
-install -d -m 0755 -o root -g root "$(dirname "$SCANNER_PATH")"
-scanner_stage="$SCANNER_PATH.stage.$$"
-cp "$GUARD_BIN" "$scanner_stage" || die "cannot stage inline scanner at $scanner_stage"
-chown root:root "$scanner_stage"
-chmod 0755 "$scanner_stage"
-mv -T "$scanner_stage" "$SCANNER_PATH" || die "cannot install inline scanner at $SCANNER_PATH"
-
-# 6. /bin/sh coverage (only when it resolves to the replaced bash).
-if sh_covered; then
-    log "/bin/sh resolves to bash: covering $SHG_ROOT/bin/sh"
-    SH_DISTRIB="$SEALED_PKG_DIR/sh"
-    if ! dpkg-divert --list "$SHG_ROOT/bin/sh" 2>"$DEVNULL" | grep -q "diversion of $SHG_ROOT/bin/sh"; then
-        dpkg-divert --add --rename --divert "$SH_DISTRIB" "$SHG_ROOT/bin/sh"
-    fi
-    cp "$GUARD_BIN" "$SHG_ROOT/bin/sh.guard.$$"
-    chown root:root "$SHG_ROOT/bin/sh.guard.$$"
-    chmod 0755 "$SHG_ROOT/bin/sh.guard.$$"
-    "$SETCAP" cap_dac_override=ep "$SHG_ROOT/bin/sh.guard.$$"
-    mv -T "$SHG_ROOT/bin/sh.guard.$$" "$SHG_ROOT/bin/sh"
-else
-    log "/bin/sh does not resolve to bash (left untouched)"
-fi
-
-# 6b. Cover dash so sh -c and dash -c are scanned like bash -c.
+# 2. Seal stock dash, so sh -c and dash -c are scanned like bash -c.
+COVER_DASH=0
 if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
-    log "installing dash guard at $DASH_PATH (real: $SEALED_DASH)"
+    COVER_DASH=1
     if [ ! -f "$SEALED_DASH" ]; then
         if [ -f "$DASH_DISTRIB" ]; then
             cp "$DASH_DISTRIB" "$SEALED_DASH"
-        elif [ -f "$DASH_PATH" ] && ! guard_binary_at "$DASH_PATH"; then
+        elif ! has_guard_cap "$DASH_PATH" && ! guard_binary_at "$DASH_PATH"; then
             cp "$DASH_PATH" "$SEALED_DASH"
         else
             die "cannot seal dash: no original at $DASH_PATH or $DASH_DISTRIB"
@@ -392,44 +382,16 @@ if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
         chmod 0700 "$SEALED_DASH"
         elf_magic "$SEALED_DASH" || die "sealed dash $SEALED_DASH is not a valid ELF"
     fi
-    _dash_current="$(divert_target_for "$DASH_PATH")"
-    if [ -z "$_dash_current" ]; then
-        dpkg-divert --add --rename --divert "$DASH_DISTRIB" "$DASH_PATH"
-    elif [ "$_dash_current" != "$DASH_DISTRIB" ]; then
-        dpkg-divert --remove "$DASH_PATH"
-        if [ -f "$_dash_current" ] && [ ! -e "$DASH_DISTRIB" ]; then
-            mv -T "$_dash_current" "$DASH_DISTRIB"
-        fi
-        dpkg-divert --add --divert "$DASH_DISTRIB" "$DASH_PATH"
-    fi
-    if [ -e "$DASH_DISTRIB" ]; then
-        chown root:root "$DASH_DISTRIB"
-        chmod 0700 "$DASH_DISTRIB"
-    fi
-    if ! guard_binary_at "$DASH_PATH" || ! has_guard_cap "$DASH_PATH"; then
-        _dash_stage="$DASH_PATH.guard.$$"
-        cp "$GUARD_BIN" "$_dash_stage"
-        chown root:root "$_dash_stage"
-        chmod 0755 "$_dash_stage"
-        "$SETCAP" cap_dac_override=ep "$_dash_stage"
-        mv -T "$_dash_stage" "$DASH_PATH"
-    fi
-    if ! is_immutable "$SEALED_DASH"; then
-        chattr +i "$SEALED_DASH" || die "chattr +i failed on $SEALED_DASH"
-    fi
+    lock_sealed "$SEALED_DASH"
 fi
 
-# 7. apt hook.
-write_apt_hook
-
-# 7b. Root-owned, append-only audit sink (REQ-SHG-500). Not under /var/log:
+# 3. Root-owned, append-only audit sink (REQ-SHG-500). Not under /var/log:
 # that is root:syslog 0775 on Debian/Ubuntu and fails the parent-chain rule.
 LOG_DIR="$SHG_ROOT/var/lib/workspace-guard/audit"
 LOG_FILE="$LOG_DIR/shell-0.log"
 # deploy-guard already ran guard_install_audit_sinks, which seals this
-# directory append-only. An unconditional chown/chmod here fails with EPERM on
-# that inode and aborts the deploy after /usr/bin/bash was replaced. The shared
-# helper corrects ownership and mode only on drift, restoring the flag.
+# directory append-only. An unconditional chown/chmod fails with EPERM on that
+# inode. The shared helper corrects ownership and mode only on drift.
 guard_secure_audit_dir "$LOG_DIR" 0750
 if [ ! -e "$LOG_FILE" ]; then
     install -m 0600 -o root -g root /dev/null "$LOG_FILE"
@@ -449,7 +411,52 @@ for sink in "$LOG_DIR"/shell-*.log; do
     fi
 done
 
-# 8. Post-install verification (REQ-SHG-605).
+# 4. Stage every new file beside its live path. From here until the end, any
+#    exit restores what was live.
+HAD_GUARD=0
+has_guard_cap "$BASH_PATH" && HAD_GUARD=1
+guard_swap_begin
+trap restore_previous EXIT INT TERM
+
+divert_shell "$BASH_PATH" "$DISTRIB_PATH" "$REAL_PATH" || die "cannot divert $BASH_PATH"
+if guard_installed && has_guard_cap "$BASH_PATH"; then
+    log "guard binary already current at $BASH_PATH"
+else
+    log "staging guard for $BASH_PATH"
+    stage_guard "$BASH_PATH" || die "cannot stage $BASH_PATH"
+fi
+
+# Inline scanner entrypoint (HG-13). A hardlink would share the guard inode and
+# its cap_dac_override file capability, so the scanner is a separate copy with
+# no file capabilities. It reads request paths with the caller's own DAC only.
+install -d -m 0755 -o root -g root "$(dirname "$SCANNER_PATH")"
+stage_guard "$SCANNER_PATH" nocap || die "cannot stage inline scanner at $SCANNER_PATH"
+
+# /bin/sh coverage (only when it resolves to the replaced bash).
+COVER_SH=0
+if sh_covered; then
+    COVER_SH=1
+    log "/bin/sh resolves to bash: covering $SHG_ROOT/bin/sh"
+    guard_divert_add "$SHG_ROOT/bin/sh" "$SEALED_PKG_DIR/sh" || die "cannot divert $SHG_ROOT/bin/sh"
+    stage_guard "$SHG_ROOT/bin/sh" || die "cannot stage $SHG_ROOT/bin/sh"
+else
+    log "/bin/sh does not resolve to bash (left untouched)"
+fi
+
+if [ "$COVER_DASH" -eq 1 ]; then
+    divert_shell "$DASH_PATH" "$DASH_DISTRIB" "$SEALED_DASH" || die "cannot divert $DASH_PATH"
+    if ! guard_binary_at "$DASH_PATH" || ! has_guard_cap "$DASH_PATH"; then
+        log "staging dash guard for $DASH_PATH (real: $SEALED_DASH)"
+        stage_guard "$DASH_PATH" || die "cannot stage $DASH_PATH"
+    fi
+fi
+
+# 5. Test the staged files, then swap them in.
+test_staged || die "the staged shell guard failed its tests; it was not installed"
+guard_swap_commit || die "cannot swap in the shell guard"
+write_apt_hook
+
+# 6. Post-install verification (REQ-SHG-605).
 elf_magic "$BASH_PATH" || die "post-check: $BASH_PATH is not ELF"
 has_guard_cap "$BASH_PATH" || die "post-check: guard capability missing on $BASH_PATH"
 [ "$(stat -c %a "$BASH_PATH")" = "755" ] || die "post-check: $BASH_PATH mode is not 0755"
@@ -463,9 +470,7 @@ sealed_dir_mode="$(stat -c %a "$SEALED_DIR")"
 [ "$(stat -c %i "$SCANNER_PATH")" != "$(stat -c %i "$BASH_PATH")" ] \
     || die "post-check: $SCANNER_PATH shares the guard inode"
 has_no_file_caps "$SCANNER_PATH" || die "post-check: $SCANNER_PATH carries file capabilities"
-[ ! -e "$OLD_SCANNER_PATH" ] || die "post-check: obsolete scanner still at $OLD_SCANNER_PATH"
 for sink in "$LOG_DIR"/shell-*.log; do
-    [ -e "$sink" ] || continue
     [ -f "$sink" ] || die "post-check: audit sink missing at $sink"
     if [ -z "$SHG_ROOT" ]; then
         lsattr -d "$sink" | awk '{print $1}' | grep -q 'a' \
@@ -478,18 +483,30 @@ if [ -n "$DASH_PATH" ] && [ "$DASH_PATH" != "$BASH_PATH" ]; then
     [ "$(stat -c %a "$DASH_PATH")" = "755" ] || die "post-check: $DASH_PATH mode is not 0755"
     is_immutable "$SEALED_DASH" || die "post-check: $SEALED_DASH lost +i"
 fi
+if [ "$COVER_SH" -eq 1 ]; then
+    guard_binary_at "$SHG_ROOT/bin/sh" || die "post-check: sh guard missing at $SHG_ROOT/bin/sh"
+    has_guard_cap "$SHG_ROOT/bin/sh" || die "post-check: sh guard capability missing"
+fi
 if [ -z "$SHG_ROOT" ]; then
     # Root bypasses the AT_SECURE gate: benign commands pass through and
     # destructive commands are still blocked. Non-root runtime behavior is
     # covered by the installed QEMU suite, not this root-only transaction.
-    status_code=0
-    "$BASH_PATH" -c 'echo shg-ok' >"$DEVNULL" 2>&1 || status_code=$?
-    [ "$status_code" -eq 0 ] || die "post-check: root bash -c status=$status_code (want 0 pass-through)"
-    status_code=0
-    probe="pk"; probe="${probe}ill x"
-    "$BASH_PATH" -c "$probe" >"$DEVNULL" 2>&1 || status_code=$?
-    [ "$status_code" -eq 1 ] || die "post-check: root destructive probe status=$status_code (want 1 blocked)"
+    for live in "$BASH_PATH" ${DASH_PATH:+"$DASH_PATH"}; do
+        probe_shell "$live" || die "post-check: $live failed its probes"
+    done
 fi
 
-DONE=1
+# 7. The new guard is live and verified. Drop the saved and obsolete files.
+trap - EXIT INT TERM
+guard_swap_finish || die "the new guard is active, but saved copies of the old files remain (.*.guard-old)"
+rm -f "$OLD_SCANNER_PATH"
+if [ -f "$LEGACY_REAL" ]; then
+    log "removing older $LEGACY_REAL"
+    chattr -i "$LEGACY_REAL" 2>"$DEVNULL" || warn "could not clear immutable on $LEGACY_REAL"
+    rm -f "$LEGACY_REAL"
+fi
+if [ -f "$LEGACY_DISTRIB" ] && [ "$LEGACY_DISTRIB" != "$DISTRIB_PATH" ]; then
+    log "removing older $LEGACY_DISTRIB"
+    rm -f "$LEGACY_DISTRIB"
+fi
 log "shell guard installed and verified"
