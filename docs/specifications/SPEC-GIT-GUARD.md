@@ -458,9 +458,9 @@ through the other sudo-gated porcelains, so gating rather than an unconditional
 block avoids a second stash grammar and the operation-classification gaps it
 would introduce. A root run is also classified mutating (REQ-GGUARD-175) so the
 per-invocation ownership lock and post-run reconcile cover the
-unlink/recreate. The non-root hint directs the operator to `sudo git stash`;
-agent alternatives remain the temporary worktree and `git diff` snapshot in
-`AGENTS.md`.
+unlink/recreate. The non-root hint gives agents the temporary worktree and
+`git diff` snapshot from `AGENTS.md`, and names `sudo git stash` only on the
+operator line.
 
 The one exception to the non-root denial is the snapshot Git forks *itself*
 during an operation the guard already allowed (REQ-GGUARD-183). Real Git runs
@@ -562,6 +562,26 @@ optional leading `-C <dir>` and exactly one full hex object ID refspec
 direct raw-object-ID `fetch` stay blocked for every user, including root.
 No environment variable is consulted.
 
+`worktree` is decided by its verb (REQ-GGUARD-241/242):
+
+| Verb | Agent | Root |
+|------|-------|------|
+| `list`, `lock`, `unlock`, `move` | allowed | allowed |
+| `add` | allowed | allowed |
+| `add -f` | blocked | blocked |
+| `remove`, `prune`, `repair` | blocked | allowed |
+| any other verb | blocked | blocked |
+
+`add` works in repositories inside the workspace scope. Real Git runs there as
+`wsgit`, so the parent of the new path must be writable by `wsgit`; `/tmp` is.
+Outside that scope the guard attests no parent, and the children Git forks for
+`add` stay blocked. The children run inside the new, still empty worktree, and
+SPEC-GIT-WSGIT 7.5 describes how the guard verifies that. The H4 rule still
+applies: a worktree outside the workspace root whose repository has a
+provisioned remote cannot `commit` or `push`. G37 commits from `/tmp` only
+because its fixture has a local-path remote. Policy files are
+root-owned in a linked worktree as they are in the main checkout.
+
 For every otherwise-allowed push, the guard parses `/proc/self/stat` by finding
 the final `)` of `comm` and then treating the following state token as absolute
 field 3. `pgrp` is relative index 2 and `tpgid` is relative index 5. A positive
@@ -573,20 +593,27 @@ never downgraded to a warning.
 
 ### 4.1 Failure Report Delivery
 
-Policy block messages use this exact ASCII grammar:
+Policy block messages use this labelled layout (REQ-GGUARD-111, amended
+2027-01-01):
 
 ```text
-BLOCKED: ts=<RFC3339-UTC-Z>|reason=<encoded>|argc=<decimal>|arg0=<encoded>|...|argN=<encoded>
-hint=<encoded>
+BLOCKED: <command> (<timestamp>)
+  -> Reason: <policy form and why it is denied>
+  -> Instead: <first allowed step>
+              <further steps, one per line>
+  -> Operator only: <root-only route, when one exists>
 ```
 
-The second line ends with exactly one newline; there are no other bytes. `argc`
-counts exact process arguments including `argv[0]`, and contiguous `arg0..argN`
-preserves empty arguments and boundaries. Encoded fields use §7.1's canonical
-uppercase `%HH` value encoding, including its unreserved ASCII set. The formatter
-never uses lossy conversion, joined argv, shell quoting, ANSI sequences,
-localization, masking, omission, hashing, or truncation. The fixed timestamp is
-UTC `YYYY-MM-DDTHH:MM:SSZ`.
+The report is written for people. `git-guard/src/guidance/mod.rs` owns the hint
+wording and the renderer. The command is the argv joined with spaces. Characters
+outside printable ASCII are shown as escapes (`\n`, `\u{1b}`), so caller text
+cannot add a report line or send a terminal control sequence. Nothing is masked
+or truncated. Byte-exact argv evidence belongs to the audit record (§7.1).
+
+Suggested commands are written in backticks. Tests run each suggested Git
+command through the policy engine as the calling user and fail if it blocks.
+Steps before the operator line never mention `sudo`.
+
 If the signed system time cannot be represented in that grammar, formatting
 returns a typed failure under REQ-GGUARD-110/092 rather than fabricating the Unix
 epoch or emitting a malformed block/audit record; the policy denial still stands.
@@ -601,8 +628,10 @@ SANITIZED: ts=<RFC3339-UTC-Z>|subcommand=<name>|drops=<decimal>|drop0=<encoded>|
 One final newline and no other bytes. `drops` counts removed argv tokens; one
 removed token per `dropK` field, exact original bytes, original order;
 `argc`/`argK` carry the complete pre-strip argv with empty arguments and
-boundaries preserved. Encoding, timestamp, and formatter rules are identical
-to `BLOCKED:` above, and the same immutable-evidence-object discipline
+boundaries preserved. Values use §7.1's canonical uppercase `%HH` encoding and
+the timestamp is UTC `YYYY-MM-DDTHH:MM:SSZ`; lossy conversion, shell quoting,
+masking, and truncation are forbidden. The same immutable-evidence-object
+discipline
 applies so terminal and audit destinations cannot diverge. There is no hint
 line and no exit-code change: delivery follows this section's stderr and
 distinct-terminal rules, and real Git's outcome propagates unchanged under
@@ -612,8 +641,7 @@ with no execution (REQ-GGUARD-045).
 The first block in §4's ordered decision engine supplies the sole reason and
 hint; later matching checks do not run.
 The reason names the exact compiled policy and blocked form. The hint is
-policy-owned static data, except for encoded evidence fields, and cannot contain
-unencoded caller bytes. It does not recommend an action blocked in the same
+policy-owned static data and cannot contain caller bytes. It does not recommend an action blocked in the same
 caller/repository context. Where an alternative depends on root authority,
 repository state, or another precondition, the text states that condition and
 does not promise success. Hints are displayed as data and are never passed to a

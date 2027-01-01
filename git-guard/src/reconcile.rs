@@ -111,6 +111,11 @@ pub fn run(git_dir: &Path) -> Vec<String> {
     if !in_scope(&toplevel) {
         return drift;
     }
+    // REQ-GGUARD-242: same worktree root as gitdir::lock_at.
+    let Some(toplevel) = crate::worktree_add::worktree_root(git_dir) else {
+        drift.push(format!("{}: worktree path unreadable", git_dir.display()));
+        return drift;
+    };
     reconcile_config_policy(&toplevel, &mut drift);
     reconcile_locked_paths(&toplevel, &mut drift);
     // Same root rule as gitdir::lock_at: root is exempt from the ownership

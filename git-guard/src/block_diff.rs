@@ -42,13 +42,13 @@ pub(crate) fn check(subcommand: &str, argv_os: &[OsString]) -> Result<(), GuardE
         if no_index && is_long_abbrev(&s, "no-index", 4) {
             return Err(GuardError::Blocked {
                 reason: "git diff --no-index (reads paths outside the repository)".into(),
-                hint: "Diff tracked paths only; --no-index bypasses repository scope".into(),
+                hint: crate::guidance::NO_INDEX.into(),
             });
         }
         if output && is_long_abbrev(&s, "output", 2) {
             return Err(GuardError::Blocked {
                 reason: format!("git {} --output (writes an arbitrary path)", subcommand),
-                hint: "Use ordinary stdout redirection to an agent-owned path".into(),
+                hint: crate::guidance::OUTPUT.into(),
             });
         }
     }

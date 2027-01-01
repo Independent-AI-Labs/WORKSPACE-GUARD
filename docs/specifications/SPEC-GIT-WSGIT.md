@@ -879,6 +879,23 @@ The mechanism is now:
 5. **Fail closed.** A brokered request without an attested parent authorizes
    nothing. Typed invocations keep the `/proc` parent probe.
 
+**New worktrees (REQ-GGUARD-241).** `git worktree add` forks `update-ref` or
+`symbolic-ref`, then `reset --hard --no-recurse-submodules`. It names the new
+worktree only through `GIT_DIR` and runs the children from the caller's
+directory. The broker drops `GIT_DIR`, so an ordinary request would resolve to
+the caller's checkout and the reset would destroy uncommitted work there.
+
+The client therefore reports `GIT_DIR` as `WORKSPACE_GUARD_GIT_DIR_HINT`.
+`worktree_add::resolve_target` accepts it only for a direct child of a launched
+`worktree` Git, only for the exact argv shapes, and only when it names a new and
+empty worktree of the same repository. The policy child then enters that
+worktree before the engine runs. `worktree` is not a general parent: the
+attestation carries its own scope and satisfies no other exemption.
+
+`worktree_add::worktree_root` also gives `gitdir::lock_at` and `reconcile` the
+checkout that belongs to a linked git dir, so `config/*.yaml` and the other
+policy files are locked there (REQ-GGUARD-242).
+
 Residual, unchanged from the original design: the exemptions trust every direct
 child of the sealed Git. In scope those children are the capless exec client,
 the capless hook client, and whatever Git execs as `wsgit` with an empty
@@ -1156,6 +1173,7 @@ attack surface register:
 | G33 | an approved porcelain's index/object plumbing child is authorized structurally, and a caller-typed one stays blocked (7.5, REQ-GGUARD-236) | IMPLEMENTED: `internal_plumbing_approved` requires a sealed Git parent running stash/merge/rebase/am/pull; the config block list is unchanged |
 | G34 | a structural parent probe resolves the requesting client's parentage under the broker (7.5, REQ-GGUARD-237) | SUPERSEDED by G36: the client pid came from `SO_PEERCRED`, which names the guard on a socketpair, so the 064/183/184 exemptions stayed dead through the frontend |
 | G36 | the guard that launched Git attests a brokered child's parent; a non-root non-fast-forward merge completes in scope and typed `stash`/plumbing verbs stay blocked (7.5, REQ-GGUARD-239) | IMPLEMENTED: `SCM_CREDENTIALS` sender, `bind_launched` direct-child check, `SealedParent::attest` repository binding. Unit evidence green in both feature modes. The G36 block of `e2e-wsgit-surfaces.sh` PASSED on 2026-12-27 in a QEMU guest (git 2.43.0), run on its own: clean and dirty merges, diverged `pull --rebase` that transfers its own objects (REQ-GGUARD-240), typed verbs blocked. It has NOT passed inside `make test-vm-guard`, which stops at earlier gates (RESEARCH-GIT-EXEC-PATH-2026-12 section 20.6) |
+| G37 | an agent adds, edits, commits in and moves linked worktrees in scope, and sets and clears a worktree lock; uncommitted work in the main checkout survives; policy files are locked in the worktree; typed `reset`/`update-ref`/`symbolic-ref` stay blocked; root removes and prunes (7.5, REQ-GGUARD-241/242) | PASS: `scripts/podman/e2e-worktree.sh` passed on 2027-01-01 in a QEMU guest (git 2.43.0) as part of `e2e-host-exec.sh`, which then stops at the open G9 break. G36 passed again in the same guest. `make test-vm-guard` itself still stops earlier, at the shell-guard install (RESEARCH-GIT-EXEC-PATH-2026-12 section 20.6) |
 | G35 | a policy directory is claimed at the directory, so a root-owned policy file cannot be unlinked and recreated by the agent (4.4.2, REQ-GGUARD-238, S21) | IMPLEMENTED: `POLICY_DIR_PATHS` compiled from `policy_dir_paths` drives `gitdir::lock_at`, `gitacl::own_worktree_acls` and reconcile; deployed `0fd6e19`. Live agent probe over 33 repositories: 33 directories `root:root 0755`, 0 directory holes, 0 file holes, 33 create probes refused, 27 non-policy entries still editable, fresh clone protected. Executing unlink probe: `rm` of a root-owned `0644` policy file carrying **no immutable flag** returned `Permission denied` and the file survived, so the refusal is the directory permission alone; a control unlink in an agent-writable directory succeeded. `bb44d19` moves the ownership split and ACL walk after every ownership claim, so a fresh clone is also editable in one pass: template, subdirectory, source tree and Makefile verified editable with no second invocation, and 35 existing repositories healed |
 
 Evidence: `make test-vm-guard`, disposable QEMU guest, 12 vCPU / 12g, exit 0,
@@ -1189,9 +1207,10 @@ passing run above.
    was unreachable. `resolve_worktree` plus `lock_at` now pass the caller's
    worktree, and the gitfile is owned as a `0o644` root policy file.
 
-`git worktree add` still cannot complete: it forks `reset --hard`, which the
-guard blocks for every user by design. That control was not weakened. G10
-constructs the gitfile directly instead.
+When these gates were built, `git worktree add` could not complete, because it
+forks `reset --hard`. REQ-GGUARD-241 resolved that on 2027-01-01 without
+unblocking the typed verb (7.5, G37). G10 still constructs the gitfile directly,
+because it needs an agent-owned, world-writable one.
 
 ### 15.2 Why G14 is only partially proven
 

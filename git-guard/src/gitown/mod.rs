@@ -199,7 +199,12 @@ pub fn check(git_dir: &Path, wsgit: Uid) -> Vec<String> {
                 if meta.st_uid() != 0 {
                     drift.push(format!("{}: policy path is not root-owned", path.display()));
                 }
-                if crate::reconcile::immutable_flag(&path) != Some(true) {
+                // REQ-GGUARD-242: Git creates a linked worktree's pointers at
+                // run time, after the installer sealed the repository. They
+                // stay root-owned; only the seal is not required.
+                let pointer = matches!(name.as_str(), "commondir" | "gitdir")
+                    && crate::worktree_add::is_linked_git_dir(git_dir);
+                if !pointer && crate::reconcile::immutable_flag(&path) != Some(true) {
                     drift.push(format!(
                         "{}: policy path is not sealed immutable; repair: sudo make deploy-guard",
                         path.display()

@@ -356,5 +356,5 @@ pub fn apply_agent_hardened_git_env(cmd: &mut std::process::Command, privileged:
 }
 
 #[cfg(test)]
-#[path = "agent_identity/tests.rs"]
+#[path = "exec/agent_identity_tests.rs"]
 mod tests;

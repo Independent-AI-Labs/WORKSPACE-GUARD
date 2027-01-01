@@ -458,7 +458,7 @@ privilege boundary failure, but its authority is bounded by the capability set.
 | REQ-GGUARD-103 | §2.2-2.3, §8.6 | Critical exit-3 verification/supervision work tracked |
 | REQ-GGUARD-104 | §6.1-6.4, §7.1-7.4, §8.7 | Critical typed exit-4 dispatch and fail-closed helper work tracked |
 | REQ-GGUARD-110 | §4.1, §8.7 | Critical shared delivery and terminal-identity work tracked |
-| REQ-GGUARD-111 | §4.1, §7.1 | Critical canonical formatter/evidence-object work tracked |
+| REQ-GGUARD-111 | §4.1, §7.1 | Readable report enforced (`guidance/mod.rs`); evidence-object work tracked |
 | REQ-GGUARD-112 | §4.1, §5.6, §7.1-7.2, §8.7 | Critical typed warning/write-failure work tracked |
 | REQ-GGUARD-113 | §4.1, §5.5, §5.7, §6.2, §8.5-8.7 | Critical stream ownership/framing/write-failure work tracked |
 | REQ-GGUARD-120 | §8.4-8.5 | Critical profile/linker/final-ELF/install verification work tracked |

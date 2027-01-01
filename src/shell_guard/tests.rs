@@ -12,6 +12,27 @@ fn excerpt_marks_matching_line_with_context() {
 }
 
 #[test]
+fn labelled_hints_become_separate_report_lines() {
+    assert_eq!(
+        report::guidance("why. Instead: do x. Operator: sudo y"),
+        "  -> Reason: why.\n  -> Instead: do x.\n  -> Operator only: sudo y"
+    );
+    assert_eq!(report::guidance("plain"), "  -> Hint: plain");
+}
+
+#[test]
+fn script_source_reports_give_a_cause_and_next_step() {
+    for (text, id) in [
+        (report::fd_block_report("/f", "T"), "fd-script-source"),
+        (report::unreadable_report("/f", "T"), "script-unreadable"),
+    ] {
+        for part in [id, "-> Reason: ", "-> Instead: ", "-> Origin: "] {
+            assert!(text.contains(part), "missing {part:?} in: {text}");
+        }
+    }
+}
+
+#[test]
 fn fd_path_classification() {
     assert!(fd::is_fd_path("/proc/self/fd/3"));
     assert!(fd::is_fd_path("/dev/fd/63"));

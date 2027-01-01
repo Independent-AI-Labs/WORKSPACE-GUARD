@@ -1,5 +1,5 @@
 use crate::sanitize::ConfigSpan;
-use crate::{GuardError, ABBREV_CANDIDATES, ABBREV_PREFERRED};
+use crate::{guidance, GuardError, ABBREV_CANDIDATES, ABBREV_PREFERRED};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
@@ -198,14 +198,14 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
                 // that real Git rejects.
                 "--no-verify" => {
                     return Err(GuardError::Blocked {
-                        reason: "--no-verify flag".into(),
-                        hint: "Remove --no-verify: hooks enforce policy".into(),
+                        reason: "--no-verify flag skips the hooks that enforce policy".into(),
+                        hint: guidance::NO_VERIFY.into(),
                     });
                 }
                 "--upload-pack" | "--receive-pack" | "--exec" => {
                     return Err(GuardError::Blocked {
-                        reason: format!("dangerous flag: {}", arg_str),
-                        hint: "Remove this flag: it enables arbitrary command execution".into(),
+                        reason: format!("dangerous flag: {arg_str} can run an arbitrary command"),
+                        hint: guidance::EXEC_FLAG.into(),
                     });
                 }
                 // `--config-env` is the real global option; the value is
@@ -223,8 +223,8 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
                 {
                     let flag_name = s.split('=').next().unwrap_or(s);
                     return Err(GuardError::Blocked {
-                        reason: format!("dangerous flag: {}", flag_name),
-                        hint: "Remove this flag: it enables arbitrary command execution".into(),
+                        reason: format!("dangerous flag: {flag_name} can run an arbitrary command"),
+                        hint: guidance::EXEC_FLAG.into(),
                     });
                 }
                 s if state.subcommand.is_none() && s.starts_with("--config-env=") => {
@@ -339,7 +339,7 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
             if state.subcommand.as_deref() == Some("rebase") && arg[1..].contains(&b'x') {
                 return Err(GuardError::Blocked {
                     reason: "git rebase -x/--exec (runs an arbitrary command per commit)".into(),
-                    hint: "Remove --exec/-x: it enables arbitrary command execution".into(),
+                    hint: guidance::REBASE_EXEC.into(),
                 });
             }
             // REQ-GGUARD-030: a bundled short value-taker ending the token
@@ -443,9 +443,22 @@ pub fn parse_args(argv: &[&[u8]]) -> Result<ArgState, GuardError> {
         })
         .unwrap_or(false);
     if no_verify_sub && !state.no_verify_short_idxs.is_empty() {
+        // A blocked subcommand stays blocked without -n, so point at its
+        // own alternatives rather than at dropping the flag.
+        let flag = "-n flag (short form of --no-verify)";
+        let (reason, hint) = match state.subcommand.as_deref().and_then(guidance::subcommand) {
+            Some(g) => (
+                format!("{flag}; the subcommand is also blocked: {}", g.why),
+                g.hint,
+            ),
+            None => (
+                format!("{flag} skips the hooks that enforce policy"),
+                guidance::NO_VERIFY,
+            ),
+        };
         return Err(GuardError::Blocked {
-            reason: "-n flag (short form of --no-verify)".into(),
-            hint: "Remove -n: hooks enforce policy (commit/am)".into(),
+            reason,
+            hint: hint.into(),
         });
     }
 

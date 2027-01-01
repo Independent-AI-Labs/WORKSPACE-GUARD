@@ -580,7 +580,7 @@ guard-%: ## Canonical guard operator intents (see docs/OPERATOR.md)
 # ';' so values may contain spaces; list fields use brackets (paths=[a,b]).
 
 YAML_EDIT := /usr/bin/workspace-yaml-edit
-export FILE KEY NEW_KEY FIELDS VALUE EXPECT_SHA256 BLOCK
+export FILE KEY NEW_KEY FIELDS VALUE EXPECT_SHA256 BLOCK MATCH FIELD
 
 .PHONY: build-yaml-edit install-yaml-edit
 build-yaml-edit: ## Build workspace-yaml-edit release binary (ROOT)
@@ -599,7 +599,7 @@ install-yaml-edit: ## REMOVED - use deploy-guard
 # YAML recipes use the same guarded interpreter as all other automation.
 YAML_SH := $(SCRIPT_BASH)
 
-.PHONY: yaml-add yaml-add-block yaml-map-add yaml-remove yaml-set yaml-bootstrap yaml-unset yaml-remove-comment yaml-delete yaml-get yaml-list yaml-validate yaml-check yaml-format
+.PHONY: yaml-add yaml-add-block yaml-map-add yaml-remove yaml-set yaml-set-item yaml-bootstrap yaml-unset yaml-remove-comment yaml-delete yaml-get yaml-list yaml-validate yaml-check yaml-format
 yaml-add: ## Append a list entry: make yaml-add FILE=.. KEY=.. FIELDS="hook=x;paths=[a]" (ROOT)
 	"$(YAML_SH)" -c 'if [ "$$(id -u)" != "0" ]; then \
 		echo "ERROR: yaml-add needs root: sudo make yaml-add" >&2; exit 1; \
@@ -632,6 +632,12 @@ yaml-set: ## Set a scalar: make yaml-set FILE=.. KEY=.. VALUE=.. (ROOT)
 		echo "ERROR: yaml-set needs root: sudo make yaml-set" >&2; exit 1; \
 	fi'
 	"$(YAML_SH)" -c '"$(YAML_EDIT)" set "$$FILE" "$$KEY" "$$VALUE" $(YAML_FLAGS)'
+
+yaml-set-item: ## Set one list item's field: make yaml-set-item FILE=.. KEY=.. MATCH="id=x" FIELD=.. VALUE=.. (ROOT)
+	"$(YAML_SH)" -c 'if [ "$$(id -u)" != "0" ]; then \
+		echo "ERROR: yaml-set-item needs root: sudo make yaml-set-item" >&2; exit 1; \
+	fi'
+	"$(YAML_SH)" -c '"$(YAML_EDIT)" set-item "$$FILE" "$$KEY" "$$MATCH" "$$FIELD" "$$VALUE" $(YAML_FLAGS)'
 
 yaml-bootstrap: ## Create a top-level scalar: make yaml-bootstrap FILE=.. KEY=.. VALUE=.. (ROOT)
 	"$(YAML_SH)" -c 'if [ "$$(id -u)" != "0" ]; then \

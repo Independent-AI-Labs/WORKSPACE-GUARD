@@ -5,7 +5,7 @@
 //! argument-level authorship and author-date overrides for non-root.
 
 use crate::args::ArgState;
-use crate::GuardError;
+use crate::{guidance, GuardError};
 
 /// Scan the tokens following a `commit` subcommand and record amendment
 /// (`REQ-GGUARD-054`) and attribution overrides (`REQ-GGUARD-056`).
@@ -45,20 +45,20 @@ pub fn check_commit_attribution(state: &ArgState, operator_root: bool) -> Result
     }
     if state.has_amend {
         return Err(GuardError::Blocked {
-            reason: "git commit --amend".into(),
-            hint: "Amends rewrite history: agent commits are forward-only. Operators may amend via sudo.".into(),
+            reason: "git commit --amend (non-root denied) rewrites history".into(),
+            hint: guidance::AMEND.into(),
         });
     }
     if state.has_author_override {
         return Err(GuardError::Blocked {
             reason: "git commit author override (--author/--reset-author/-C/-c/--reuse-message/--reedit-message)".into(),
-            hint: "Commit authorship is fixed per user by the guard; do not override or reuse another author. Operators may use sudo.".into(),
+            hint: guidance::AUTHOR.into(),
         });
     }
     if state.has_author_date_override {
         return Err(GuardError::Blocked {
             reason: "git commit --date (author date override)".into(),
-            hint: "Backdating commits is forbidden for non-root; omit --date or let the guard timestamp it. Operators may use sudo.".into(),
+            hint: guidance::DATE.into(),
         });
     }
     Ok(())

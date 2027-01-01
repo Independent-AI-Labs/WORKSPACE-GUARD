@@ -855,3 +855,26 @@ STUB
     rg -qF 'an_unattested_brokered_request_authorizes_nothing' "$t"
     rg -qF 'repo_scope_binds_the_request_to_the_parent_repository' "$t"
 }
+
+@test "regression: worktree add children run only inside a new, empty worktree" {
+    # REQ-GGUARD-241. Git names the new worktree only through GIT_DIR, which the
+    # broker drops. Without the validated hint, `reset --hard` would resolve to
+    # the caller's checkout and destroy uncommitted work.
+    local e="$GUARD_ROOT/git-guard/src/execbroker/mod.rs"
+    rg -qF 'crate::worktree_add::resolve_target(&req.argv, &req.env, gd)' "$e"
+    rg -qF 'if chdir(&wt.root).is_err() {' "$e"
+    # The hint never reaches real Git, and `worktree` is not a general parent.
+    run rg -n 'GIT_DIR_HINT' "$e"
+    assert_failure
+    run rg -n '^    "worktree",' "$GUARD_ROOT/git-guard/src/lineage.rs"
+    assert_failure
+    # Both ends agree on the hint name.
+    rg -qF '"WORKSPACE_GUARD_GIT_DIR_HINT"' "$GUARD_ROOT/git-guard/src/execbroker/worktree_add.rs"
+    rg -qF '"WORKSPACE_GUARD_GIT_DIR_HINT"' "$GUARD_ROOT/src/exec_client/main.rs"
+    # The typed verbs stay on the block list, and the guest gate is wired in.
+    local y="$GUARD_ROOT/config/git_guard_subcommands.yaml"
+    rg -qF '  - reset' "$y"
+    rg -qF '  - update-ref' "$y"
+    rg -qF '  - symbolic-ref' "$y"
+    rg -qF 'bash scripts/podman/e2e-worktree.sh' "$GUARD_ROOT/scripts/podman/e2e-host-exec.sh"
+}

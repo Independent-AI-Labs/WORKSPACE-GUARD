@@ -62,8 +62,8 @@ _g10="$_PROBE_ROOT/g10"
 install -d -m 0755 -o "$AGENT" -g "$AGENT" "$_g10"
 runuser -u "$AGENT" -- git -C "$_g10" init -q
 # A gitfile is a regular file holding `gitdir: <abs path>`, the shape Git
-# writes for a submodule or linked worktree. Constructed directly because
-# `worktree add` forks `reset --hard`, which the guard blocks for all users.
+# writes for a submodule or linked worktree. Constructed directly to control
+# its owner and mode; G37 (e2e-worktree.sh) covers a real `worktree add`.
 # Agent-owned and world-writable so root:root 0644 is a real transition.
 _g10_wt="$_PROBE_ROOT/g10-wt"
 install -d -m 0755 -o "$AGENT" -g "$AGENT" "$_g10_wt"

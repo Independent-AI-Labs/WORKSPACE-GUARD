@@ -22,6 +22,7 @@ pub enum Intent {
     MapAdd,
     Remove,
     Set,
+    SetItem,
     Bootstrap,
     Unset,
     RemoveComment,
@@ -59,6 +60,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
         Some("map-add") => Intent::MapAdd,
         Some("remove") => Intent::Remove,
         Some("set") => Intent::Set,
+        Some("set-item") => Intent::SetItem,
         Some("bootstrap") => Intent::Bootstrap,
         Some("unset") => Intent::Unset,
         Some("remove-comment") => Intent::RemoveComment,
@@ -97,6 +99,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let need = match intent {
         Intent::Add | Intent::AddBlock | Intent::Remove => 3,
         Intent::MapAdd => 4,
+        Intent::SetItem => 5,
         Intent::Set | Intent::Bootstrap => 3,
         Intent::Unset | Intent::RemoveComment => 2,
         Intent::Delete => 1,
@@ -113,6 +116,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
         Intent::AddBlock => positional.len() == 3,
         Intent::Add | Intent::Remove => positional.len() >= 3,
         Intent::MapAdd => positional.len() >= 4,
+        Intent::SetItem => positional.len() == 5,
         Intent::List => positional.len() <= 2,
         Intent::Set | Intent::Bootstrap => positional.len() == 3,
         Intent::Unset | Intent::RemoveComment | Intent::Get => positional.len() == 2,
@@ -152,6 +156,11 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
             Some(positional[2].clone()),
         ),
         Intent::MapAdd => (Some(positional[1].clone()), positional[3..].to_vec(), None),
+        Intent::SetItem => (
+            Some(positional[1].clone()),
+            vec![positional[2].clone()],
+            Some(positional[4].clone()),
+        ),
         Intent::Set | Intent::Bootstrap => (
             Some(positional[1].clone()),
             Vec::new(),
@@ -165,10 +174,11 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
         Intent::Validate => (None, Vec::new(), None),
         Intent::Check | Intent::Format => (None, Vec::new(), None),
     };
-    let new_key = if intent == Intent::MapAdd {
-        positional.get(2).cloned()
-    } else {
-        None
+    // The entry key for map-add, the field name for set-item.
+    let new_key = match intent {
+        Intent::MapAdd => positional.get(2).cloned(),
+        Intent::SetItem => positional.get(3).cloned(),
+        _ => None,
     };
     Ok(Cli {
         intent,
@@ -250,6 +260,13 @@ pub(crate) fn audit(cli: &Cli, intent: &str) -> Result<(), String> {
         Intent::Set | Intent::Bootstrap | Intent::RemoveComment | Intent::AddBlock
     ) {
         format!("value={}", cli.value.clone().unwrap_or_default())
+    } else if cli.intent == Intent::SetItem {
+        format!(
+            "{};field={};value={}",
+            cli.specs.join(";"),
+            cli.new_key.clone().unwrap_or_default(),
+            cli.value.clone().unwrap_or_default()
+        )
     } else if cli.intent == Intent::Delete {
         format!("sha256={}", cli.expected_sha256.clone().unwrap_or_default())
     } else {
@@ -387,7 +404,13 @@ pub fn run_set(cli: &Cli) {
         let segs = match engine::resolve_segments(doc, dotted) {
             Some(s) => s,
             None if cli.create => {
-                return create_node(doc, original, dotted, &raw_value, cli.force_string);
+                return crate::admin::create_node(
+                    doc,
+                    original,
+                    dotted,
+                    &raw_value,
+                    cli.force_string,
+                );
             }
             None => fail(1, &format!("key not found: {dotted}")),
         };
@@ -401,41 +424,6 @@ pub fn run_set(cli: &Cli) {
         set_node(&mut expected, &segs, value.clone());
         splice::splice_set(original, &segs, &value).map(|out| (out, expected))
     });
-}
-
-/// Insert a previously absent leaf key under an existing mapping
-/// (`set --create`). The parent path must resolve to a block
-/// mapping; anything else fails closed.
-fn create_node(
-    doc: &Value,
-    original: &str,
-    dotted: &str,
-    raw_value: &str,
-    force_string: bool,
-) -> Transform {
-    let value = engine::typed_value(raw_value, force_string)?;
-    let (parent_dotted, leaf) = dotted
-        .rsplit_once('.')
-        .ok_or_else(|| format!("key not found: {dotted} (use bootstrap for top-level keys)"))?;
-    let parent_segs = engine::resolve_segments(doc, parent_dotted)
-        .ok_or_else(|| format!("parent key not found: {parent_dotted}"))?;
-    let parent = engine::scalar_at(doc, &parent_segs)
-        .map_err(|_| format!("parent key not found: {parent_dotted}"))?;
-    if parent.as_mapping().is_none() {
-        return Err(format!("parent is not a mapping: {parent_dotted}"));
-    }
-    let mut expected = doc.clone();
-    let mut node = &mut expected;
-    for seg in &parent_segs {
-        node = node
-            .as_mapping_mut()
-            .and_then(|m| m.get_mut(seg.as_str()))
-            .ok_or_else(|| format!("parent key not found: {parent_dotted}"))?;
-    }
-    node.as_mapping_mut()
-        .expect("parent checked")
-        .insert(leaf.to_string(), value.clone());
-    splice::splice_insert_map_key(original, &parent_segs, leaf, &value).map(|out| (out, expected))
 }
 
 pub(crate) type Transform = Result<(String, Value), String>;
@@ -495,6 +483,7 @@ pub(crate) fn mutate(cli: &Cli, op: &mut dyn FnMut(&Value, &str) -> Transform) {
         Intent::MapAdd => "map-add",
         Intent::Remove => "remove",
         Intent::Set => "set",
+        Intent::SetItem => "set-item",
         Intent::Bootstrap => "bootstrap",
         Intent::Unset => "unset",
         Intent::RemoveComment => "remove-comment",

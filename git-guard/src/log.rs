@@ -36,7 +36,7 @@ pub fn block(reason: &str, hint: &str, cmd: &str) -> ! {
 
     let uid = getuid().as_raw();
 
-    let msg = format!("BLOCKED: {} ({})\n  -> Hint: {}", cmd, ts, hint);
+    let msg = crate::guidance::render(cmd, &ts, reason, hint);
 
     match block_msg_sink() {
         crate::sanitize::SanitizedSink::Liveaudit => {

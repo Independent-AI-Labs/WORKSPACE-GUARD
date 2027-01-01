@@ -36,6 +36,7 @@ mod gitacl;
 mod gitdir;
 #[cfg(feature = "capability-mode")]
 mod gitown;
+mod guidance;
 #[cfg(feature = "capability-mode")]
 mod hookbroker;
 mod lineage;
@@ -46,6 +47,8 @@ mod sanitize;
 #[cfg(feature = "capability-mode")]
 mod sealed_repo;
 mod vendored;
+#[cfg(feature = "capability-mode")]
+use execbroker::worktree_add;
 mod wsgit;
 mod wsroot;
 

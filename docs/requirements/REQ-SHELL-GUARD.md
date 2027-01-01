@@ -302,8 +302,9 @@ handled by `make deploy-guard`.
   residual risk (SPEC-SHELL-GUARD §16).
 
 - **REQ-SHG-306**: The block message shall include the blocked
-  command, the matched policy rule, a timestamp (ISO 8601), and a
-  hint for the correct alternative, written to both stderr and
+  command, the matched policy rule, a timestamp (ISO 8601), the reason
+  for the block, and an allowed next step. A root-only route shall be
+  labelled as operator only. The message is written to both stderr and
   `/dev/tty` (if openable) so it survives `> /dev/null 2>&1`.
 
 - **REQ-SHG-307**: Invocation of any shell binary OTHER than the
@@ -352,8 +353,9 @@ handled by `make deploy-guard`.
 - **REQ-SHG-311**: The block message for REQ-SHG-308/309/310 shall
   name the matched suppression rule and carry a remediation hint
   from the policy entry, e.g.:
-  `BLOCKED: bash -c 'make check 2>&1 | tail -5' (output-suppression: pipe to 'tail') (<ts>)`
-  `  -> Hint: run without truncation; write long output to a file and read it with offset/limit`
+  `BLOCKED: bash -c 'make check 2>&1 | tail -5' (suppress-pipe) (<ts>)`
+  `  -> Reason: cutting output off can hide errors.`
+  `  -> Instead: run the command without the pipe; ...`
 
 - **REQ-SHG-312**: Every policy pattern shall carry a `scope` field
   (`command` | `script` | `untrusted-script` | `both`, default `both`) selecting the

@@ -23,6 +23,7 @@ mod install;
 mod ops;
 mod query;
 mod schema;
+mod set_item;
 mod shape;
 mod splice;
 mod target;
@@ -36,6 +37,7 @@ fn usage() -> ! {
          workspace-yaml-edit map-add  <file> <map-key> <new-key> <field-spec>... [--dry-run]\n  \
          workspace-yaml-edit remove   <file> <list-key> <field-spec>... [--dry-run] [--allow-no-match]\n  \
          workspace-yaml-edit set      <file> <dotted.key> <value> [--string] [--create] [--dry-run]\n  \
+         workspace-yaml-edit set-item <file> <list-key> <match-field=value> <field> <value> [--string] [--dry-run]\n  \
          workspace-yaml-edit bootstrap <file> <top-level-key> <value> [--string] [--dry-run]\n  \
          workspace-yaml-edit unset    <file> <dotted.path> [--dry-run]\n  \
          workspace-yaml-edit remove-comment <file> <exact-comment-text> [--dry-run]\n  \
@@ -59,6 +61,7 @@ fn main() {
         ops::Intent::MapAdd => admin::run_map_add(&cli),
         ops::Intent::Remove => ops::run_remove(&cli),
         ops::Intent::Set => ops::run_set(&cli),
+        ops::Intent::SetItem => set_item::run(&cli),
         ops::Intent::Bootstrap => admin::run_bootstrap(&cli),
         ops::Intent::Unset => admin::run_unset(&cli),
         ops::Intent::RemoveComment => admin::run_remove_comment(&cli),

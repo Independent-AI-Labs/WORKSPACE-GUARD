@@ -94,6 +94,7 @@ workspace-yaml-edit add-block <file> <list-key> <block-file>     (ROOT)
 workspace-yaml-edit map-add  <file> <map-key> <new-key> <field-spec>... (ROOT)
 workspace-yaml-edit remove   <file> <list-key> <field-spec>...   (ROOT)
 workspace-yaml-edit set      <file> <dotted.key> <value>         (ROOT)
+workspace-yaml-edit set-item <file> <list-key> <match> <field> <value> (ROOT)
 workspace-yaml-edit bootstrap <file> <top-level-key> <value>      (ROOT)
 workspace-yaml-edit unset    <file> <dotted.path>                 (ROOT)
 workspace-yaml-edit remove-comment <file> <exact-comment-text>    (ROOT)
@@ -107,7 +108,7 @@ workspace-yaml-edit format   <file> [--dry-run]                   (ROOT)
 
 Flags: `--dry-run` (mutations, add-block, and format; print unified
 diff, no install, no root gate), `--allow-no-match` (remove only; no-match
-exits 0 instead of 3), `--string` (set only; force string typing),
+exits 0 instead of 3), `--string` (set, set-item, bootstrap; force string typing),
 `--create` (set only; insert an absent leaf key under an existing
 block-mapping parent, REQ-YE-205), and `--expected-sha256` (delete
 only; mandatory reviewed digest).
@@ -223,7 +224,7 @@ elsewhere.
 | 0 | ok |
 | 1 | transform, parse, or validation failure |
 | 2 | usage error, preflight failure, non-root caller, wrong key kind |
-| 3 | remove matched nothing |
+| 3 | remove or set-item matched nothing |
 | 4 | add would duplicate an existing entry |
 
 Error messages distinguish "key missing", "key is not a list", and
@@ -373,6 +374,27 @@ Only `--dry-run` is accepted. Audit records the block file path in the
 `value=` slot with intent `add-block`; the immutable-flag handling is
 the shared install path (section 6 step 8).
 
+### 4.11 set-item
+
+`remove` followed by `add` moves an item to the end of its list, which
+breaks ordered tables such as the shell guard's first-match rule list.
+`set-item <file> <list-key> <match> <field> <value>` (REQ-YE-207,
+`src/yaml_edit/set_item.rs`) edits one field in place:
+
+1. `<list-key>` must be a top-level sequence. `<match>` is one scalar
+   `name=value` spec and must select exactly one item (none: exit 3;
+   several: exit 2).
+2. `<field>` must already exist (exit 1) and be a scalar (exit 2). It
+   cannot be the match field (exit 2).
+3. The field's line is rewritten with the emitted scalar. The key
+   spelling, the dash, and a trailing comment are kept.
+4. Verify against an independently edited clone of the parsed document,
+   schema-validate, and install as in sections 4.4-4.5. A current value
+   that spans several lines fails verification (exit 1).
+
+A value containing `: ` needs `--string`. Audit records the match, the
+field, and the value.
+
 ---
 
 ## 5. Schema Registry (REQ-YE-301)
@@ -497,6 +519,7 @@ yaml-add-block: ## (ROOT) KEY=rules BLOCK=<file of one raw YAML mapping>
 yaml-map-add:  ## (ROOT) KEY=files NEW_KEY=path FIELDS="class=..;owner=.."
 yaml-remove:   ## (ROOT) FIELDS="hook=x;paths=[a]"
 yaml-set:      ## (ROOT) FILE=.. KEY=unit.threshold VALUE=80
+yaml-set-item: ## (ROOT) KEY=patterns MATCH="id=x" FIELD=hint VALUE=..
 yaml-bootstrap: ## (ROOT) FILE=.. KEY=top_level VALUE=123
 yaml-unset:    ## (ROOT) FILE=.. KEY='hooks[].safety'
 yaml-remove-comment: ## (ROOT) FILE=.. VALUE='exact comment text'

@@ -58,6 +58,21 @@ fn add_block_requires_exactly_a_block_file() {
 }
 
 #[test]
+fn set_item_parses_match_field_and_value() {
+    let args: Vec<String> = ["set-item", "p.yaml", "patterns", "id=x", "hint", "a = b"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let cli = ops::parse_cli(&args).expect("set-item parses");
+    assert_eq!(cli.intent, Intent::SetItem);
+    assert_eq!(cli.key.as_deref(), Some("patterns"));
+    assert_eq!(cli.specs, ["id=x"]);
+    assert_eq!(cli.new_key.as_deref(), Some("hint"));
+    assert_eq!(cli.value.as_deref(), Some("a = b"));
+    assert!(ops::parse_cli(&args[..5]).is_err());
+}
+
+#[test]
 fn deployed_ci_paths_are_rejected() {
     assert!(is_deployed_ci_path(Path::new(
         "/opt/workspace-ci/res/dependency-pins.yaml"

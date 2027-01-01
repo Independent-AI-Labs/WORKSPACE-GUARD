@@ -333,13 +333,31 @@ SPEC-BINARY-LOCK).
 
 ```
 BLOCKED: bash -c '<command>' (<rule>) (<ISO-8601-timestamp>)
-  → Hint: <alternative>
+  -> Reason: <why the rule exists>
+  -> Instead: <next step the caller may take>
+  -> Operator only: <root-only route, when one exists>
+  -> Offending excerpt:
+       <matching text>
+  -> Origin: <uid, cwd, and process chain>
 ```
 
-Written to both stderr and `/dev/tty` (if openable), matching the
-git guard format (SPEC-GIT-GUARD §4.1). Hints come from the policy
-YAML (per-entry `hint:` field), e.g. `pkill` → "use `kill <pid>` on
-the specific process instead".
+Written to both stderr and `/dev/tty` (if openable). The labels match
+the git guard layout (SPEC-GIT-GUARD §4.1). The text comes from the
+policy YAML. Each `hint:` is one line with inline labels:
+
+```text
+<why> Instead: <next step> Operator: <root-only route>
+```
+
+`report::guidance` splits it at ` Instead: ` and ` Operator: `. The
+operator part is optional. A hint without the `Instead:` label is
+printed whole as `-> Hint:`. Hints are changed in place with
+`yaml-set-item` (SPEC-YAML-EDIT 4.11), which keeps the rule order that
+first-match reporting depends on.
+
+Two reports are not rules and have fixed text: `fd-script-source` (a
+script delivered by pipe or descriptor) and `script-unreadable` (a path
+the guard cannot open). Both omit the excerpt.
 
 ### 6.2 kill Argument Matrix
 

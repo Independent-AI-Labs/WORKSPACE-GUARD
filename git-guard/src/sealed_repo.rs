@@ -42,9 +42,10 @@ pub fn sealed_repo_violation(
         return None;
     }
     Some(GuardError::Blocked {
-        reason: format!("sealed repository (immutable): git {}", subcommand),
-        hint: "Repository is sealed (chattr +i). Operator: use the installed release control plane"
-            .into(),
+        reason: format!(
+            "sealed repository (immutable): git {subcommand} is not available in this deployed copy"
+        ),
+        hint: crate::guidance::SEALED.into(),
     })
 }
 

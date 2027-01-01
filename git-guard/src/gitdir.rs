@@ -135,6 +135,14 @@ pub fn lock_at(git_dir: &Path, caller_worktree: Option<&Path>) -> Result<(), cra
     if !lock_in_scope(&toplevel) {
         return Ok(());
     }
+    // REQ-GGUARD-242: a linked git dir sits in `.git/worktrees`, which holds no
+    // checkout. Lock the policy files of the worktree it belongs to.
+    let toplevel = crate::worktree_add::worktree_root(git_dir).ok_or_else(|| {
+        crate::GuardError::GuardUnavailable(format!(
+            "cannot read the worktree path recorded in {}",
+            git_dir.display()
+        ))
+    })?;
 
     // A sealed git dir (chattr +i) is the operator's explicit no-write state,
     // e.g. the /opt/workspace-ci deployment mirror. Immutability is a stronger

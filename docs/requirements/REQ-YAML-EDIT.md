@@ -63,6 +63,8 @@ splitting). The replacement:
     entry matching ALL given field specs.
   - `set <file> <dotted.key> <value>`: set a scalar key, top-level or
     nested.
+  - `set-item <file> <list-key> <match> <field> <value>`: replace one
+    scalar field of the single list item that matches (REQ-YE-207).
   - `unset <file> <path>`: remove a mapping field addressed by an
     ordinary dotted path or a dotted path containing list wildcards.
   - `remove-comment <file> <text>`: remove every standalone YAML
@@ -229,6 +231,14 @@ splitting). The replacement:
   primitive already used by `set --create`; it does not introduce a
   general query language.
 
+- **REQ-YE-207**: `set-item` shall replace one existing scalar field of
+  exactly one list item, selected by one scalar `name=value` match on a
+  top-level list. Item order, sibling fields, and comments shall be
+  unchanged. No match shall exit 3; an ambiguous match, a block field, a
+  non-scalar match, or an attempt to change the match field shall exit 2;
+  a missing field or a multi-line current value shall exit 1. It never
+  adds fields or items.
+
 ---
 
 ## 4. Schema Registry and Validation (REQ-YE-300 series)
@@ -269,8 +279,8 @@ splitting). The replacement:
 
 ## 5. Sudo Gating (REQ-YE-400 series)
 
-- **REQ-YE-400**: `add`, `add-block`, `map-add`, `remove`, `set`, `bootstrap`,
-  `unset`, `remove-comment`, and `delete` shall refuse to mutate as
+- **REQ-YE-400**: `add`, `add-block`, `map-add`, `remove`, `set`, `set-item`,
+  `bootstrap`, `unset`, `remove-comment`, and `delete` shall refuse to mutate as
   non-root (exit 2). `list`, `get`, `validate`, and supported
   `--dry-run` transforms shall run as any user.
 
@@ -278,6 +288,7 @@ splitting). The replacement:
   `yaml-add FILE=.. KEY=.. FIELDS="a=b;c=[x,y]"`,
   `yaml-add-block FILE=.. KEY=.. BLOCK=<block-file>`,
   `yaml-map-add FILE=.. KEY=.. NEW_KEY=.. FIELDS="class=..;owner=.."`,
+  `yaml-set-item FILE=.. KEY=.. MATCH="id=x" FIELD=.. VALUE=..`,
   `yaml-remove`, `yaml-set`, `yaml-unset`, `yaml-remove-comment`,
   `yaml-delete`, `yaml-get`, `yaml-list`, `yaml-validate`. `FIELDS`
   shall be split on `;` (never on spaces)
@@ -286,8 +297,8 @@ splitting). The replacement:
   exit 1.
 
 - **REQ-YE-403** *(payload isolation, REQ-YE-900)*: The mutating recipes
-  shall read `FILE`, `KEY`, `NEW_KEY`, `VALUE`, `FIELDS`, `BLOCK`, and
-  `EXPECT_SHA256` from
+  shall read `FILE`, `KEY`, `NEW_KEY`, `VALUE`, `FIELDS`, `BLOCK`,
+  `MATCH`, `FIELD`, and `EXPECT_SHA256` from
   the exported environment at runtime and shall not interpolate their
   values into the scanned shell command text. A field or value that
   contains an interpreter alternation or an inline-shell spelling shall

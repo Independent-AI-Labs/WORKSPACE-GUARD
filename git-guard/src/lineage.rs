@@ -42,6 +42,8 @@ pub(crate) enum ParentScope {
     SameRepo,
     /// A repository inside it (a submodule). Operator root only.
     NestedRepo,
+    /// A new, still empty linked worktree of it (REQ-GGUARD-241).
+    NewWorktree,
 }
 
 /// A sealed real Git parent, attested by the guard that launched it.
@@ -63,6 +65,17 @@ impl SealedParent {
         let op = PARENT_OPS.iter().copied().find(|known| *known == op)?;
         let scope = repo_scope(request?, parent?, crate::is_config_privileged())?;
         Some(Self { op, scope })
+    }
+
+    /// Parent of a `worktree add` child. The caller has proven the sender is
+    /// a direct child of the `worktree` Git it forked and has validated the
+    /// new worktree. `worktree` is not in `PARENT_OPS`, so this scope is the
+    /// only one it can carry and it satisfies no other exemption.
+    pub(crate) fn new_worktree() -> Self {
+        Self {
+            op: "worktree",
+            scope: ParentScope::NewWorktree,
+        }
     }
 }
 
@@ -111,6 +124,13 @@ impl Issuer {
         #[cfg(not(feature = "capability-mode"))]
         let _ = brokered;
         Issuer::Typed
+    }
+
+    /// True only for a brokered child of `worktree add` aimed at the new
+    /// worktree. A typed invocation never qualifies.
+    #[cfg(feature = "capability-mode")]
+    pub(crate) fn creates_worktree(self) -> bool {
+        self == Issuer::Brokered(Some(SealedParent::new_worktree()))
     }
 
     /// True only when the issuer's parent is the sealed real Git running one

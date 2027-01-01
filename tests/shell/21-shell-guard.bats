@@ -815,6 +815,8 @@ line2" ]
     require_root_guard
     run shg /nonexistent/shg-script.sh
     [[ "$output" == *"BLOCKED"* ]]
+    [[ "$output" == *"script-unreadable"* ]]
+    [[ "$output" == *"Instead: check the path"* ]]
     [ "$status" -eq 1 ]
 }
 

@@ -166,16 +166,39 @@ pub fn flatten(text: &str) -> String {
     }
 }
 
-pub fn block_report(rule: &Rule, display: &str, excerpt: &str, ts: &str) -> String {
+/// Split a policy hint into report lines (SPEC-SHELL-GUARD 6.1):
+/// `<why> Instead: <next step> Operator: <root-only route>`. A hint
+/// without the `Instead: ` label is printed whole as `Hint`.
+pub fn guidance(hint: &str) -> String {
+    let (agent, operator) = match hint.split_once(" Operator: ") {
+        Some((a, o)) => (a, Some(o)),
+        None => (hint, None),
+    };
+    let mut out = match agent.split_once(" Instead: ") {
+        Some((why, step)) => format!("  -> Reason: {}\n  -> Instead: {}", why, step),
+        None => format!("  -> Hint: {}", agent),
+    };
+    if let Some(o) = operator {
+        out.push_str(&format!("\n  -> Operator only: {}", o));
+    }
+    out
+}
+
+fn rule_report(label: &str, rule: &Rule, display: &str, excerpt: &str, ts: &str) -> String {
     format!(
-        "BLOCKED: {} ({}) ({})\n  -> Hint: {}\n  -> Offending excerpt:\n{}\n  -> Origin: {}",
+        "{}: {} ({}) ({})\n{}\n  -> Offending excerpt:\n{}\n  -> Origin: {}",
+        label,
         display,
         rule.id,
         ts,
-        rule.hint,
+        guidance(rule.hint),
         excerpt,
         origin()
     )
+}
+
+pub fn block_report(rule: &Rule, display: &str, excerpt: &str, ts: &str) -> String {
+    rule_report("BLOCKED", rule, display, excerpt, ts)
 }
 
 /// A `report` rule logs and notifies but never terminates the command;
@@ -189,15 +212,7 @@ pub fn should_block(rule: &Rule) -> bool {
 /// sink (`report rule: <id>`), but execution continues unchanged. It is
 /// non-fatal by construction: it never returns an error and never exits.
 pub fn report_notice(rule: &Rule, display: &str, excerpt: &str, ts: &str) {
-    let msg = format!(
-        "REPORTED: {} ({}) ({})\n  -> Hint: {}\n  -> Offending excerpt:\n{}\n  -> Origin: {}",
-        display,
-        rule.id,
-        ts,
-        rule.hint,
-        excerpt,
-        origin()
-    );
+    let msg = rule_report("REPORTED", rule, display, excerpt, ts);
     eprintln!("{}", msg);
     if let Ok(tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
         let _ = writeln!(&tty, "{}", msg);
@@ -211,10 +226,24 @@ pub fn report_notice(rule: &Rule, display: &str, excerpt: &str, ts: &str) {
 /// fd/pipe-delivered script sources carry real content that never
 /// touches a regular file, so they must never execute unscanned.
 pub fn fd_block_report(path: &str, ts: &str) -> String {
+    source_report(path, "fd-script-source", FD_GUIDANCE, ts)
+}
+
+/// A script path the guard cannot open is never passed to the shell.
+pub fn unreadable_report(path: &str, ts: &str) -> String {
+    source_report(path, "script-unreadable", UNREADABLE_GUIDANCE, ts)
+}
+
+const FD_GUIDANCE: &str = "a script read from a pipe or file descriptor cannot be scanned. Instead: save it to a regular file, then run bash <file>.";
+const UNREADABLE_GUIDANCE: &str = "the script is missing, is a directory, or cannot be read, so it cannot be scanned. Instead: check the path and its permissions with ls -l <file>, correct them, then retry.";
+
+fn source_report(path: &str, id: &str, hint: &str, ts: &str) -> String {
     format!(
-        "BLOCKED: bash {} (fd-script-source) ({})\n  -> Hint: run the script from a regular file path; fd/pipe delivery is unscannable and is never executed (only sealed guard-staged memfd sources are accepted)\n  -> Origin: {}",
+        "BLOCKED: bash {} ({}) ({})\n{}\n  -> Origin: {}",
         path,
+        id,
         ts,
+        guidance(hint),
         origin()
     )
 }

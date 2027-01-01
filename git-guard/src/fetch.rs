@@ -77,7 +77,7 @@ fn validate_fetch_refspec(spec: &str) -> Result<(), GuardError> {
     let reject = |what: &str| -> Result<(), GuardError> {
         Err(GuardError::Blocked {
             reason: format!("git fetch: {} in refspec '{}'", what, spec),
-            hint: "Fetch refs by branch/tag name (e.g. git fetch origin main); raw object IDs and empty refspec sides are not allowed.".into(),
+            hint: crate::guidance::FETCH_REFSPEC.into(),
         })
     };
     if src.is_empty() {

@@ -232,6 +232,37 @@ EOF
     assert_output --partial "not a list"
 }
 
+@test "dry-run set-item rewrites one field of one list item" {
+    local f="$TEST_TMPDIR/rules.yaml"
+    printf 'rules:\n  - id: a\n    hint: old\n  - id: b\n    hint: old\n' > "$f"
+    run "$(_ye)" set-item "$f" rules id=b hint "use: new" --string --dry-run
+    assert_success
+    assert_output --partial "-    hint: old"
+    assert_output --partial "+    hint: 'use: new'"
+    assert_output --partial "   - id: b"
+    refute_output --partial "-  - id:"
+}
+
+@test "dry-run set-item fails closed on no match, ambiguity, and missing field" {
+    local f="$TEST_TMPDIR/rules.yaml"
+    printf 'rules:\n  - id: a\n    hint: x\n  - id: a\n    hint: y\n  - id: b\n' > "$f"
+    run "$(_ye)" set-item "$f" rules id=zzz hint new --dry-run
+    assert_equal "$status" 3
+    run "$(_ye)" set-item "$f" rules id=a hint new --dry-run
+    assert_equal "$status" 2
+    assert_output --partial "ambiguous"
+    run "$(_ye)" set-item "$f" rules id=b hint new --dry-run
+    assert_equal "$status" 1
+    assert_output --partial "field not found"
+}
+
+@test "dry-run set-item refuses a multi-line value" {
+    local f="$TEST_TMPDIR/rules.yaml"
+    printf 'rules:\n  - id: a\n    hint: first\n      second\n' > "$f"
+    run "$(_ye)" set-item "$f" rules id=a hint new --dry-run
+    assert_equal "$status" 1
+}
+
 @test "dry-run set rewrites a nested scalar with typing" {
     local f; f="$(_cov_fixture)"
     run "$(_ye)" set "$f" coverage_thresholds.min_coverage 95 --dry-run
@@ -493,6 +524,9 @@ EOF
     run make -C "$GUARD_ROOT" yaml-remove-comment FILE=nope.yaml VALUE=text
     assert_failure
     assert_output --partial "yaml-remove-comment needs root"
+    run make -C "$GUARD_ROOT" yaml-set-item FILE=nope.yaml KEY=k MATCH=id=x FIELD=f VALUE=v
+    assert_failure
+    assert_output --partial "yaml-set-item needs root"
     run make -C "$GUARD_ROOT" yaml-delete FILE=nope.yaml EXPECT_SHA256=00
     assert_failure
     assert_output --partial "yaml-delete needs root"

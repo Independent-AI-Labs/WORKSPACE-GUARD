@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::fs;
 
 use crate::{
-    args::ArgState, lineage::Issuer, GuardError, BLOCKED_BYPASS_VARS, BLOCKED_SUBCOMMANDS,
-    PROTECTED_BRANCHES, PROTECTED_BRANCH_PREFIXES, SUDO_GATED_SUBCOMMANDS,
+    args::ArgState, guidance, lineage::Issuer, GuardError, BLOCKED_BYPASS_VARS,
+    BLOCKED_SUBCOMMANDS, PROTECTED_BRANCHES, PROTECTED_BRANCH_PREFIXES, SUDO_GATED_SUBCOMMANDS,
 };
 
 #[path = "block/pathspec.rs"]
@@ -47,8 +47,11 @@ pub fn check_categories(
                 && crate::child::submodule_pin_checkout_allowed(argv_os, issuer);
             if !pin_checkout {
                 return Err(GuardError::Blocked {
-                    reason: format!("git {} ({})", subcommand, kind),
-                    hint: "Destructive checkout/switch is forbidden for all users".into(),
+                    reason: format!(
+                        "git {} ({}) overwrites uncommitted work; blocked for every user, including root",
+                        subcommand, kind
+                    ),
+                    hint: guidance::DISCARD.into(),
                 });
             }
         }
@@ -63,16 +66,10 @@ pub fn check_categories(
         let pin_checkout = crate::child::submodule_pin_checkout_allowed(argv_os, issuer);
         if !operator_root && !internal_stash_approved(subcommand, argv_os, issuer) && !pin_checkout
         {
-            return Err(GuardError::Blocked {
-                reason: format!(
-                    "sudo-gated subcommand: git {} (non-root denied)",
-                    subcommand
-                ),
-                hint: format!(
-                    "Run with sudo: 'sudo git {}' (root-only operation)",
-                    subcommand
-                ),
-            });
+            return Err(subcommand_block(
+                format!("sudo-gated subcommand: git {subcommand} (non-root denied)"),
+                subcommand,
+            ));
         }
     } else if BLOCKED_SUBCOMMANDS.contains(&subcommand) {
         // REQ-GGUARD-236: the index and object plumbing an approved porcelain
@@ -81,15 +78,32 @@ pub fn check_categories(
         if crate::child::internal_plumbing_approved(subcommand, argv_os, issuer) {
             return Ok(());
         }
-        return Err(GuardError::Blocked {
-            reason: format!("destructive subcommand: git {}", subcommand),
-            hint: format!(
-                "Use a non-destructive git command instead of {}",
-                subcommand
-            ),
-        });
+        // REQ-GGUARD-241: `worktree add` sets HEAD and fills an empty worktree.
+        #[cfg(feature = "capability-mode")]
+        if crate::worktree_add::child_approved(argv_os, issuer) {
+            return Ok(());
+        }
+        return Err(subcommand_block(
+            format!("destructive subcommand: git {subcommand} (blocked for every user)"),
+            subcommand,
+        ));
     }
     Ok(())
+}
+
+/// Denial of a whole subcommand: the policy category, then why, then the
+/// allowed alternatives for that subcommand.
+fn subcommand_block(category: String, subcommand: &str) -> GuardError {
+    match guidance::subcommand(subcommand) {
+        Some(g) => GuardError::Blocked {
+            reason: format!("{category}; {}", g.why),
+            hint: g.hint.into(),
+        },
+        None => GuardError::Blocked {
+            reason: category,
+            hint: guidance::SUBCOMMAND_FALLBACK.into(),
+        },
+    }
 }
 
 /// True when an allowed invocation must be recorded to the audit sink:
@@ -126,7 +140,7 @@ pub fn check_subcommand_rules(
             let keys = state.dangerous_config_keys.join(", ");
             return Err(GuardError::Blocked {
                 reason: format!("git config: dangerous config key(s): {}", keys),
-                hint: "Remove the -c flag with the dangerous config key".into(),
+                hint: guidance::CONFIG_FLAG.into(),
             });
         }
         // Positional keys: read shapes pass, write shapes block
@@ -137,14 +151,14 @@ pub fn check_subcommand_rules(
     if subcommand == "rm" && !state.has_cached {
         return Err(GuardError::Blocked {
             reason: "git rm (destructive - removes files from index + disk)".into(),
-            hint: "Use 'git rm --cached' to remove from index only (keeps files on disk)".into(),
+            hint: guidance::RM.into(),
         });
     }
 
     if subcommand == "branch" && state.has_branch_d {
         return Err(GuardError::Blocked {
-            reason: "git branch -D (force delete)".into(),
-            hint: "Use 'git branch -d' for safe delete (only merged branches)".into(),
+            reason: "git branch -D (force delete) can lose unmerged commits".into(),
+            hint: guidance::BRANCH_DELETE.into(),
         });
     }
 
@@ -152,45 +166,44 @@ pub fn check_subcommand_rules(
     // ref to another commit (the missing regression for that force-reset).
     if subcommand == "branch" && state.has_force_flag {
         return Err(GuardError::Blocked {
-            reason: "git branch -f / --force (force reset existing branch)".into(),
-            hint:
-                "Update the branch without forcing it: check out and move it with a normal commit"
-                    .into(),
+            reason: "git branch -f / --force (force reset existing branch) can lose commits".into(),
+            hint: guidance::BRANCH_FORCE.into(),
         });
     }
 
     if subcommand == "branch" && state.has_branch_force_rename {
         return Err(GuardError::Blocked {
-            reason: "git branch -M (force rename)".into(),
-            hint: "Use 'git branch -m' for safe rename (refuses to overwrite existing)".into(),
+            reason: "git branch -M (force rename) can overwrite an existing branch".into(),
+            hint: guidance::BRANCH_RENAME.into(),
         });
     }
 
     if subcommand == "tag" && state.has_force_flag {
         return Err(GuardError::Blocked {
-            reason: "git tag -f (force move tag)".into(),
-            hint: "Tags are immutable: create a new tag instead of force-moving".into(),
+            reason: "git tag -f (force move tag); tags are immutable here".into(),
+            hint: guidance::TAG.into(),
         });
     }
 
     if subcommand == "tag" && (state.has_branch_d || state.has_delete_flag) {
         return Err(GuardError::Blocked {
-            reason: "git tag -d / -D (delete tag)".into(),
-            hint: "Tags are immutable: archive rather than delete".into(),
+            reason: "git tag -d / -D (delete tag); tags are immutable here".into(),
+            hint: guidance::TAG.into(),
         });
     }
 
     if subcommand == "push" && (state.has_force_flag || state.has_force_with_lease_flag) {
         return Err(GuardError::Blocked {
-            reason: "git push --force".into(),
-            hint: "Use an ordinary 'git push' without any force option".into(),
+            reason: "git push --force (or --force-with-lease) overwrites commits on the remote"
+                .into(),
+            hint: guidance::PUSH_FORCE.into(),
         });
     }
 
     if subcommand == "push" && state.has_delete_flag {
         return Err(GuardError::Blocked {
             reason: "git push --delete / -d (delete remote branch)".into(),
-            hint: "Deleting remote branches is forbidden: archive or rename instead".into(),
+            hint: guidance::PUSH_DELETE.into(),
         });
     }
 
@@ -199,18 +212,20 @@ pub fn check_subcommand_rules(
         // stat line means the foreground check cannot be verified, so the push
         // is refused as a policy block instead of being allowed through.
         let stat = fs::read_to_string("/proc/self/stat").map_err(|e| GuardError::Blocked {
-            reason: format!("cannot read /proc/self/stat: {}", e),
-            hint: "The background-push check cannot be verified; refusing to push".into(),
+            reason: format!("cannot verify a foreground push: cannot read /proc/self/stat: {e}"),
+            hint: guidance::PUSH_UNVERIFIED.into(),
         })?;
         let (pgrp, tpgid) =
             parse_stat_process_groups(&stat).map_err(|why| GuardError::Blocked {
-                reason: format!("/proc/self/stat is malformed: {why}"),
-                hint: "The background-push check cannot be verified; refusing to push".into(),
+                reason: format!(
+                    "cannot verify a foreground push: /proc/self/stat is malformed: {why}"
+                ),
+                hint: guidance::PUSH_UNVERIFIED.into(),
             })?;
         if push_is_backgrounded(pgrp, tpgid) {
             return Err(GuardError::Blocked {
                 reason: "git push from background process".into(),
-                hint: "Run 'git push' in the foreground so hooks can interact".into(),
+                hint: guidance::PUSH_BACKGROUND.into(),
             });
         }
     }
@@ -235,23 +250,24 @@ pub fn check_subcommand_rules(
             "add" => {
                 if state.has_force_flag {
                     return Err(GuardError::Blocked {
-                        reason: "git worktree add -f".into(),
-                        hint: "Force-adding a worktree over a dirty path is destructive; commit or clean the target path first.".into(),
+                        reason: "git worktree add -f can overwrite files at the target path".into(),
+                        hint: guidance::WORKTREE_ADD_FORCE.into(),
                     });
                 }
             }
             "remove" | "prune" | "repair" if !operator_root => {
                 return Err(GuardError::Blocked {
-                    reason: format!("git worktree {}", verb),
-                    hint: "worktree remove/prune/repair can delete working state: operators may run them via sudo.".into(),
+                    reason: format!(
+                        "git worktree {verb} (non-root denied) can delete uncommitted work"
+                    ),
+                    hint: guidance::WORKTREE_REMOVE.into(),
                 });
             }
             "remove" | "prune" | "repair" => {}
             other => {
                 return Err(GuardError::Blocked {
-                    reason: format!("git worktree {}", other),
-                    hint: "Allowed worktree verbs: add (without -f), list, lock, unlock, move."
-                        .into(),
+                    reason: format!("git worktree {other} is not an allowed worktree verb"),
+                    hint: guidance::WORKTREE_VERB.into(),
                 });
             }
         }
@@ -263,8 +279,8 @@ pub fn check_subcommand_rules(
         && !state.pull_rebase
     {
         return Err(GuardError::Blocked {
-            reason: "git pull on protected branch without --ff-only or --rebase".into(),
-            hint: "Use 'git pull --ff-only' or 'git pull --rebase' to avoid merge commits".into(),
+            reason: "git pull on protected branch without --ff-only or --rebase can create a merge commit".into(),
+            hint: guidance::PULL.into(),
         });
     }
 
@@ -275,8 +291,9 @@ pub fn check_subcommand_rules(
         && !state.merge_abort
     {
         return Err(GuardError::Blocked {
-            reason: "git merge on protected branch without --ff-only".into(),
-            hint: "Use 'git merge --ff-only' to avoid creating merge commits, or 'git merge --abort' to cancel an in-progress merge".into(),
+            reason: "git merge on protected branch without --ff-only can create a merge commit"
+                .into(),
+            hint: guidance::MERGE.into(),
         });
     }
 
@@ -293,7 +310,7 @@ pub fn check_subcommand_rules(
     {
         return Err(GuardError::Blocked {
             reason: "git rebase (destructive rewrite of history)".into(),
-            hint: "Use 'git rebase --continue/--abort/--skip' to complete an in-progress rebase, or use 'git pull --rebase' instead".into(),
+            hint: guidance::REBASE.into(),
         });
     }
 
@@ -302,7 +319,7 @@ pub fn check_subcommand_rules(
             if !val.is_empty() {
                 return Err(GuardError::Blocked {
                     reason: format!("{} environment variable set (hook bypass)", var),
-                    hint: format!("Unset {} before running git commands", var),
+                    hint: guidance::bypass_var(var),
                 });
             }
         }

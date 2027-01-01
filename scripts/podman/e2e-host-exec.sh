@@ -320,6 +320,9 @@ cd "$_GUARD_ROOT"
 echo "==> Tier 3: policy-matrix E2E..."
 bash scripts/podman/e2e-policy-matrix.sh
 
+echo "==> Tier 3: linked worktree gate (G37, REQ-GGUARD-241/242)..."
+bash scripts/podman/e2e-worktree.sh
+
 echo "==> Tier 3: Git identity attack-surface gates (SPEC-GIT-WSGIT 13)..."
 bash scripts/podman/e2e-wsgit-surfaces.sh
 

@@ -101,10 +101,10 @@ The core insight: if the _real_ binary is mode 0700 root:root and the _guard_ bi
 - **REQ-GGUARD-081**: Audit records shall use the versioned canonical byte
   encoding from detailed REQ-GGUARD-091 and include timestamp, event/exit class,
   real UID, cwd, boundary-preserving argv, and reason.
-- **REQ-GGUARD-082**: Each policy block shall use the canonical ASCII
-  `BLOCKED:` grammar from detailed REQ-GGUARD-111, with indexed byte-preserving
-  argv, exact selected reason, one RFC3339 UTC `Z` timestamp, and a safe encoded
-  remediation hint derived from the matched policy.
+- **REQ-GGUARD-082**: Each policy block shall print the readable `BLOCKED:`
+  report from detailed REQ-GGUARD-111: the command and timestamp, the reason, at
+  least one allowed next step from the matched policy, and any root-only route
+  on a separate operator line. Control characters shall be shown as escapes.
 - **REQ-GGUARD-083**: Every guard-enforced failure report shall be attempted on
   stderr and on `/dev/tty` only when it is a distinct controlling terminal;
   terminal sameness shall use terminal/session identity rather than inode or

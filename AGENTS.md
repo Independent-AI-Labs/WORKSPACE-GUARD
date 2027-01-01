@@ -34,7 +34,8 @@ Sanctioned alternatives:
 
 | Need | Do this |
 |------|---------|
-| Baseline comparison against HEAD | `git worktree add /tmp/wt-baseline HEAD` (remove with `git worktree remove`) |
+| Baseline comparison against HEAD | `git worktree add --detach /tmp/wt-baseline HEAD` (removal is operator-only: `sudo git worktree remove`; report the path when done) |
+| Work on another branch | `git worktree add -b <new-branch> /tmp/<dir>`, or `git worktree add /tmp/<dir> <branch>` for an existing one. Read, build and test there. `commit` and `push` are refused under `/tmp` when the repo has a provisioned remote such as GitHub (H4) |
 | Snapshot uncommitted changes | `git diff > /tmp/change.patch` (restore: `git apply /tmp/change.patch`) |
 | Staged + unstaged snapshot | `git diff HEAD > /tmp/change.patch` |
 
@@ -80,6 +81,7 @@ sudo make yaml-add    FILE=config/<file>.yaml KEY=<key> FIELDS="<spec>"
 sudo make yaml-map-add FILE=config/<file>.yaml KEY=<map-key> NEW_KEY=<entry-key> FIELDS="<spec>"
 sudo make yaml-remove FILE=config/<file>.yaml KEY=<key> FIELDS="<spec>"
 sudo make yaml-set    FILE=config/<file>.yaml KEY=<key> VALUE=<value>
+sudo make yaml-set-item FILE=config/<file>.yaml KEY=<list> MATCH="id=<id>" FIELD=<field> VALUE=<value>
 sudo make yaml-unset  FILE=config/<file>.yaml KEY='hooks[].field'
 sudo make yaml-remove-comment FILE=config/<file>.yaml VALUE='<exact comment text>'
 sudo make yaml-delete FILE=config/<file>.yaml EXPECT_SHA256=<reviewed-digest>

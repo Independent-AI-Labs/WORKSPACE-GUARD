@@ -438,3 +438,27 @@ exceptions:
     owner: workspace-guard
     review_date: '2026-09-28'
     removal: Remove when the module no longer contains an unsafe block.
+  - rule: bunlock-b
+    path: ^git-guard/src/guidance/mod\.rs$
+    rationale: Names the real Git subcommand git worktree unlock.
+    owner: workspace-guard
+    review_date: '2027-01-01'
+    removal: Remove when the file no longer names the subcommand.
+  - rule: bunlocks-b
+    path: ^git-guard/src/guidance/mod\.rs$
+    rationale: Names the real Git subcommand git worktree unlock.
+    owner: workspace-guard
+    review_date: '2027-01-01'
+    removal: Remove when the file no longer names the subcommand.
+  - rule: bunlock-b
+    path: ^scripts/podman/e2e\-worktree\.sh$
+    rationale: Names the real Git subcommand git worktree unlock.
+    owner: workspace-guard
+    review_date: '2027-01-01'
+    removal: Remove when the file no longer names the subcommand.
+  - rule: bunlocks-b
+    path: ^scripts/podman/e2e\-worktree\.sh$
+    rationale: Names the real Git subcommand git worktree unlock.
+    owner: workspace-guard
+    review_date: '2027-01-01'
+    removal: Remove when the file no longer names the subcommand.

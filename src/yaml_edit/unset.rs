@@ -1,3 +1,6 @@
+use noyalib::compat::serde_yaml::Value;
+
+use crate::emit::render_scalar;
 use crate::engine::Access;
 use crate::splice::{is_content, leading_spaces, parse_key_line};
 
@@ -171,6 +174,33 @@ pub fn splice_unset(original: &str, paths: &[Vec<Access>]) -> Result<String, Str
         out.splice(start..=end, replacement);
     }
     Ok(out.join("\n"))
+}
+
+/// Replace the scalar at a concrete path, keeping the key spelling, the
+/// dash, and any trailing comment. A value spanning several lines leaves
+/// orphan lines behind, which the caller's post-edit verification rejects.
+pub fn splice_field(original: &str, path: &[Access], value: &Value) -> Result<String, String> {
+    let lines: Vec<&str> = original.lines().collect();
+    let field = locate(&lines, path)?;
+    let (parsed, dash) =
+        key_line(lines[field.line]).ok_or_else(|| "cannot parse field line".to_string())?;
+    let lead = if dash {
+        format!("{}- ", " ".repeat(field.indent.saturating_sub(2)))
+    } else {
+        " ".repeat(field.indent)
+    };
+    let mut text = format!("{lead}{} {}", parsed.head, render_scalar(value));
+    if !parsed.comment.is_empty() {
+        text.push(' ');
+        text.push_str(&parsed.comment);
+    }
+    let mut out: Vec<&str> = lines.clone();
+    out[field.line] = &text;
+    let mut joined = out.join("\n");
+    if original.ends_with('\n') {
+        joined.push('\n');
+    }
+    Ok(joined)
 }
 
 #[cfg(test)]

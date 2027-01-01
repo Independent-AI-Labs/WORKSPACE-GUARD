@@ -35,6 +35,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{chdir, dup2, write, Pid};
 
 mod request;
+pub mod worktree_add;
 
 use request::{recv_request, Request};
 
@@ -437,13 +438,29 @@ fn spawn_policy_child(
             // scope-checks and locks whatever repo results, so a caller cannot
             // aim the brokered Git at an unchecked repository. Set only in this
             // forked child, which is single-threaded and about to exec.
-            let request_gd = request_git_dir(&req.argv, git_dir);
-            // REQ-GGUARD-239: the parent's authorization is bound to the
-            // repository its command was validated for. A request aimed at
-            // any other repository carries no parent.
-            let parent = parent_op.and_then(|op| {
-                crate::lineage::SealedParent::attest(op, request_gd.as_deref(), git_dir)
-            });
+            //
+            // REQ-GGUARD-241: a `worktree add` child names its worktree only
+            // through GIT_DIR. Enter the validated new worktree, so the child
+            // can never touch the checkout Git was called from.
+            let new_wt = git_dir
+                .filter(|_| parent_op == Some("worktree"))
+                .and_then(|gd| crate::worktree_add::resolve_target(&req.argv, &req.env, gd));
+            let (request_gd, parent) = if let Some(wt) = new_wt {
+                if chdir(&wt.root).is_err() {
+                    crate::linux_ffi::exit_now(BROKER_FAIL as i32);
+                }
+                let parent = crate::lineage::SealedParent::new_worktree();
+                (Some(wt.git_dir), Some(parent))
+            } else {
+                // REQ-GGUARD-239: the parent's authorization is bound to the
+                // repository its command was validated for. A request aimed at
+                // any other repository carries no parent.
+                let request_gd = request_git_dir(&req.argv, git_dir);
+                let parent = parent_op.and_then(|op| {
+                    crate::lineage::SealedParent::attest(op, request_gd.as_deref(), git_dir)
+                });
+                (request_gd, parent)
+            };
             if let Some(gd) = request_gd {
                 std::env::set_var("GIT_DIR", gd);
             }

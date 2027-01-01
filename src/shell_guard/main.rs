@@ -304,13 +304,14 @@ fn block(rule: &Rule, display: &str, excerpt: &str) -> ! {
     process::exit(1);
 }
 
-fn block_unreadable(display: &str) -> ! {
-    let msg = format!("BLOCKED: script-unreadable: {}", display);
+fn block_unreadable(path: &str) -> ! {
+    let msg = report::unreadable_report(path, &timestamp());
     eprintln!("{}", msg);
     if let Ok(tty) = fs::OpenOptions::new().write(true).open("/dev/tty") {
         let _ = writeln!(&tty, "{}", msg);
     }
-    audit("blocked rule: script-unreadable", display);
+    let display = format!("bash {} (unreadable script)", path);
+    audit("blocked rule: script-unreadable", &display);
     process::exit(1);
 }
 
@@ -479,10 +480,7 @@ fn main() {
                 audit("blocked fd-script-source", &path.to_string_lossy());
                 process::exit(1);
             }
-            ScriptClass::Unreadable => {
-                let display = format!("bash {} (unreadable script)", path.to_string_lossy());
-                block_unreadable(&display);
-            }
+            ScriptClass::Unreadable => block_unreadable(&path.to_string_lossy()),
             ScriptClass::Trusted => {
                 exec_real(&args, None, real);
             }

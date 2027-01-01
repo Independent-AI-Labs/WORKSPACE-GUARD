@@ -177,6 +177,7 @@ sudo make yaml-add      FILE=config/quality_exceptions.yaml KEY=exceptions FIELD
 sudo make yaml-add-block FILE=config/binary_guard_policy_rules.yaml KEY=rules BLOCK=/tmp/rule.yaml
 sudo make yaml-remove   FILE=config/quality_exceptions.yaml KEY=exceptions FIELDS="hook=pre-commit;paths=[src/x.py]"
 sudo make yaml-set      FILE=config/coverage_thresholds.yaml KEY=unit.threshold VALUE=80
+sudo make yaml-set-item FILE=config/shell_guard_policy.yaml KEY=patterns MATCH="id=alt-shell" FIELD=hint VALUE="<text>" YAML_FLAGS=--string
 sudo make yaml-bootstrap FILE=config/file_length_limits.yaml KEY=max_file_bytes VALUE=262144
 sudo make yaml-unset    FILE=config/required_hooks.yaml KEY='hooks[].safety'
 sudo make yaml-remove-comment FILE=config/required_hooks.yaml VALUE='Safety-tier hooks (installed even at POC tier, mandatory always)'

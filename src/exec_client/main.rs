@@ -85,6 +85,11 @@ const EXEC_ENV_NAMES: [&str; 14] = [
     "GIT_PROTOCOL",
 ];
 
+/// Git's own `GIT_DIR`, reported under a name real Git does not read. It is a
+/// hint, never a selection: the parent uses it only to find the new worktree
+/// of its own `worktree add`, after validating it (REQ-GGUARD-241).
+const GIT_DIR_HINT: &str = "WORKSPACE_GUARD_GIT_DIR_HINT";
+
 fn fail(msg: &str) -> ExitCode {
     eprintln!("exec client: {msg}");
     ExitCode::from(REFUSED)
@@ -98,6 +103,9 @@ fn collect_exec_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String
                 out.push((name.to_owned(), v));
             }
         }
+    }
+    if let Some(v) = get("GIT_DIR").filter(|v| v.len() <= MAX_TEXT) {
+        out.push((GIT_DIR_HINT.to_owned(), v));
     }
     out.sort();
     out.truncate(MAX_ENV);
@@ -220,7 +228,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_exec_env, pct, EXEC_ENV_NAMES, MAX_ARGS};
+    use super::{collect_exec_env, pct, EXEC_ENV_NAMES, GIT_DIR_HINT, MAX_ARGS};
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
@@ -254,9 +262,11 @@ mod tests {
             | "SSH_AUTH_SOCK" => Some("x".to_owned()),
             _ => None,
         });
-        assert!(
-            got.is_empty(),
-            "unlisted names must not be forwarded: {got:?}"
+        // GIT_DIR crosses only as a hint under a name real Git ignores.
+        assert_eq!(
+            got,
+            vec![(GIT_DIR_HINT.to_owned(), "x".to_owned())],
+            "unlisted names must not be forwarded"
         );
         for name in [
             "GIT_EXEC_PATH",

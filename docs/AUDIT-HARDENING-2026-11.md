@@ -621,6 +621,8 @@ S17 (display vars) is now stripped for non-interactive subcommands.
 
 `git worktree add` still cannot complete: it forks `reset --hard`, blocked for
 every user by design. That control was not weakened to make the probe pass.
+Resolved 2027-01-01 by REQ-GGUARD-241: only Git's own child, in a new and empty
+worktree, is authorized. The typed verb stays blocked.
 
 ## Working-tree install violation 2026-11-30
 

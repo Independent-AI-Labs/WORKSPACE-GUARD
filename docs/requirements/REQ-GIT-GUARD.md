@@ -907,22 +907,26 @@ This document specifies the requirements for the Rust binary. The installation/d
   the execution decision. Separately streamed contract output, stderr-only
   warnings under REQ-GGUARD-112, and ordinary real Git output/outcomes shall not
   enter this dual-destination failure-report path.
-- **REQ-GGUARD-111**: Policy block messages shall use this exact ASCII grammar,
-  followed by exactly one final newline:
-  `BLOCKED: ts=<RFC3339-UTC-Z>|reason=<encoded>|argc=<decimal>|arg0=<encoded>|...|argN=<encoded>\nhint=<encoded>\n`.
-  The indexed fields shall include exact `argv[0]` through `argv[argc-1]` and
-  preserve empty arguments. `reason`, every argument, and `hint` shall use the
-  canonical uppercase `%HH` value encoding from REQ-GGUARD-091; lossy UTF-8,
-  shell quoting, joined argv, ANSI control sequences, localization, masking, and
-  truncation are forbidden. The dispatcher shall construct one evidence object
-  containing argv, the first-blocking policy's exact reason, and one timestamp,
-  then reuse it for visible and audit formatting so those fields cannot diverge.
-  The reason shall identify the exact matched compiled policy/form under the
-  established first-block-wins precedence. The brief hint shall come from that
-  policy rather than caller-controlled text and shall not recommend an action
-  blocked in the same context; conditional alternatives shall state their
-  condition. A hint is evidence only and shall never be executed or interpreted
-  as shell syntax.
+- **REQ-GGUARD-111** *(amended 2027-01-01: readable visible report)*: The visible
+  policy block message shall be plain, labelled text in the SPEC-GIT-GUARD
+  section 4.1 layout: the command and timestamp, one `Reason:` line, one or more
+  `Instead:` lines, and an `Operator only:` line when a root-only route exists.
+  It shall not use the percent-encoded grammar. Every character outside
+  printable ASCII, including newline, carriage return, and escape, shall be
+  written as a visible escape, so caller text cannot forge a report line or
+  control the terminal. Joined argv is permitted in this visible text only;
+  the audit record remains the byte-exact evidence under REQ-GGUARD-091.
+  The visible and audit output shall use the same reason and timestamp.
+  The reason shall identify the matched policy/form under the established
+  first-block-wins precedence and say why it is denied. The hint shall come from
+  that policy rather than caller-controlled text. It shall name at least one next
+  step and shall not recommend an action blocked in the same context; conditional
+  alternatives shall state their condition. Agent steps shall not mention `sudo`;
+  a root-only route appears only on the operator line. Every blocked and
+  sudo-gated subcommand shall have its own guidance. Tests shall enforce that
+  coverage and shall run every suggested Git command through the policy engine.
+  A hint is evidence only and shall never be executed or interpreted as shell
+  syntax.
 - **REQ-GGUARD-112**: Runtime warnings are limited to the typed catalog in the
   specification: filtered environment entries, empty hook-bypass entries,
   inspected legacy workspace-marker drift, reconcile symlink skips, and
@@ -1765,6 +1769,33 @@ with an ACL grant instead of `wsgit` ownership) and ADR-0001 decision 5. See SPE
   root-owned policy file inside an agent-writable policy-directory fixture and
   assert refusal; a file-level write check alone is not sufficient evidence,
   because it passes while this bypass is open.
+- **REQ-GGUARD-241**: An allowed `git worktree add` shall complete for an agent
+  in an in-scope repository. Git forks `update-ref HEAD <oid>` or
+  `symbolic-ref HEAD refs/heads/<name>`, then `reset --hard
+  --no-recurse-submodules`. Those children, in exactly those shapes with an
+  optional `--quiet` where Git adds it, shall be authorized only when:
+  - the sender is a direct child of the sealed Git this guard launched for
+    `worktree` (REQ-GGUARD-239);
+  - the target is `<common git dir>/worktrees/<name>` of the same repository,
+    and its `gitdir` record and the worktree's gitfile name each other;
+  - the worktree is new: `locked` present, no `index`, and no entry but `.git`.
+
+  The exec client shall report Git's `GIT_DIR` under a separate hint name. The
+  hint is untrusted, shall never reach real Git, and shall select nothing unless
+  every condition above holds. The child shall run inside the new worktree, so
+  it can never change the checkout Git was called from. A typed `reset`,
+  `update-ref` or `symbolic-ref` shall stay blocked for every user, and no policy
+  list changes. Out of scope nothing is attested, so `worktree add` stays
+  unavailable there. An executing guest test shall prove add, edit, commit,
+  lock, unlock, move and root removal, and shall prove that uncommitted work in
+  the main checkout survives.
+- **REQ-GGUARD-242**: The ownership lock and the post-exec reconcile shall
+  protect the policy files of a linked worktree exactly as in the main checkout.
+  For a linked git dir the worktree root shall come from its root-owned `gitdir`
+  record, never from the parent directory `.git/worktrees`. An unreadable record
+  shall fail closed. Git creates `commondir` and `gitdir` after the installer
+  has sealed the repository, so for a linked git dir these two files shall be
+  root-owned but need not be immutable.
 
 ---
 

@@ -43,7 +43,7 @@ fn blocked_first(state: &ArgState) -> GuardError {
                 .map(String::as_str)
                 .unwrap_or("?")
         ),
-        hint: "Remove the -c flag with the dangerous config key".into(),
+        hint: crate::guidance::CONFIG_FLAG.into(),
     }
 }
 
@@ -237,7 +237,11 @@ pub fn config_write_key_check(argv_os: &[OsString], privileged: bool) -> Result<
         if crate::is_config_key_blocked(key, privileged) {
             Some(GuardError::Blocked {
                 reason: format!("git config: dangerous config key: {}", key),
-                hint: "Use a non-dangerous config key instead".into(),
+                hint: if is_dangerous_config_key(key) {
+                    crate::guidance::CONFIG_KEY.into()
+                } else {
+                    crate::guidance::CONFIG_KEY_GATED.into()
+                },
             })
         } else {
             None
@@ -421,7 +425,7 @@ pub fn template_dir_check(subcommand: &str, argv_os: &[OsString]) -> Result<(), 
         if s == "--template" || s.starts_with("--template=") {
             return Err(GuardError::Blocked {
                 reason: format!("git {}: --template plants caller-chosen hooks", subcommand),
-                hint: "Drop --template; the template directory's hooks would be copied into the new repository".into(),
+                hint: crate::guidance::TEMPLATE.into(),
             });
         }
     }

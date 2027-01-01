@@ -2,7 +2,7 @@ use noyalib::compat::serde_yaml::Value;
 use std::path::Path;
 
 use crate::engine;
-use crate::ops::{fail, key_err, mutate, Cli};
+use crate::ops::{fail, key_err, mutate, Cli, Transform};
 use crate::splice;
 
 /// Read one list item from raw YAML text. The file must parse as
@@ -75,6 +75,41 @@ pub fn run_bootstrap(cli: &Cli) {
             .insert(key.to_string(), value.clone());
         splice::splice_insert_top_level(original, key, &value).map(|out| (out, expected))
     });
+}
+
+/// Insert a previously absent leaf key under an existing mapping
+/// (`set --create`). The parent path must resolve to a block
+/// mapping; anything else fails closed.
+pub(crate) fn create_node(
+    doc: &Value,
+    original: &str,
+    dotted: &str,
+    raw_value: &str,
+    force_string: bool,
+) -> Transform {
+    let value = engine::typed_value(raw_value, force_string)?;
+    let (parent_dotted, leaf) = dotted
+        .rsplit_once('.')
+        .ok_or_else(|| format!("key not found: {dotted} (use bootstrap for top-level keys)"))?;
+    let parent_segs = engine::resolve_segments(doc, parent_dotted)
+        .ok_or_else(|| format!("parent key not found: {parent_dotted}"))?;
+    let parent = engine::scalar_at(doc, &parent_segs)
+        .map_err(|_| format!("parent key not found: {parent_dotted}"))?;
+    if parent.as_mapping().is_none() {
+        return Err(format!("parent is not a mapping: {parent_dotted}"));
+    }
+    let mut expected = doc.clone();
+    let mut node = &mut expected;
+    for seg in &parent_segs {
+        node = node
+            .as_mapping_mut()
+            .and_then(|m| m.get_mut(seg.as_str()))
+            .ok_or_else(|| format!("parent key not found: {parent_dotted}"))?;
+    }
+    node.as_mapping_mut()
+        .expect("parent checked")
+        .insert(leaf.to_string(), value.clone());
+    splice::splice_insert_map_key(original, &parent_segs, leaf, &value).map(|out| (out, expected))
 }
 
 /// Insert a previously absent key into an existing block mapping, with

@@ -348,6 +348,7 @@ Run from the workspace root; full detail in
 | `sudo make yaml-add-block FILE=.. KEY=.. BLOCK=..`       | Append a list item from raw YAML (nested collections)                     |
 | `sudo make yaml-remove FILE=.. KEY=.. FIELDS=".."`      | Remove matching YAML policy entries                                       |
 | `sudo make yaml-set FILE=.. KEY=.. VALUE=..`            | Set a YAML policy scalar                                                  |
+| `sudo make yaml-set-item FILE=.. KEY=.. MATCH=.. FIELD=.. VALUE=..` | Change one field of one list item in place                    |
 | `sudo make yaml-unset FILE=.. KEY='hooks[].safety'`      | Remove a field through a dotted mapping/list-wildcard path                 |
 | `sudo make yaml-remove-comment FILE=.. VALUE=".."`      | Remove every exact matching full YAML comment line                        |
 | `sudo make yaml-delete FILE=.. EXPECT_SHA256=..`         | Delete one policy file only when its reviewed SHA-256 still matches       |
